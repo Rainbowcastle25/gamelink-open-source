@@ -110,10 +110,45 @@
   }
 }
 
+.app-modal {
+  background: transparent;
+}
+
+.app-modal:modal {
+  overscroll-behavior: contain;
+}
+
+.app-modal::backdrop {
+  background: rgb(2 5 12 / 0.72);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  animation: var(--animate-fade-in);
+}
+
+/* Toasts must live inside the modal to remain interactive and announced. */
+#root:has(.app-modal[open]) .app-toaster:not(.app-modal *) {
+  display: none;
+}
+
+@supports (position-area: block-end span-inline-start) {
+  .add-server-popover[popover] {
+    inset: auto;
+    margin: 0;
+    margin-block-start: 0.5rem;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    justify-self: end;
+    align-self: start;
+    height: auto;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
-  *::after {
+  *::after,
+  .app-modal::backdrop {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import App from "./App";
@@ -23,7 +23,7 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "Dashboard" })).toHaveAttribute("aria-current", "page");
 
     await user.click(screen.getByRole("button", { name: "Servers" }));
-    expect(screen.getByRole("heading", { level: 1, name: "Servers" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 1, name: "Servers" })).toHaveFocus();
     await user.click(screen.getByRole("button", { name: "Host" }));
     expect(screen.getByRole("heading", { level: 1, name: "Host" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "People" }));
@@ -45,39 +45,18 @@ describe("App", () => {
 });
 
 describe("Modal", () => {
-  it("traps focus, closes with Escape and restores focus", async () => {
-    const user = userEvent.setup();
+  it("opens a native dialog with an initial focus target and delegates dismissal to its caller", () => {
     let closed = 0;
-    const { rerender } = render(
-      <>
-        <button>opener</button>
-      </>,
-    );
-    const opener = screen.getByRole("button", { name: "opener" });
-    opener.focus();
-    rerender(
-      <>
-        <button>opener</button>
-        <Modal title="Hello" onClose={() => closed++} footer={<button>Last</button>}>
-          <input aria-label="first field" />
-        </Modal>
-      </>,
+    render(
+      <Modal title="Hello" onClose={() => closed++}>
+        <input aria-label="first field" data-autofocus />
+      </Modal>,
     );
     const dialog = screen.getByRole("dialog", { name: "Hello" });
-    expect(dialog).toHaveAttribute("aria-modal", "true");
-    // Focus starts inside the dialog and wraps from the last control to the first.
-    expect(dialog.contains(document.activeElement)).toBe(true);
-    await user.tab();
-    await user.tab();
-    await user.tab();
-    expect(dialog.contains(document.activeElement)).toBe(true);
-    await user.keyboard("{Escape}");
+    expect(dialog).toHaveAttribute("open");
+    expect(screen.getByRole("textbox", { name: "first field" })).toHaveAttribute("autofocus");
+    expect(fireEvent(dialog, new Event("cancel", { cancelable: true }))).toBe(false);
     expect(closed).toBe(1);
-    rerender(
-      <>
-        <button>opener</button>
-      </>,
-    );
-    expect(opener).toHaveFocus();
+    expect(dialog).toHaveAttribute("open");
   });
 });

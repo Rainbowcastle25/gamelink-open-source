@@ -1,5 +1,5 @@
 import { ChevronRight, FolderOpen, TriangleAlert } from "lucide-react";
-import { useId, useState, type ReactNode } from "react";
+import { useId, useState, type KeyboardEvent, type ReactNode } from "react";
 import { cn, errorMessage, formatDate } from "../lib/format";
 import { EXECUTABLE_GAMES } from "../lib/games";
 import { useAppState, useStore } from "../lib/store";
@@ -36,6 +36,13 @@ function Row({ title, description, children, stack }: { title: string; descripti
   );
 }
 
+function blurOnEnter(e: KeyboardEvent<HTMLInputElement>) {
+  // WebKit can end composition before delivering the keydown that confirmed it.
+  if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
+    e.currentTarget.blur();
+  }
+}
+
 /** The arguments a game is started with; saved when the field loses focus. */
 function LaunchArgsField({ game, label, hint, value }: { game: string; label: string; hint: string; value: string }) {
   const store = useStore();
@@ -56,9 +63,7 @@ function LaunchArgsField({ game, label, hint, value }: { game: string; label: st
         spellCheck={false}
         onChange={(e) => setText(e.target.value)}
         onBlur={() => void store.setLaunchArgs(game, text.trim()).then((ok) => !ok && setText(value))}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") e.currentTarget.blur();
-        }}
+        onKeyDown={blurOnEnter}
       />
       <p id={`${id}-hint`} className="mt-1 text-xs leading-relaxed text-faint">
         {hint}
@@ -94,9 +99,7 @@ function PrismFolderField({ value }: { value: string }) {
             });
           }
         }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") e.currentTarget.blur();
-        }}
+        onKeyDown={blurOnEnter}
       />
     </>
   );

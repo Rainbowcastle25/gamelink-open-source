@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ImportInviteModal } from "../components/ImportInviteModal";
 import { SettingsPanel } from "../components/SettingsPanel";
@@ -86,13 +86,6 @@ describe("Import invitation flow", () => {
     expect(await screen.findByText("This server is already saved.")).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
   });
-
-  it("closes with Escape", async () => {
-    const onClose = vi.fn();
-    const { user } = renderApp(<ImportInviteModal onClose={onClose} />);
-    await user.keyboard("{Escape}");
-    expect(onClose).toHaveBeenCalled();
-  });
 });
 
 describe("Servers screen", () => {
@@ -100,7 +93,7 @@ describe("Servers screen", () => {
     const { user } = renderApp(<ServersScreen />);
     await screen.findByText("Friends Survival");
     await user.click(screen.getByRole("button", { name: /Add server/ }));
-    await user.click(screen.getByRole("menuitem", { name: /Import invitation/ }));
+    await user.click(screen.getByRole("button", { name: /Import invitation/ }));
     expect(screen.getByRole("dialog", { name: "Import invitation" })).toBeInTheDocument();
   });
 
@@ -170,7 +163,12 @@ describe("Settings", () => {
     await user.click(toggle);
     await waitFor(() => expect(update).toHaveBeenCalledWith(expect.objectContaining({ minecraftServerList: true })));
     const folder = await screen.findByRole("textbox", { name: "Prism instances folder" });
-    await user.type(folder, "/games/PrismLauncher/instances{Enter}");
+    await user.type(folder, "/games/PrismLauncher/instances");
+    fireEvent.keyDown(folder, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(folder, { key: "Enter", keyCode: 229 });
+    expect(folder).toHaveFocus();
+    expect(update).toHaveBeenCalledTimes(1);
+    await user.keyboard("{Enter}");
     await waitFor(() => expect(update).toHaveBeenCalledWith(expect.objectContaining({ prismInstancesDir: "/games/PrismLauncher/instances" })));
     await user.click(toggle);
     await waitFor(() => expect(update).toHaveBeenLastCalledWith(expect.objectContaining({ minecraftServerList: false })));
