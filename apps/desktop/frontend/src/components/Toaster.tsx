@@ -12,7 +12,7 @@ const icons = {
 export function Toaster() {
   const items = useToasts();
   return (
-    <div aria-live="polite" aria-atomic="false" className="pointer-events-none fixed right-5 bottom-5 z-50 flex w-[360px] max-w-[calc(100vw-40px)] flex-col gap-2">
+    <div aria-live="polite" aria-atomic="false" className="app-toaster pointer-events-none fixed right-5 bottom-5 z-50 flex w-[360px] max-w-[calc(100vw-40px)] flex-col gap-2">
       {items.map((t) => (
         <div
           key={t.id}

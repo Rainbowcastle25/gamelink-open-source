@@ -1,5 +1,5 @@
 import { ChevronDown, FileInput, KeyRound, Plus } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { AddServerModal } from "../components/AddServerModal";
 import { Button } from "../components/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -13,61 +13,71 @@ import { useAppState, useStore } from "../lib/store";
 
 type ModalState = { kind: "import" } | { kind: "add" } | { kind: "edit" | "diagnostics" | "remove"; id: string } | null;
 
-function AddMenu({ onImport, onAdd }: { onImport: () => void; onAdd: () => void }) {
+function AddServerActions({ onImport, onAdd }: { onImport: () => void; onAdd: () => void }) {
+  const id = useId();
+  const native = "popoverTargetElement" in HTMLButtonElement.prototype &&
+    window.CSS?.supports("position-area: block-end span-inline-start");
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (native || !open) return;
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
-  }, [open]);
+  }, [native, open]);
+
+  const select = (action: () => void) => {
+    if (native) panel.current?.hidePopover();
+    else setOpen(false);
+    trigger.current?.focus();
+    action();
+  };
 
   const item = "flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-white/8 focus-visible:bg-white/8";
   return (
     <div
       className="relative"
       ref={ref}
-      onKeyDown={(e) => {
+      onKeyDown={native ? undefined : (e) => {
         if (e.key === "Escape" && open) {
+          e.preventDefault();
           e.stopPropagation();
           setOpen(false);
+          trigger.current?.focus();
         }
       }}
     >
-      <Button variant="primary" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((o) => !o)} icon={<Plus className="size-4" aria-hidden />}>
+      <Button
+        ref={trigger}
+        variant="primary"
+        popoverTarget={native ? id : undefined}
+        aria-expanded={native ? undefined : open}
+        aria-controls={native ? undefined : id}
+        onClick={native ? undefined : () => setOpen((value) => !value)}
+        icon={<Plus className="size-4" aria-hidden />}
+      >
         Add server
         <ChevronDown className="size-4 opacity-70" aria-hidden />
       </Button>
-      {open && (
-        <div role="menu" aria-label="Add server" className="absolute right-0 z-30 mt-2 w-60 rounded-xl border border-line-strong bg-surface-2 p-1.5 shadow-pop animate-pop-in">
-          <button
-            type="button"
-            role="menuitem"
-            className={item}
-            onClick={() => {
-              setOpen(false);
-              onImport();
-            }}
-          >
-            <FileInput className="size-4 text-accent" aria-hidden /> Import invitation
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={item}
-            onClick={() => {
-              setOpen(false);
-              onAdd();
-            }}
-          >
-            <KeyRound className="size-4 text-accent" aria-hidden /> Add manually
-          </button>
-        </div>
-      )}
+      <div
+        id={id}
+        ref={panel}
+        popover={native ? "auto" : undefined}
+        hidden={!native && !open}
+        className={`w-60 rounded-xl border border-line-strong bg-surface-2 p-1.5 text-fg shadow-pop ${native ? "add-server-popover open:animate-pop-in" : "absolute right-0 z-30 mt-2 animate-pop-in"}`}
+      >
+        <button type="button" className={item} onClick={() => select(onImport)}>
+          <FileInput className="size-4 text-accent" aria-hidden /> Import invitation
+        </button>
+        <button type="button" className={item} onClick={() => select(onAdd)}>
+          <KeyRound className="size-4 text-accent" aria-hidden /> Add manually
+        </button>
+      </div>
     </div>
   );
 }
@@ -92,7 +102,7 @@ export function ServersScreen() {
   return (
     <>
       <Header title="Servers" subtitle="Games you host and servers you can join.">
-        <AddMenu onImport={() => setModal({ kind: "import" })} onAdd={() => setModal({ kind: "add" })} />
+        <AddServerActions onImport={() => setModal({ kind: "import" })} onAdd={() => setModal({ kind: "add" })} />
       </Header>
 
       <ServerList
