@@ -155,7 +155,8 @@ adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 For a signed internal-test AAB and the Play checklist, see the
-[Android beta guide](android-beta.md). No upload is automated. The app
+[Android beta guide](android-beta.md). After the first manual release,
+an optional service account enables internal testing uploads. The app
 targets API 37 and requests runtime `ACCESS_LOCAL_NETWORK` permission on
 API 37. The emulator checks cover this prompt and native instrumentation.
 Physical console testing remains outstanding.

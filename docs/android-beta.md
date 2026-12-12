@@ -73,9 +73,11 @@ from the environment or user Gradle properties. Keep keys and credentials
 outside the checkout. Omit all four to build unsigned. Partial settings fail.
 The version name comes from the agent Cargo manifest, which releases keep
 in sync with the desktop. `ANDROID_VERSION_CODE` defaults to 1 locally.
-The [workflow](../.github/workflows/android-release.yml) supplies its run
-number. GitHub **Re-run** reuses that number, so Play won't accept the bundle
-over an earlier upload with the same version code. Start a **new run** instead.
+The [workflow](../.github/workflows/android-release.yml) uses 1000 plus its
+run number, reserving 1 through 1000 for local builds. GitHub **Re-run**
+reuses that number, so Play won't accept the bundle over an earlier upload
+with the same version code. Start a **new run** instead. If replacing the
+workflow resets its counter, raise the offset above the last Play version code.
 
 ## Rain's Play Console checklist
 
@@ -92,28 +94,45 @@ over an earlier upload with the same version code. Start a **new run** instead.
    `ANDROID_KEYSTORE_BASE64` (base64 of the binary keystore),
    `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.
    Never expose these in a terminal transcript or artifact.
-4. After merging, dispatch **Android beta bundle** on master. Pushing a
+4. Leave `PLAY_SERVICE_ACCOUNT_JSON` unset for the first release. After
+   merging, dispatch **Android beta bundle** on master. Pushing a
    `v*` tag also triggers this job and other repository release workflows.
    Without `ANDROID_KEYSTORE_BASE64`, tag pushes skip signing and artifact
    upload with a notice. Manual builds require all four secrets.
    Use manual dispatch for beta-only builds. Download and unzip the
-   `gamelink-<run number>-aab` artifact. Actions verifies the signature and
-   upload certificate and stops there.
+   `gamelink-<run number>-aab` artifact within seven days. It contains
+   `app-release.aab` with a verified upload signature and `privacy.html`.
+   Signed artifacts in a public repository are publicly downloadable.
 5. Prepare the store listing (name, descriptions, icon, feature graphic,
    phone screenshots, category, contact and feedback address). Complete
    applicable App content prompts including ads, audience, rating and app
    access. Describe the hardware and provide safe reviewer access if asked.
    Keep console compatibility labelled experimental.
-6. Publish [the privacy policy](../PRIVACY.md) at a stable public,
-   non-geofenced HTML URL and enter it in Play Console. The app includes
+6. Publish `privacy.html` at a stable public, non-geofenced URL and enter it
+   in Play Console. To generate the page locally, run
+   `python3 tools/android-privacy.py > privacy.html`. The app includes
    the same text offline. Complete the foreground-service declaration and
    review Data safety as described below.
-7. In **Testing → Internal testing**, create a release with the signed AAB
+7. In **Testing → Internal testing**, manually create the first release with the signed AAB
    and test notes. Review warnings, select an email list or Google Group
    (up to 100 testers), roll out internally and share the opt-in link.
    Install from Play with a listed account and run the session above.
    Google [allows internal tests before setup is complete](https://support.google.com/googleplay/android-developer/answer/9845334).
    Finish outstanding listing and policy items before wider distribution.
+8. **Optional, after the first rollout.** Enable the
+   [Google Play Android Developer API](https://developers.google.com/android-publisher/getting_started)
+   in a Google Cloud project. Create a dedicated service account. In Play
+   Console invite its email with access to GameLink only and permission to
+   release to testing tracks. Grant no production or admin access. Store its
+   complete JSON key as `PLAY_SERVICE_ACCOUNT_JSON` in **android-beta**.
+   Require environment approval to review each upload, including desktop tags.
+   Avoid simultaneous manual Play edits.
+
+With the JSON configured, every signed dispatch and eligible `v*` tag saves
+the artifact first, then [rolls it out](../tools/play-upload.sh) to **internal**
+testers only. Without it the workflow logs a notice and keeps the artifact.
+An invalid credential or failed upload fails the job. Inspect Play before a
+retry and start a new run if the version code was already used.
 
 ### Policy checks (December 12, 2026)
 
@@ -137,6 +156,11 @@ over an earlier upload with the same version code. Start a **new run** instead.
   Absence of publisher analytics alone does not settle the form.
 
 ## Verification on this branch
+
+- `python3 scripts/test-android-release.py` compared the generated HTML to
+  the app policy and exercised missing and malformed credentials, internal
+  rollout and cleanup after a rejected track update using offline responses.
+  It did not contact Play.
 
 - `bash scripts/check.sh android` built the AAR, Rust JNI, debug APK and
   instrumentation APK and passed dependency exclusions and lint. Lint had

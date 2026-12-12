@@ -38,6 +38,7 @@ class BridgeService : Service() {
     private var wifi: WifiManager.WifiLock? = null
     private var stopping = false
     private var destroying = false
+    private var finalView = BridgeView()
 
     override fun onCreate() {
         super.onCreate()
@@ -70,7 +71,7 @@ class BridgeService : Service() {
         val handle = intent?.getStringExtra("networkId")
         if (id == null || handle == null ||
             (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED)) {
-            mutableView.value = BridgeView("error", "Grant local network access and start the bridge from GameLink.")
+            finalView = BridgeView("error", "Grant local network access and start the bridge from GameLink.")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -88,7 +89,7 @@ class BridgeService : Service() {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                mutableView.value = BridgeView("error", "Cannot start. Check storage, invitation, and the selected Wi-Fi network.")
+                finalView = BridgeView("error", "Cannot start. Check storage, invitation, and the selected Wi-Fi network.")
                 stopSelf()
             }
         }
@@ -180,11 +181,12 @@ class BridgeService : Service() {
     private fun publish() {
         val phase = state.getString("phase")
         val message = state.optString("message").takeUnless { it == "null" || it.isBlank() } ?: "Bridge stopped"
-        mutableView.value = BridgeView(phase, message, if (runtime != null) mutableView.value.sessions else 0,
-            if (runtime != null) network?.address ?: "" else "",
-            if (runtime != null) mutableView.value.path else "unknown",
-            if (runtime != null) mutableView.value.stage else "stopped",
-            if (runtime != null) state.getString("serverId") else null)
+        // Keep Start disabled until Android has retired this service instance.
+        if (runtime == null) {
+            finalView = BridgeView(phase, message)
+            return
+        }
+        mutableView.value = mutableView.value.copy(phase = phase, message = message)
         if (!destroying) getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(message))
     }
 
@@ -223,9 +225,9 @@ class BridgeService : Service() {
         scope.cancel()
         if (old != null) CoroutineScope(Dispatchers.IO).launch { old.stop() }
         releaseLocks()
-        if (mutableView.value.phase !in listOf("error", "reconnecting")) mutableView.value = BridgeView()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
+        mutableView.value = finalView
     }
     companion object {
         const val STOP = "io.gamelink.app.STOP"

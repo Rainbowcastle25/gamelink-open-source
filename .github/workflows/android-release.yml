@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-beta-${{ github.ref }}
+  # Tags and manual builds share one Play track and version sequence.
+  group: android-beta
   cancel-in-progress: false
 
 jobs:
@@ -65,7 +66,6 @@ jobs:
         if: steps.signing.outputs.enabled == 'true'
         working-directory: apps/android
         env:
-          ANDROID_VERSION_CODE: ${{ github.run_number }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -73,6 +73,8 @@ jobs:
           LC_ALL: C.UTF-8
         run: |
           set -euo pipefail
+          # Reserve 1..1000 for local builds. Keep this workflow's run history.
+          export ANDROID_VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
           : "${ANDROID_KEYSTORE_BASE64:?Missing android-beta keystore}"
           umask 077
           export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/upload-keystore.jks"
@@ -87,9 +89,20 @@ jobs:
           want=$(keytool -list -v -keystore "$ANDROID_KEYSTORE_PATH" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" | fingerprint)
           got=$(keytool -printcert -jarfile "$aab" | fingerprint)
           [[ -n "$want" && "$want" == "$got" ]] || { echo "::error::Unexpected bundle signer"; exit 1; }
+      - name: Prepare the public privacy page
+        if: steps.signing.outputs.enabled == 'true'
+        run: python3 tools/android-privacy.py > apps/android/app/build/outputs/bundle/release/privacy.html
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.signing.outputs.enabled == 'true'
         with:
           name: gamelink-${{ github.run_number }}-aab
-          path: apps/android/app/build/outputs/bundle/release/app-release.aab
+          retention-days: 7
+          path: |
+            apps/android/app/build/outputs/bundle/release/app-release.aab
+            apps/android/app/build/outputs/bundle/release/privacy.html
           if-no-files-found: error
+      - name: Release to Play internal testing if configured
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: bash tools/play-upload.sh apps/android/app/build/outputs/bundle/release/app-release.aab
