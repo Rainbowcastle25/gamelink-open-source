@@ -9,7 +9,6 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -21,7 +20,7 @@ import org.json.JSONObject
 
 data class BridgeView(val phase: String = "idle", val message: String = "Bridge stopped",
                       val sessions: Int = 0, val address: String = "",
-                      val path: String = "unknown", val stage: String = "stopped")
+                      val path: String = "unknown", val stage: String = "stopped", val serverId: String? = null)
 
 /** Foreground service is the sole runtime owner. It survives activity closure;
  * process death is fail-closed and requires another explicit user start.
@@ -37,6 +36,7 @@ class BridgeService : Service() {
     private var wake: PowerManager.WakeLock? = null
     private var multicast: WifiManager.MulticastLock? = null
     private var wifi: WifiManager.WifiLock? = null
+    private var stopping = false
     private var destroying = false
 
     override fun onCreate() {
@@ -45,7 +45,8 @@ class BridgeService : Service() {
             NotificationChannel(CHANNEL, "Console bridge", NotificationManager.IMPORTANCE_LOW))
         watcher = WifiNetworks(this) { networks -> scope.launch {
             val selected = network ?: return@launch
-            if (networks.none { it.id == selected.id && it.address == selected.address }) {
+            if (!stopping && selected !in networks) {
+                stopping = true
                 reduce(JSONObject().put("type", "network_lost").put("generation", state.getLong("generation")))
                 stopSelf()
             }
@@ -54,16 +55,17 @@ class BridgeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) {
+            if (stopping) return START_NOT_STICKY
+            stopping = true
             scope.launch { reduce(JSONObject().put("type", "stop")); stopSelf() }
             return START_NOT_STICKY
         }
-        // A second tap must not replace network/startup ownership while the
-        // first start is suspended reading encrypted credentials.
-        if (network != null && state.getString("phase") !in listOf("idle", "error")) return START_NOT_STICKY
-        // Called only from the visible activity. Foreground promptly, before IO.
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION, notification("Starting console bridge"),
+        // Promote before any IO, including on duplicate start requests.
+        val message = if (network == null) "Starting console bridge" else mutableView.value.message
+        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION, notification(message),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        else startForeground(NOTIFICATION, notification("Starting console bridge"))
+        else startForeground(NOTIFICATION, notification(message))
+        if (stopping || network != null) return START_NOT_STICKY
         val id = intent?.getStringExtra("serverId")
         val handle = intent?.getStringExtra("networkId")
         if (id == null || handle == null ||
@@ -74,21 +76,17 @@ class BridgeService : Service() {
         }
         scope.launch {
             try {
-                val cm = getSystemService(ConnectivityManager::class.java)
-                val n = cm.allNetworks.firstOrNull { it.networkHandle.toString() == handle }
-                    ?: error("network")
-                val props = cm.getLinkProperties(n) ?: error("network")
-                val addr = props.linkAddresses.firstOrNull {
-                    it.address is java.net.Inet4Address && it.address.isSiteLocalAddress
-                } ?: error("network")
-                // Go sockets use native routing; require selected Wi-Fi to be
-                // Android's current default, and bind LAN listeners explicitly.
-                require(n == cm.activeNetwork)
-                network = WifiNetwork(n, addr.address.hostAddress!!, addr.prefixLength, props.interfaceName ?: "Wi-Fi")
+                val selected = requireNotNull(watcher?.activeWifi())
+                require(selected.id == handle)
+                network = selected
+                mutableView.value = BridgeView("connecting", message, address = selected.address, serverId = id)
                 val server = withContext(Dispatchers.IO) { Repository.get(this@BridgeService).servers().first { it.id == id } }
+                if (stopping) return@launch
                 reduce(JSONObject().put("type", "start").put("server", server.metadata())
-                    .put("localIpv4", network!!.address))
+                    .put("localIpv4", selected.address))
                 if (state.getString("phase") == "error") stopSelf()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 mutableView.value = BridgeView("error", "Cannot start. Check storage, invitation, and the selected Wi-Fi network.")
                 stopSelf()
@@ -125,7 +123,7 @@ class BridgeService : Service() {
             // retain the handle on Main, with no cancellable suspension between
             // the allocation and assignment (which could orphan a Go runtime).
             val created = try {
-                if (destroying || state.getLong("generation") != generation) return
+                if (stopping || destroying || state.getLong("generation") != generation) return
                 val selected = network ?: error("network")
                 val index = java.net.NetworkInterface.getByInetAddress(java.net.InetAddress.getByName(address)).index
                 GoTransport.start(credentials.first, address, selected.prefix, index, credentials.second)
@@ -157,6 +155,8 @@ class BridgeService : Service() {
                     delay(if (status == "connected") 5000 else 1000)
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             releaseLocks()
             reduce(JSONObject().put("type", "error").put("generation", generation).put("code", "transport_failed"))
@@ -183,7 +183,8 @@ class BridgeService : Service() {
         mutableView.value = BridgeView(phase, message, if (runtime != null) mutableView.value.sessions else 0,
             if (runtime != null) network?.address ?: "" else "",
             if (runtime != null) mutableView.value.path else "unknown",
-            if (runtime != null) mutableView.value.stage else "stopped")
+            if (runtime != null) mutableView.value.stage else "stopped",
+            if (runtime != null) state.getString("serverId") else null)
         if (!destroying) getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(message))
     }
 
