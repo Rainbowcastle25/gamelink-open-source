@@ -48,7 +48,21 @@ jobs:
       - run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;29.0.14206865'
       - name: Build Go AAR and Rust JNI libraries, assemble and lint debug
         run: bash scripts/build-android.sh
+      - name: Check Android upload key availability
+        id: signing
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        run: |
+          if [[ "$HAS_KEYSTORE" == true ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "::notice::ANDROID_KEYSTORE_BASE64 is unset in android-beta. Skipping Android signing and artifact upload for this tag."
+          else
+            echo "::error::Set ANDROID_KEYSTORE_BASE64 in android-beta before dispatching a bundle build."
+            exit 1
+          fi
       - name: Sign and verify release bundle
+        if: steps.signing.outputs.enabled == 'true'
         working-directory: apps/android
         env:
           ANDROID_VERSION_CODE: ${{ github.run_number }}
@@ -74,6 +88,7 @@ jobs:
           got=$(keytool -printcert -jarfile "$aab" | fingerprint)
           [[ -n "$want" && "$want" == "$got" ]] || { echo "::error::Unexpected bundle signer"; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.signing.outputs.enabled == 'true'
         with:
           name: gamelink-${{ github.run_number }}-aab
           path: apps/android/app/build/outputs/bundle/release/app-release.aab

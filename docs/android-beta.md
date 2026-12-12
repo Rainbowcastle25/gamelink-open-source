@@ -74,36 +74,41 @@ outside the checkout. Omit all four to build unsigned. Partial settings fail.
 The version name comes from the agent Cargo manifest, which releases keep
 in sync with the desktop. `ANDROID_VERSION_CODE` defaults to 1 locally.
 The [workflow](../.github/workflows/android-release.yml) supplies its run
-number. A rerun reuses the same code, so start a **new** run for each update.
+number. GitHub **Re-run** reuses that number, so Play won't accept the bundle
+over an earlier upload with the same version code. Start a **new run** instead.
 
 ## Rain's Play Console checklist
 
-1. Confirm **com.ensignenterprises.gamelink** before the first Play upload.
+1. Confirm that `privacy@ensignenterprises.com` receives mail or change the
+   contact in [PRIVACY.md](../PRIVACY.md) before publishing the policy URL.
+2. Confirm **com.ensignenterprises.gamelink** before the first Play upload.
    It can be changed until then. Keep the Kotlin/JNI namespace unchanged.
    Create GameLink under **ENZIGN ENTERPRISES LLC**, complete developer
    verification and select Play App Signing. Keep the upload key separate
    from Google's app signing key.
-2. Generate a dedicated upload keystore outside the repository, protect it
+3. Generate a dedicated upload keystore outside the repository, protect it
    and back it up. Create the **android-beta** GitHub environment, restrict
    it to reviewed master and trusted release tags, and add
    `ANDROID_KEYSTORE_BASE64` (base64 of the binary keystore),
    `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.
    Never expose these in a terminal transcript or artifact.
-3. After merging, dispatch **Android beta bundle** on master. Pushing a
+4. After merging, dispatch **Android beta bundle** on master. Pushing a
    `v*` tag also triggers this job and other repository release workflows.
+   Without `ANDROID_KEYSTORE_BASE64`, tag pushes skip signing and artifact
+   upload with a notice. Manual builds require all four secrets.
    Use manual dispatch for beta-only builds. Download and unzip the
    `gamelink-<run number>-aab` artifact. Actions verifies the signature and
    upload certificate and stops there.
-4. Prepare the store listing (name, descriptions, icon, feature graphic,
+5. Prepare the store listing (name, descriptions, icon, feature graphic,
    phone screenshots, category, contact and feedback address). Complete
    applicable App content prompts including ads, audience, rating and app
    access. Describe the hardware and provide safe reviewer access if asked.
    Keep console compatibility labelled experimental.
-5. Publish [the privacy policy](../PRIVACY.md) at a stable public,
+6. Publish [the privacy policy](../PRIVACY.md) at a stable public,
    non-geofenced HTML URL and enter it in Play Console. The app includes
    the same text offline. Complete the foreground-service declaration and
    review Data safety as described below.
-6. In **Testing → Internal testing**, create a release with the signed AAB
+7. In **Testing → Internal testing**, create a release with the signed AAB
    and test notes. Review warnings, select an email list or Google Group
    (up to 100 testers), roll out internally and share the opt-in link.
    Install from Play with a listed account and run the session above.
