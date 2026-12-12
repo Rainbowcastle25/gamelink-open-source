@@ -43,8 +43,10 @@ gameplay.
 ## Opt-in local Tailcat fixture
 
 `TestAndroidTailcatFixture` starts a hermetic relay, authenticated bridge host
-and synthetic discovery responder. Its fixture JSON contains a private key and
-invitation. Keep the fixture in a mode-0700 temporary directory with a
+and synthetic discovery responder, plus the Linux agent with a synthetic
+Bedrock signaling and UDP echo server for phone play. Build the native agent
+first with `bash scripts/check.sh native`. The fixture JSON contains a private
+key and two invitations. Keep the fixture in a mode-0700 temporary directory with a
 mode-0600 file. Never print it, paste it into chat, or attach it to a report.
 The fixture explicitly sets `allowLocalRelay: true` only for this
 instrumentation run. Production Android configuration leaves local relay
@@ -58,6 +60,7 @@ umask 077
 fixture_dir="$(mktemp -d)"
 chmod 700 "$fixture_dir"
 fixture="$fixture_dir/android-fixture.json"
+GAMELINK_AGENT_BINARY="$PWD/core/target/debug/gamelink-agent" \
 GAMELINK_ANDROID_FIXTURE="$fixture" go test -v -count=1 \
   -run '^TestAndroidTailcatFixture$' ./tests/integration
 ```
@@ -71,7 +74,7 @@ adb shell 'run-as com.ensignenterprises.gamelink sh -c "mkdir -p files; umask 07
 cd apps/android
 ./gradlew connectedDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.fixture=true \
-  -Pandroid.testInstrumentationRunnerArguments.class=io.gamelink.app.NativeSandboxTest#actualTailcatFixtureConnectsThroughGoSandboxAndReleasesDiscoveryPort
+  -Pandroid.testInstrumentationRunnerArguments.class=io.gamelink.app.NativeSandboxTest#actualTailcatFixtureForPhoneAndConsole
 ```
 
 After the instrumentation result returns, signal Terminal 1 to stop and remove
@@ -82,8 +85,10 @@ touch "$fixture.stop"
 ```
 
 The instrumentation test deletes its app-side fixture in a `finally` block,
-stops the Go runtime, and checks that UDP port 7551 can be rebound. The fixture
-currently covers Tailcat plus discovery connectivity and cleanup; it does not
-complete a real BDS media session or establish console compatibility. The
+stops the Go runtime, and checks that UDP port 7551 can be rebound. The phone
+portion reserves TCP 19132 to force a fallback, probes metadata,
+submits loopback and active IPv4 offers and checks 4096-byte UDP round trips
+and release of the TCP/UDP pair. It calls the Go binding directly. A synthetic
+exchange cannot establish Minecraft compatibility or background survival. The
 test can fail if the emulator lacks an active private IPv4 interface or local
 DERP reachability.

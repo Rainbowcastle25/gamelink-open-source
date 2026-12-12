@@ -65,7 +65,7 @@ this is the authenticated Tailcat port, not BDS's LAN discovery port.
 
 | Option | Meaning |
 |---|---|
-| `--console-bridge` | Explicitly enable the bridge. Without it, Bedrock keeps the legacy single UDP forward. |
+| `--console-bridge` | Explicitly enable the bridge. Without it, Bedrock uses manual NetherNet and legacy UDP. |
 | `--bedrock-ip` | BDS's actual LAN IPv4; discovery targets this address on UDP 7551 and candidate policy pins to it. |
 | `--bridge-bind-ip` | Agent's LAN IPv4 address used for bridge UDP sockets. |
 | `--media-ports first-last` | Inclusive BDS media UDP port range, maximum 256 ports. |
@@ -156,7 +156,7 @@ to the explicit Console Bridge path.
 |---:|---|---|---|
 | 1 | `games.go` registers Bedrock as UDP-only. | Confirmed | The Bedrock game registry remains UDP. `--console-bridge` is a separate explicit opt-in. |
 | 2 | `server.go` serves one protocol, port and destination per game. | Changed | Default games still do. A bridge-enabled Bedrock game additionally serves authenticated TCP control and UDP media on the same Tailcat game port. |
-| 3 | `client.go` exposes gameplay through localhost listeners. | Confirmed | The Windows desktop tunnel remains loopback-only. Android binds only the selected Wi-Fi LAN discovery/media path while its service runs. |
+| 3 | `client.go` exposes gameplay through localhost listeners. | Confirmed | The Windows desktop tunnel remains loopback-only. Android console discovery/media stays on the selected Wi-Fi. Phone play uses loopback listeners. |
 | 4 | Ordinary UDP drops datagrams larger than 1,232 bytes. | Confirmed | Legacy UDP behavior remains. Only the opt-in bridge fragments/reassembles datagrams up to 65,507 bytes. |
 | 5 | `protect_other.go` does not encrypt secrets at rest outside Windows. | Changed | Windows still uses DPAPI and other Go platforms retain owner-only files. Android app identity/invitations use Keystore AES-GCM in backup-excluded storage. |
 | 6 | Supervisor reconciles each second, writes runtime status on every reconcile, and also has a status timer. | Changed | Config is still checked each poll; unchanged JSON is reused. Runtime writes occur on state changes and the five-second heartbeat. |

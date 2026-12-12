@@ -18,7 +18,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
-data class BridgeView(val phase: String = "idle", val message: String = "Bridge stopped",
+data class BridgeView(val phase: String = "idle", val message: String = "Stopped",
+                      val phone: Boolean = false, val localPort: Int = 0, val gameReachable: String = "unknown",
                       val sessions: Int = 0, val address: String = "",
                       val path: String = "unknown", val stage: String = "stopped", val serverId: String? = null)
 
@@ -31,6 +32,7 @@ class BridgeService : Service() {
     private var runtime: mobile.Runtime? = null
     private var runtimeGeneration = -1L
     private var poll: Job? = null
+    private var phoneLink: PhoneLink? = null
     private var network: WifiNetwork? = null
     private var watcher: WifiNetworks? = null
     private var wake: PowerManager.WakeLock? = null
@@ -42,8 +44,15 @@ class BridgeService : Service() {
     override fun onCreate() {
         super.onCreate()
         getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, "Console bridge", NotificationManager.IMPORTANCE_LOW))
+            NotificationChannel(CHANNEL, "GameLink connections", NotificationManager.IMPORTANCE_LOW))
         watcher = WifiNetworks(this) { networks -> scope.launch {
+            if (!stopping && phoneLink != null && phoneLink != watcher?.phoneLink()) {
+                stopping = true
+                reduce(JSONObject().put("type", "stop"))
+                mutableView.value = BridgeView("error", "Network changed. Start phone play again.")
+                stopSelf()
+                return@launch
+            }
             val selected = network ?: return@launch
             if (!stopping && selected !in networks) {
                 stopping = true
@@ -61,34 +70,43 @@ class BridgeService : Service() {
             return START_NOT_STICKY
         }
         // Promote before any IO, including on duplicate start requests.
-        val message = if (network == null) "Starting console bridge" else mutableView.value.message
+        val phone = intent?.getBooleanExtra("phone", false) == true
+        val running = network != null || phoneLink != null
+        val message = if (running) mutableView.value.message else if (phone) "Starting phone play" else "Starting console bridge"
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION, notification(message),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         else startForeground(NOTIFICATION, notification(message))
-        if (stopping || network != null) return START_NOT_STICKY
+        if (stopping || running) return START_NOT_STICKY
         val id = intent?.getStringExtra("serverId")
         val handle = intent?.getStringExtra("networkId")
-        if (id == null || handle == null ||
-            (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED)) {
+        if (id == null || (!phone && (handle == null ||
+            (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED)))) {
             mutableView.value = BridgeView("error", "Grant local network access and start the bridge from GameLink.")
             stopSelf()
             return START_NOT_STICKY
         }
         scope.launch {
             try {
-                val selected = requireNotNull(watcher?.activeWifi())
-                require(selected.id == handle)
-                network = selected
-                mutableView.value = BridgeView("connecting", message, address = selected.address, serverId = id)
+                val event = if (phone) {
+                    phoneLink = requireNotNull(watcher?.phoneLink())
+                    JSONObject().put("type", "start_phone")
+                } else {
+                    val selected = requireNotNull(watcher?.activeWifi())
+                    require(selected.id == handle)
+                    network = selected
+                    JSONObject().put("type", "start").put("localIpv4", selected.address)
+                }
+                mutableView.value = BridgeView("connecting", message, phone = phone,
+                    address = network?.address.orEmpty(), serverId = id)
                 val server = withContext(Dispatchers.IO) { Repository.get(this@BridgeService).servers().first { it.id == id } }
                 if (stopping) return@launch
-                reduce(JSONObject().put("type", "start").put("server", server.metadata())
-                    .put("localIpv4", selected.address))
+                reduce(event.put("server", server.metadata()))
                 if (state.getString("phase") == "error") stopSelf()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                mutableView.value = BridgeView("error", "Cannot start. Check storage, invitation, and the selected Wi-Fi network.")
+                mutableView.value = BridgeView("error", if (phone) "Cannot start. Check your internet connection and invitation."
+                    else "Cannot start. Check storage, invitation, and the selected Wi-Fi network.")
                 stopSelf()
             }
         }
@@ -112,9 +130,9 @@ class BridgeService : Service() {
     private suspend fun startRuntime(effect: JSONObject) {
         val generation = effect.getLong("generation")
         val id = effect.getString("server_id")
-        val address = effect.getString("local_ipv4")
+        val phone = effect.isNull("local_ipv4")
         try {
-            acquireLocks()
+            if (!phone) acquireLocks()
             val credentials = withContext(Dispatchers.IO) {
                 val repo = Repository.get(this@BridgeService)
                 repo.invitation(id) to repo.privateKey()
@@ -124,9 +142,15 @@ class BridgeService : Service() {
             // the allocation and assignment (which could orphan a Go runtime).
             val created = try {
                 if (stopping || destroying || state.getLong("generation") != generation) return
-                val selected = network ?: error("network")
-                val index = java.net.NetworkInterface.getByInetAddress(java.net.InetAddress.getByName(address)).index
-                GoTransport.start(credentials.first, address, selected.prefix, index, credentials.second)
+                if (phone) {
+                    val config = GoTransport.phoneConfig(credentials.first, requireNotNull(phoneLink))
+                    mobile.Mobile.start(config.toString(), credentials.second)
+                } else {
+                    val selected = requireNotNull(network)
+                    val address = effect.getString("local_ipv4")
+                    val index = java.net.NetworkInterface.getByInetAddress(java.net.InetAddress.getByName(address)).index
+                    GoTransport.start(credentials.first, address, selected.prefix, index, credentials.second)
+                }
             } finally { credentials.second.fill(0) }
             runtime = created
             runtimeGeneration = generation
@@ -136,9 +160,12 @@ class BridgeService : Service() {
                 while (isActive && runtime === created) {
                     val s = withContext(Dispatchers.IO) { JSONObject(created.status()) }
                     val status = s.getString("state")
+                    val health = s.optString("gameReachable", "unknown")
+                    val healthChanged = health != mutableView.value.gameReachable
                     mutableView.value = mutableView.value.copy(sessions = s.optInt("sessions"),
+                        localPort = s.optInt("localPort"), gameReachable = health,
                         path = s.optString("path", "unknown"), stage = s.optString("stage", "connecting"))
-                    if (status != lastStatus) {
+                    if (status != lastStatus || healthChanged) {
                         lastStatus = status
                         if (status == "error" || status == "stopped") {
                             reduce(JSONObject().put("type", "error").put("generation", generation)
@@ -179,12 +206,16 @@ class BridgeService : Service() {
 
     private fun publish() {
         val phase = state.getString("phase")
-        val message = state.optString("message").takeUnless { it == "null" || it.isBlank() } ?: "Bridge stopped"
-        mutableView.value = BridgeView(phase, message, if (runtime != null) mutableView.value.sessions else 0,
-            if (runtime != null) network?.address ?: "" else "",
-            if (runtime != null) mutableView.value.path else "unknown",
-            if (runtime != null) mutableView.value.stage else "stopped",
-            if (runtime != null) state.getString("serverId") else null)
+        val current = mutableView.value
+        val message = when {
+            phase == "connected" && current.phone && current.gameReachable == "no" ->
+                "Host connected. Bedrock server unavailable. Check BDS and the host agent."
+            phase == "connected" && current.phone && current.gameReachable != "yes" ->
+                "Host connected. Bedrock status unknown."
+            else -> state.optString("message").takeUnless { it == "null" || it.isBlank() } ?: "Stopped"
+        }
+        mutableView.value = if (runtime == null) BridgeView(phase, message)
+            else current.copy(phase = phase, message = message)
         if (!destroying) getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(message))
     }
 
@@ -207,7 +238,7 @@ class BridgeService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, BridgeService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle("GameLink Console Bridge").setContentText(message).setContentIntent(open)
+            .setContentTitle("GameLink").setContentText(message).setContentIntent(open)
             .setOngoing(true).setCategory(Notification.CATEGORY_SERVICE)
             .addAction(Notification.Action.Builder(null, "Stop", stop).build()).build()
     }

@@ -31,8 +31,8 @@ on the router or LAN listener is needed.
   absent or zero the [agent](../shim/agent/main.go) and
   [transport server](../shim/transport/server.go) already support manual
   NetherNet on the same tunnel port as legacy UDP. Version 1 selects console
-  discovery and media instead. The existing [mobile runtime](../mobile/runtime.go)
-  only starts the latter. Check the mode against the parsed invite again at
+  discovery and media instead. Before this change the [mobile runtime](../mobile/runtime.go)
+  only started the latter. Check the mode against the parsed invite again at
   start. Never accept a destination from the phone.
 
 ## Implementation and boundaries

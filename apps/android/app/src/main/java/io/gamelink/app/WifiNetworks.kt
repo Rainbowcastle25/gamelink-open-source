@@ -7,6 +7,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import java.net.Inet4Address
 
+data class PhoneLink(val network: Network, val address: android.net.LinkAddress?)
+
 data class WifiNetwork(val network: Network, val address: String, val prefix: Int,
                        val interfaceName: String) {
     val id: String get() = "${network.networkHandle}/$label"
@@ -24,6 +26,7 @@ class WifiNetworks(context: Context, private val changed: (List<WifiNetwork>) ->
         override fun onLinkPropertiesChanged(network: Network, props: android.net.LinkProperties) = update()
     }
     private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLinkPropertiesChanged(network: Network, props: android.net.LinkProperties) = update()
         override fun onAvailable(network: Network) = update()
         override fun onLost(network: Network) = update()
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = update()
@@ -37,6 +40,17 @@ class WifiNetworks(context: Context, private val changed: (List<WifiNetwork>) ->
     fun close() { cm.unregisterNetworkCallback(callback); cm.unregisterNetworkCallback(defaultCallback) }
     private fun update() {
         changed(listOfNotNull(activeWifi()))
+    }
+
+    // Snapshot the default network for Tailcat and local ICE candidates.
+    // This address is never a listener or a LAN permission grant.
+    fun phoneLink(): PhoneLink? {
+        val n = cm.activeNetwork ?: return null
+        val props = cm.getLinkProperties(n) ?: return null
+        val address = props.linkAddresses.firstOrNull {
+            it.address is Inet4Address && !it.address.isLoopbackAddress && !it.address.isLinkLocalAddress
+        }
+        return PhoneLink(n, address)
     }
 
     fun activeWifi(): WifiNetwork? {
