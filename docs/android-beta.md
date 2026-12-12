@@ -1,35 +1,63 @@
 # GameLink Android internal beta
 
-## Scope decision
+## Choose an invitation
 
-Test the **Minecraft Bedrock Console Bridge**. A friend runs a Bedrock
-Dedicated Server (BDS) and the Linux GameLink agent with Console Bridge v1
-enabled. The tester uses an Android phone to bring the remote world's LAN
-advertisement to a trusted home Wi-Fi network, then tries to join from an
-Xbox or PlayStation on that network. The phone carries the session. It does
-not run the game. Console discovery and gameplay still need hardware tests.
+Install this build on a 64-bit Android 8+ phone. Earlier `io.gamelink.app`
+installs have a different identity and need fresh approval. The invite selects
+the mode. Use a trusted host and test world, matching Minecraft versions and
+a multiplayer-enabled account. Keep invites private. Both modes are experimental.
 
-This is the smallest complete path in the repository. The app already
-protects a device identity and invitations with Android Keystore. The Rust
-reducer checks Bedrock, bridge capability and private IPv4 before starting.
-The Go mobile runtime pins the relay, opens authenticated Tailcat TCP and UDP
-connections, forwards native LAN signaling and relays fragmented media.
-The host restricts destinations to the configured BDS address and ports.
-Synthetic peers exercise that path without changing the desktop or agent.
+## Play on this phone
 
-- **Playing on the phone** would need a different mode. The desktop has
-  loopback NetherNet HTTP signaling and negotiated UDP media, but Android's
-  mobile API only starts LAN discovery for bridge invitations. Reusing the
-  desktop tunnel requires a mobile binding, lifecycle and foreground-service
-  design and a check that Android Minecraft accepts the loopback address.
-  A single UDP forward is insufficient.
-- **Managing a desktop host** would need a new remote control channel. The
-  admin interface is loopback-only by design. A game invitation grants no
-  admin rights.
-- No hosting, other games, ordinary Bedrock invitations, VPN or iOS support
-  in this beta. [PC validation](validation.md) remains separate.
+**Host.** Run a current Linux GameLink agent with manual NetherNet support
+and Bedrock Dedicated Server (BDS). Use an ordinary `minecraft-bedrock` game
+without `--console-bridge`. A host offering both modes needs a separate
+ordinary game and approval. For example, if BDS advertises `192.168.1.20`,
+uses TCP 19132 for signaling and has `server-udp-ports=19140-19145`, run
+these commands under the same agent account and configuration directory.
 
-## Try one session
+```sh
+# On an initialized agent, add the game once.
+gamelink-agent games add --type minecraft-bedrock --id phone --name "Our world" \
+  --dest 192.168.1.20:19132 --media-ports 19140-19145
+# Replace the quoted placeholder with the full public key from the phone.
+gamelink-agent devices approve --game phone --key '<phone-public-key>' --label "Phone"
+gamelink-agent invite --game phone
+```
+
+Send the invitation privately. Keep `gamelink-agent serve` running (a running
+service reloads changes). The agent must reach BDS at its advertised IPv4
+address and media ports. See [setup and limits](bedrock-research.md#desktop-manual-server-connections).
+Keep Minecraft authentication and allowlists enabled as appropriate. No
+discovery port, router change or console is needed.
+
+**Player**
+
+1. On Wi-Fi or mobile data, open GameLink, tap **Copy public key** and send
+   it to the host for approval. Paste the ordinary invite, tap **Import
+   invitation** and select the server labelled **Play on this phone**.
+2. Tap **Play on this phone**. Allow notifications for easy stopping.
+   Wait for **Connected** and check for any Bedrock availability warning.
+   **Unreachable** can mean the host is offline or approval is missing.
+   Only apps on this phone can reach the local game listener.
+3. Tap **Copy address** and note the displayed port (also available via
+   **Copy port**). Leave GameLink running.
+   Open Minecraft on this phone. Enable mobile data in Minecraft if prompted.
+   Choose **Play → Servers → Add Server**, give it a name, paste `127.0.0.1`
+   in **Server Address** and enter the displayed number separately in **Port**.
+   Usually it is `19132`. Check each time, especially when reusing a saved entry.
+4. Save and join. Confirm the expected world and verify any server trust
+   prompt with the host. Leave the world and tap **Stop** in GameLink or the
+   notification. After a network change, start again. Mobile data charges may apply.
+
+For the first hardware test, move, place and break blocks, and keep playing
+with Minecraft foreground for several minutes. Confirm Stop disconnects,
+then reconnect. Repeat with Wi-Fi off on cellular. Report versions, network
+type, the last successful step, any address or trust rejection and **Copy
+safe diagnostics** privately. Do not send keys, invitations or signaling data.
+See the [design and platform evidence](android-phone-join.md).
+
+## Play on a console
 
 1. Host the world with matching Bedrock versions. Follow the [Linux host
    setup](android-console-bridge.md#configure-the-linux-host), including
@@ -37,9 +65,8 @@ Synthetic peers exercise that path without changing the desktop or agent.
    and the actual BDS media port range. Use a trusted host and a test world.
 2. Install GameLink on a 64-bit Android 8+ phone. Choose **Copy public key**.
    The host approves that key for this game and privately sends the resulting
-   invitation. Treat the invitation like a password. A normal desktop invite
-   won't work. The new package is a separate install from `io.gamelink.app`,
-   so earlier debug testers need fresh approval.
+   invitation. Treat the invitation like a password. A normal Bedrock invite
+   selects phone play.
 3. Paste the invitation and choose **Import invitation**. Check the server
    and active home Wi-Fi (private IPv4, no VPN or client isolation). Grant
    local network access on API 37+. Allow notifications for the Stop action.
@@ -121,14 +148,16 @@ over an earlier upload with the same version code. Start a **new run** instead.
   for new phone apps. GameLink targets 37, minimum 26, arm64 and x86_64.
 - The manifest declares `FOREGROUND_SERVICE` and
   `FOREGROUND_SERVICE_CONNECTED_DEVICE`. The service uses `connectedDevice`
-  for live network interaction with a console. Its multicast lock uses
+  for live network interaction with a console or remote game host. The
+  console multicast lock uses
   `CHANGE_WIFI_MULTICAST_STATE`, a qualifying
   [Android prerequisite](https://developer.android.com/develop/background-work/services/fgs/service-types#connected-device).
   In [App content](https://support.google.com/googleplay/android-developer/answer/13392821)
   select continuous data transfer to an external device. Explain that
   deferral prevents discovery and interruption drops the session. Provide a
-  video link showing setup, user start, console interaction, notification and
-  Stop. Hide keys and invitations. Approval remains Google's decision.
+  video link showing setup, user start, both play modes, notification and
+  Stop. Confirm the phone use case is eligible before distribution. Hide
+  keys and invitations. Approval remains Google's decision.
 - [Data safety](https://support.google.com/googleplay/android-developer/answer/10787469)
   is exempt while exclusively on internal testing. Complete it before a
   closed, open or production release. Review public identifiers, network
@@ -136,7 +165,28 @@ over an earlier upload with the same version code. Start a **new run** instead.
   [User Data policy](https://support.google.com/googleplay/android-developer/answer/10144311).
   Absence of publisher analytics alone does not settle the form.
 
-## Verification on this branch
+## Phone play verification
+
+On the API 37 x86_64 emulator with 16 KiB pages, all eight [sandbox
+tests](android-sandbox-tests.md) passed with network and fixture checks
+enabled. The phone test called the mobile binding against a local Tailcat
+relay and the Linux agent in front of a synthetic Bedrock endpoint. With
+TCP 19132 occupied, the reported fallback handled GET and POST signaling
+and a 4096-byte UDP echo for both loopback and active-interface offers.
+Stop released both ports. Console discovery then connected and released
+UDP 7551. The private fixture used the test relay opt-in and LAN permission.
+
+A separate UI smoke test revoked LAN permission, imported an ordinary
+invite, started phone play without Wi-Fi consent, saw **Unreachable** for
+an offline relay and stopped the service. A console invite still showed
+the Wi-Fi trust and LAN permission gates. The connected copy buttons and
+Minecraft paste remain manual checks.
+
+This verifies forwarding. No Android Minecraft client, real BDS, physical
+device, cellular carrier, background gameplay or console was tested.
+Loopback acceptance, authentication and sustained play remain open.
+
+## Earlier Console Bridge and signing checks (PR #30)
 
 - `bash scripts/check.sh android` built the AAR, Rust JNI, debug APK and
   instrumentation APK and passed dependency exclusions and lint. Lint had
@@ -170,8 +220,7 @@ A separate local UI smoke test opened and closed the privacy dialog, imported
 a generated bridge invite, granted Wi-Fi consent, started the service against
 an offline test host, observed **Unreachable** and stopped it. A first attempt
 with simulated keystrokes was rejected. Setting the complete invitation in
-the field in one operation succeeded. The repository also rejected a generated
-ordinary Bedrock invite and round-tripped and removed the bridge invite.
+the field in one operation succeeded. That build only accepted bridge invitations.
 
 **Unverified** — no real Minecraft client, BDS, physical phone, Xbox or
 PlayStation session. Screen-off reliability, network changes and revocation
