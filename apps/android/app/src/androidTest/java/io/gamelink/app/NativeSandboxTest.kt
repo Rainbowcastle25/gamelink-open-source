@@ -28,6 +28,36 @@ class NativeSandboxTest {
     private val targetContext get() = instrumentation.targetContext
 
     @Test
+    fun betaIncludesPrivacyPolicyAndUsesPlayPackage() {
+        assertEquals("com.ensignenterprises.gamelink", targetContext.packageName)
+        val text = targetContext.assets.open("PRIVACY.md").bufferedReader().use { it.readText() }
+        assertTrue(text.contains("privacy@ensignenterprises.com"))
+    }
+
+    @Test
+    fun onlyBridgeInvitationsCanBeSelectedAndStarted() {
+        val server = SavedServer("world", "Test", "minecraft-bedrock", 1)
+        for (candidate in listOf(server, server.copy(bridgeVersion = 0), server.copy(bridgeVersion = 2),
+                server.copy(game = "minecraft-java"))) {
+            val result = Core.reduce(JSONObject().put("phase", "idle").put("generation", 0),
+                JSONObject().put("type", "start").put("server", candidate.metadata())
+                    .put("localIpv4", "192.168.1.44"))
+            assertEquals(candidate == server, candidate.supportsBridge)
+            assertEquals(candidate.supportsBridge, result.getJSONArray("effects").length() == 1)
+        }
+    }
+
+    @Test
+    fun wifiSelectionChangesWithInterfaceAddressOrSubnet() {
+        val network = targetContext.getSystemService(ConnectivityManager::class.java).activeNetwork
+        assumeTrue("needs an active network", network != null)
+        val selected = WifiNetwork(requireNotNull(network), "192.168.1.44", 24, "wlan0")
+        assertNotEquals(selected.id, selected.copy(prefix = 16).id)
+        assertNotEquals(selected.id, selected.copy(address = "192.168.1.45").id)
+        assertNotEquals(selected.id, selected.copy(interfaceName = "wlan1").id)
+    }
+
+    @Test
     fun secretStoreEncryptsAndPersistsWithinAnIsolatedDirectory() {
         val isolatedDir = File(
             targetContext.cacheDir,
