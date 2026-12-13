@@ -40,15 +40,21 @@ func loopbackInterfaceIndex(t *testing.T) int {
 }
 
 func TestStartRequiresPrivateLANAndExplicitLoopbackOptIn(t *testing.T) {
-	for _, cfg := range []runtimeConfig{
-		{LANIPv4: "127.0.0.2"},
-		{LANIPv4: "8.8.8.8", AllowLocalRelay: true},
-		{LANIPv4: "169.254.1.2", AllowLocalRelay: true},
-	} {
-		b, _ := json.Marshal(cfg)
-		if _, err := Start(string(b), nil); err == nil {
-			t.Fatalf("accepted invalid LAN selection %+v", cfg)
+	identity, err := GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(identity)
+	invitation := mobileTestInvitation(t, 1)
+	for _, ip := range []string{"8.8.8.8", "169.254.1.2"} {
+		b, _ := json.Marshal(runtimeConfig{Invitation: invitation, LANIPv4: ip, AllowLocalRelay: true})
+		if r, err := Start(string(b), identity); err == nil {
+			r.Stop()
+			t.Fatalf("accepted invalid LAN selection %s", ip)
 		}
+	}
+	if validMobileLAN(netip.MustParseAddr("127.0.0.2"), false) {
+		t.Fatal("accepted loopback for production console discovery")
 	}
 }
 
@@ -126,5 +132,57 @@ func TestPrivateLANValidation(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("validMobileLAN(%s,%t) = %t, want %t", tc.ip, tc.loop, got, tc.want)
 		}
+	}
+}
+
+func TestPhoneRequiresOrdinaryBedrockAndStopsPendingJoin(t *testing.T) {
+	identity, err := GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(identity)
+	cfg := runtimeConfig{Phone: true, Invitation: mobileTestInvitation(t, 1), AllowLocalRelay: true}
+	start := func() (*Runtime, error) {
+		b, _ := json.Marshal(cfg)
+		return Start(string(b), identity)
+	}
+	if r, err := start(); err == nil {
+		r.Stop()
+		t.Fatal("accepted bridge invitation for phone")
+	}
+	cfg.Invitation = mobileTestInvitation(t, 0)
+	ordinary, _, err := invite.Parse(cfg.Invitation, invite.Options{AllowLocalRelay: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := ordinary
+	other.Game = games.Factorio
+	wrongGame, err := invite.Encode(other, invite.Options{AllowLocalRelay: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(runtimeConfig{Phone: true, Invitation: wrongGame, AllowLocalRelay: true})
+	if r, err := Start(string(b), identity); err == nil {
+		r.Stop()
+		t.Fatal("phone mode accepted a non-Bedrock UDP invitation")
+	}
+	cfg.AllowLocalRelay = false
+	if r, err := start(); err == nil {
+		r.Stop()
+		t.Fatal("production phone accepted a private relay")
+	}
+	cfg.AllowLocalRelay = true
+	r, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Stop()
+	r.Stop()
+	if strings.Contains(r.Status(), cfg.Invitation) || strings.Contains(r.Status(), string(identity)) {
+		t.Fatal("phone status leaked credentials")
+	}
+	var s runtimeStatus
+	if json.Unmarshal([]byte(r.Status()), &s) != nil || s.State != "stopped" || s.LocalPort != 0 {
+		t.Fatal("phone did not stop cleanly")
 	}
 }

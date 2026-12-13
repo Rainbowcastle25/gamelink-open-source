@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gamelink-project/gamelink/shim/consolebridge"
+	"github.com/gamelink-project/gamelink/shim/games"
 	"github.com/gamelink-project/gamelink/shim/invite"
 	"github.com/gamelink-project/gamelink/shim/security"
 	"github.com/gamelink-project/gamelink/shim/transport"
@@ -22,6 +23,7 @@ import (
 const runtimeDialTimeout = 25 * time.Second
 
 type runtimeConfig struct {
+	Phone           bool   `json:"phone"`
 	Invitation      string `json:"invitation"`
 	LANIPv4         string `json:"lanIPv4"`
 	LANPrefix       int    `json:"lanPrefix"`
@@ -30,15 +32,17 @@ type runtimeConfig struct {
 }
 
 type runtimeStatus struct {
-	State    string `json:"state"`
-	Message  string `json:"message"`
-	Code     string `json:"code,omitempty"`
-	Stage    string `json:"stage"`
-	Path     string `json:"path"`
-	Sessions int    `json:"sessions"`
+	LocalPort     int    `json:"localPort,omitempty"`
+	GameReachable string `json:"gameReachable,omitempty"`
+	State         string `json:"state"`
+	Message       string `json:"message"`
+	Code          string `json:"code,omitempty"`
+	Stage         string `json:"stage"`
+	Path          string `json:"path"`
+	Sessions      int    `json:"sessions"`
 }
 
-// Runtime owns a cancellable bridge connection. It never persists secrets.
+// Runtime owns a cancellable phone or console connection. It never persists secrets.
 type Runtime struct {
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -56,39 +60,55 @@ type Runtime struct {
 // It returns before dialing so callers can always Stop a pending connection.
 func Start(configJSON string, privateKey []byte) (*Runtime, error) {
 	if len(configJSON) > 16384 {
-		return nil, errors.New("invalid bridge configuration")
+		return nil, errors.New("invalid connection configuration")
 	}
 	var cfg runtimeConfig
 	d := json.NewDecoder(strings.NewReader(configJSON))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&cfg); err != nil {
-		return nil, errors.New("invalid bridge configuration")
+		return nil, errors.New("invalid connection configuration")
 	}
 	var extra any
 	if d.Decode(&extra) != io.EOF {
-		return nil, errors.New("invalid bridge configuration")
-	}
-	ip, err := netip.ParseAddr(cfg.LANIPv4)
-	if err != nil || !validMobileLAN(ip, cfg.AllowLocalRelay) {
-		return nil, errors.New("a private local IPv4 address is required")
-	}
-	if !((cfg.LANPrefix == 0 && cfg.InterfaceIndex == 0) || (cfg.LANPrefix > 0 && cfg.LANPrefix <= 32 && cfg.InterfaceIndex > 0)) {
-		return nil, errors.New("invalid selected network")
-	}
-	prefix, index, err := consolebridge.ResolveLAN(ip, cfg.LANPrefix, cfg.InterfaceIndex)
-	if err != nil || !prefix.Contains(ip) || index <= 0 {
-		return nil, errors.New("selected Wi-Fi network is unavailable")
+		return nil, errors.New("invalid connection configuration")
 	}
 	inv, _, err := invite.Parse(cfg.Invitation, invite.Options{AllowLocalRelay: cfg.AllowLocalRelay})
 	if err != nil {
 		return nil, errors.New("invalid invitation")
 	}
-	if inv.ConsoleBridge != 1 {
+	if inv.Game != games.MinecraftBedrock || inv.Proto != games.UDP || (cfg.Phone && inv.ConsoleBridge != 0) || (!cfg.Phone && inv.ConsoleBridge != 1) {
 		return nil, errors.New("unsupported_bridge")
 	}
 	var priv key.NodePrivate
 	if err := priv.UnmarshalText(append([]byte(nil), privateKey...)); err != nil || priv.IsZero() {
 		return nil, errors.New("invalid device private key")
+	}
+	var ip netip.Addr
+	var prefix netip.Prefix
+	var index int
+	if cfg.Phone {
+		// Android supplies the default network for netmon and ICE filtering.
+		// Never bind the game listener to it. A loopback-only offer also works.
+		if cfg.LANIPv4 != "" {
+			ip, err = netip.ParseAddr(cfg.LANIPv4)
+			prefix = netip.PrefixFrom(ip, cfg.LANPrefix)
+			index = cfg.InterfaceIndex
+			if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || !prefix.IsValid() || index <= 0 {
+				return nil, errors.New("invalid active network")
+			}
+		}
+	} else {
+		ip, err = netip.ParseAddr(cfg.LANIPv4)
+		if err != nil || !validMobileLAN(ip, cfg.AllowLocalRelay) {
+			return nil, errors.New("a private local IPv4 address is required")
+		}
+		if !((cfg.LANPrefix == 0 && cfg.InterfaceIndex == 0) || (cfg.LANPrefix > 0 && cfg.LANPrefix <= 32 && cfg.InterfaceIndex > 0)) {
+			return nil, errors.New("invalid selected network")
+		}
+		prefix, index, err = consolebridge.ResolveLAN(ip, cfg.LANPrefix, cfg.InterfaceIndex)
+		if err != nil || !prefix.Contains(ip) || index <= 0 {
+			return nil, errors.New("selected Wi-Fi network is unavailable")
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	clearPlatform := setPlatformLANInterface(ip, prefix, index)
@@ -120,7 +140,13 @@ func (r *Runtime) run(ctx context.Context, inv invite.Invite, priv key.NodePriva
 		if wasReady {
 			r.setStatus("reconnecting", "Reconnecting", "unknown")
 		}
-		ready, err := r.runSession(ctx, inv, priv, ip, prefix, index, allowLocal)
+		var ready bool
+		var err error
+		if inv.ConsoleBridge == 0 {
+			ready, err = r.runPhone(ctx, inv, priv, allowLocal)
+		} else {
+			ready, err = r.runSession(ctx, inv, priv, ip, prefix, index, allowLocal)
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -154,6 +180,44 @@ func (r *Runtime) run(ctx context.Context, inv invite.Invite, priv key.NodePriva
 				backoff = 30 * time.Second
 			}
 		}
+	}
+}
+
+// Join owns the loopback TCP/UDP pair, per-offer media and reconnects.
+// Only the outer loop retries a failed initial handshake. Never expose raw
+// transport errors, relay addresses or invitation details to Android.
+func (r *Runtime) runPhone(ctx context.Context, inv invite.Invite, priv key.NodePrivate, allowLocal bool) (bool, error) {
+	r.setStage("tailcat")
+	tunnel, err := transport.Join(ctx, transport.TunnelOptions{
+		Game: inv.Game, Proto: inv.Proto, Addr: tailcat.Addr(inv.Addr), TunnelPort: inv.Port,
+		PreferPort: 19132, Identity: priv, AllowLocalRelay: allowLocal, AutoReconnect: true,
+		OnStatus: r.phoneStatus,
+	})
+	if err != nil {
+		return false, err
+	}
+	// Join uses the caller context for setup only. The established tunnel
+	// has its own lifetime and must be explicitly stopped on cancellation.
+	select {
+	case <-ctx.Done():
+	case <-tunnel.Done():
+	}
+	tunnel.Stop()
+	return true, nil
+}
+
+func (r *Runtime) phoneStatus(s transport.Status) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return
+	}
+	switch s.State {
+	case transport.StateConnected:
+		r.status = runtimeStatus{State: "connected", Message: s.Message, Stage: "bedrock", Path: string(s.Path),
+			LocalPort: s.LocalPort, GameReachable: s.GameReachable}
+	case transport.StateReconnecting, transport.StateUnreachable:
+		r.status = runtimeStatus{State: string(s.State), Message: "Waiting for host", Stage: "tailcat", Path: "unknown"}
 	}
 }
 

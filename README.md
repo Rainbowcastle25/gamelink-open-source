@@ -41,7 +41,7 @@ Other games come later; see the [roadmap](docs/roadmap.md).
 │ Minecraft          │                                  │  game server         │
 │  ↓ 127.0.0.1:25565 │                                  │  127.0.0.1:25565     │
 │ GameLink (Windows) │  ── encrypted WireGuard (Tailcat) │        ↑             │
-│ Android bridge    │ ═══════════════════════════════► │  GameLink host       │
+│ GameLink (Android)│ ═══════════════════════════════► │  GameLink host       │
 └────────────────────┘   direct, or via a relay if the   └──────────────────────┘
                          NAT cannot be crossed
 ```
@@ -62,6 +62,9 @@ Other games come later; see the [roadmap](docs/roadmap.md).
   approve or dismiss join requests, and manage approved devices.
 - **Tailcat** provides the encrypted transport: WireGuard, direct UDP
   hole-punching, and a DERP relay fallback when a direct path is impossible.
+- **[Play on this phone](docs/android-beta.md#play-on-this-phone)** uses an
+  ordinary Bedrock invitation. Enter the displayed loopback address and port
+  in Minecraft on Android. Real phone gameplay still needs testing.
 - **Android Console Bridge** is an explicit LAN-to-LAN extension for Bedrock
   consoles. The phone is approved for a game, then forwards console discovery
   and encrypted media over Tailcat to the configured Bedrock server. Consoles
@@ -240,8 +243,8 @@ diagnostics. GameLink is **not** "100% secure"; read the
   Factorio, Minecraft Bedrock). See the [real-game validation matrix and test
   procedure](docs/validation.md).
 - The Windows desktop and Linux host agent are for PC play. Desktop hosting
-  has automated tunnel and announcement coverage. The Android app is
-  an experimental Bedrock console bridge; direct Xbox/PlayStation hardware,
+  has automated tunnel and announcement coverage. The Android app has
+  experimental Bedrock phone and console modes. Xbox/PlayStation hardware,
   screen-off operation, revocation while consoles are active, Wi-Fi-loss
   recovery, battery use, and thermal behavior still need validation. No iOS
   client is supported; iOS has separate local-network and background-service

@@ -15,7 +15,11 @@ import org.junit.Test
 import org.junit.Assume.assumeTrue
 import org.junit.runner.RunWith
 import java.io.File
+import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -35,7 +39,7 @@ class NativeSandboxTest {
     }
 
     @Test
-    fun onlyBridgeInvitationsCanBeSelectedAndStarted() {
+    fun invitationSelectsExactlyOneBedrockMode() {
         val server = SavedServer("world", "Test", "minecraft-bedrock", 1)
         for (candidate in listOf(server, server.copy(bridgeVersion = 0), server.copy(bridgeVersion = 2),
                 server.copy(game = "minecraft-java"))) {
@@ -44,6 +48,11 @@ class NativeSandboxTest {
                     .put("localIpv4", "192.168.1.44"))
             assertEquals(candidate == server, candidate.supportsBridge)
             assertEquals(candidate.supportsBridge, result.getJSONArray("effects").length() == 1)
+            val phone = Core.reduce(JSONObject().put("phase", "idle").put("generation", 0),
+                JSONObject().put("type", "start_phone").put("server", candidate.metadata()))
+            assertEquals(candidate == server.copy(bridgeVersion = 0), candidate.supportsPhone)
+            assertEquals(candidate.supportsPhone, phone.getJSONArray("effects").length() == 1)
+            if (candidate.supportsPhone) assertTrue(phone.getJSONArray("effects").getJSONObject(0).isNull("local_ipv4"))
         }
     }
 
@@ -55,6 +64,21 @@ class NativeSandboxTest {
         assertNotEquals(selected.id, selected.copy(prefix = 16).id)
         assertNotEquals(selected.id, selected.copy(address = "192.168.1.45").id)
         assertNotEquals(selected.id, selected.copy(interfaceName = "wlan1").id)
+    }
+
+    @Test
+    fun phoneNetworkUsesStableAddressAndFallsBackToLoopback() {
+        val address = InetAddress.getByName("192.0.2.44") as Inet4Address
+        val link = PhoneLink(42, address, 24)
+        assertEquals(link, PhoneLink(42, InetAddress.getByAddress(address.address) as Inet4Address, 24))
+        assertNotEquals(link, link.copy(handle = 43))
+        assertNotEquals(link, link.copy(prefix = 16))
+        assertNotEquals(link, link.copy(address = null))
+        for (candidate in listOf(link, link.copy(address = null))) {
+            val config = GoTransport.phoneConfig("test", candidate)
+            assertTrue(config.getBoolean("phone"))
+            assertFalse(config.has("lanIPv4") || config.has("lanPrefix") || config.has("interfaceIndex"))
+        }
     }
 
     @Test
@@ -183,7 +207,7 @@ class NativeSandboxTest {
     }
 
     @Test
-    fun actualTailcatFixtureConnectsThroughGoSandboxAndReleasesDiscoveryPort() {
+    fun actualTailcatFixtureForPhoneAndConsole() {
         assumeTrue(
             "Set instrumentation argument fixture=true after publishing android-fixture.json",
             InstrumentationRegistry.getArguments().getString("fixture") == "true"
@@ -197,6 +221,7 @@ class NativeSandboxTest {
         val privateKey = Base64.decode(fixture.getString("privateKey"), Base64.DEFAULT)
         var runtime: mobile.Runtime? = null
         try {
+            checkPhoneTunnel(fixture.getString("phone"), privateKey)
             val cm = targetContext.getSystemService(ConnectivityManager::class.java)
             val active = cm.activeNetwork ?: throw AssertionError("no active network")
             val properties = cm.getLinkProperties(active) ?: throw AssertionError("no active link properties")
@@ -252,6 +277,64 @@ class NativeSandboxTest {
             socket.close()
         }
     }
+
+    private fun checkPhoneTunnel(invitation: String, key: ByteArray) {
+        val loop = InetAddress.getByName("127.0.0.1")
+        val link = requireNotNull(WifiNetworks(targetContext) {}.phoneLink())
+        val config = GoTransport.phoneConfig(invitation, link)
+        assertFalse(config.optBoolean("allowLocalRelay"))
+        val occupied = ServerSocket(19132, 1, loop)
+        val port = occupied.use {
+            val runtime = mobile.Mobile.start(config.put("allowLocalRelay", true).toString(), key)
+            try {
+                val deadline = android.os.SystemClock.elapsedRealtime() + 45_000
+                var status = JSONObject(runtime.status())
+                while (status.optString("state") != "connected" && android.os.SystemClock.elapsedRealtime() < deadline) {
+                    Thread.sleep(250)
+                    status = JSONObject(runtime.status())
+                }
+                assertEquals("connected", status.getString("state"))
+                assertEquals("yes", status.getString("gameReachable"))
+                val port = status.getInt("localPort")
+                assertNotEquals(19132, port)
+                assertTrue(signal(port, "GET /v1/join").contains("Synthetic BDS"))
+                // Exercise both loopback and Android's actual interface snapshot.
+                for (address in listOf(loop, requireNotNull(link.address))) {
+                    DatagramSocket(0, address).use { player ->
+                        val offer = "v=0\r\na=candidate:a 1 UDP 1 ${address.hostAddress} ${player.localPort} typ host\r\n"
+                        val answer = signal(port, "POST /v1/join/android-test", offer)
+                        val candidate = answer.lineSequence().first { it.startsWith("a=candidate:") }.split(" ")
+                        assertEquals("127.0.0.1", candidate[4])
+                        val bytes = ByteArray(4096) { it.toByte() }
+                        val target = InetSocketAddress(loop, candidate[5].toInt())
+                        player.soTimeout = 5000
+                        player.send(DatagramPacket(bytes, bytes.size, target))
+                        val reply = DatagramPacket(ByteArray(bytes.size + 1), bytes.size + 1)
+                        player.receive(reply)
+                        assertEquals(target, reply.socketAddress)
+                        assertTrue(bytes.contentEquals(reply.data.copyOf(reply.length)))
+                    }
+                }
+                port
+            } finally {
+                runtime.stop()
+                assertEquals("stopped", JSONObject(runtime.status()).getString("state"))
+            }
+        }
+        ServerSocket(port, 1, loop).close()
+        DatagramSocket(port, loop).close()
+    }
+
+    private fun signal(port: Int, request: String, body: String = ""): String =
+        Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 10000
+            val wire = "$request HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n" +
+                "Content-Type: application/sdp\r\nContent-Length: ${body.length}\r\n\r\n$body"
+            socket.getOutputStream().write(wire.toByteArray())
+            val response = socket.getInputStream().bufferedReader().readText()
+            assertTrue("signaling failed: ${response.lineSequence().first()}", response.startsWith("HTTP/1.1 200"))
+            response.substringAfter("\r\n\r\n")
+        }
 
     private fun grantLocalNetworkPermissionIfRequired() {
         if (Build.VERSION.SDK_INT < 37) return

@@ -57,7 +57,7 @@ pub enum Effect {
         generation: u64,
         server_id: String,
         name: String,
-        local_ipv4: String,
+        local_ipv4: Option<String>,
     },
     StopTransport {
         generation: u64,
@@ -92,6 +92,9 @@ enum Event {
     Start {
         server: ServerMetadata,
         local_ipv4: String,
+    },
+    StartPhone {
+        server: ServerMetadata,
     },
     Stop,
     NetworkLost {
@@ -136,46 +139,9 @@ fn reduce(mut state: State, event: Event) -> Result<Reduction, ReduceError> {
     let mut effects = Vec::new();
     match event {
         Event::Start { server, local_ipv4 } => {
-            if matches!(state.phase, Phase::Connecting | Phase::Connected)
-                && state.server_id.as_deref() == Some(server.id.as_str())
-            {
-                return Ok(Reduction { state, effects });
-            }
-            if let Err(message) = validate_server(&server) {
-                stop_current(&mut state, &mut effects)?;
-                state.phase = Phase::Error;
-                state.message = Some(message.to_owned());
-                state.name = None;
-                state.server_id = None;
-                return Ok(Reduction { state, effects });
-            }
-            let address: Ipv4Addr = match local_ipv4.parse::<Ipv4Addr>() {
-                Ok(ip) if ip.is_private() => ip,
-                _ => {
-                    stop_current(&mut state, &mut effects)?;
-                    state.phase = Phase::Error;
-                    state.message = Some(
-                        "Choose a private IPv4 address on the same Wi-Fi network as the console."
-                            .to_owned(),
-                    );
-                    state.name = None;
-                    state.server_id = None;
-                    return Ok(Reduction { state, effects });
-                }
-            };
-            stop_current(&mut state, &mut effects)?;
-            state.generation = next_generation(state.generation)?;
-            state.phase = Phase::Connecting;
-            state.message = Some(format!("Starting bridge for {}…", server.name));
-            state.name = Some(server.name.clone());
-            state.server_id = Some(server.id.clone());
-            effects.push(Effect::StartTransport {
-                generation: state.generation,
-                server_id: server.id,
-                name: server.name,
-                local_ipv4: address.to_string(),
-            });
+            return start(state, server, Some(local_ipv4));
         }
+        Event::StartPhone { server } => return start(state, server, None),
         Event::Stop => {
             stop_current(&mut state, &mut effects)?;
             state.phase = Phase::Idle;
@@ -233,6 +199,53 @@ fn reduce(mut state: State, event: Event) -> Result<Reduction, ReduceError> {
     Ok(Reduction { state, effects })
 }
 
+fn start(
+    mut state: State,
+    server: ServerMetadata,
+    local_ipv4: Option<String>,
+) -> Result<Reduction, ReduceError> {
+    let mut effects = Vec::new();
+    if matches!(state.phase, Phase::Connecting | Phase::Connected)
+        && state.server_id.as_deref() == Some(server.id.as_str())
+    {
+        return Ok(Reduction { state, effects });
+    }
+    if let Err(message) = validate_server(&server, local_ipv4.is_none()) {
+        stop_current(&mut state, &mut effects)?;
+        state.phase = Phase::Error;
+        state.message = Some(message.to_owned());
+        state.name = None;
+        state.server_id = None;
+        return Ok(Reduction { state, effects });
+    }
+    if let Some(address) = &local_ipv4 {
+        if !address.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_private()) {
+            stop_current(&mut state, &mut effects)?;
+            state.phase = Phase::Error;
+            state.message = Some(
+                "Choose a private IPv4 address on the same Wi-Fi network as the console."
+                    .to_owned(),
+            );
+            state.name = None;
+            state.server_id = None;
+            return Ok(Reduction { state, effects });
+        }
+    };
+    stop_current(&mut state, &mut effects)?;
+    state.generation = next_generation(state.generation)?;
+    state.phase = Phase::Connecting;
+    state.message = Some(format!("Connecting to {}…", server.name));
+    state.name = Some(server.name.clone());
+    state.server_id = Some(server.id.clone());
+    effects.push(Effect::StartTransport {
+        generation: state.generation,
+        server_id: server.id,
+        name: server.name,
+        local_ipv4,
+    });
+    Ok(Reduction { state, effects })
+}
+
 fn stop_current(state: &mut State, effects: &mut Vec<Effect>) -> Result<(), ReduceError> {
     if state.phase != Phase::Idle && state.phase != Phase::Error {
         let old_generation = state.generation;
@@ -244,7 +257,7 @@ fn stop_current(state: &mut State, effects: &mut Vec<Effect>) -> Result<(), Redu
     Ok(())
 }
 
-fn validate_server(server: &ServerMetadata) -> Result<(), &'static str> {
+fn validate_server(server: &ServerMetadata, phone: bool) -> Result<(), &'static str> {
     // Metadata comes from Go's canonical invitation parser. These checks bound
     // native UI/effect output without trying to parse or authorize invitations.
     if server.game != "minecraft-bedrock"
@@ -260,7 +273,14 @@ fn validate_server(server: &ServerMetadata) -> Result<(), &'static str> {
     {
         // An invalid metadata record is treated as an unsupported host rather
         // than allowing untrusted strings to reach the Android effect runner.
-        return Err("This Bedrock server invitation is not compatible with the console bridge.");
+        return Err("This Bedrock server invitation is not compatible.");
+    }
+    if phone {
+        return if server.bridge_version == Some(0) && server.capabilities.is_empty() {
+            Ok(())
+        } else {
+            Err("Use an ordinary Bedrock invitation to play on this phone.")
+        };
     }
     if server.bridge_version != Some(1) && !server.capabilities.iter().any(|v| v == "console-v1") {
         return Err(error_message("unsupported_bridge"));
@@ -283,7 +303,7 @@ fn error_message(code: &str) -> &'static str {
             "The server may be offline, or this device may need approval."
         }
         "network_lost" => "The network changed. Start the bridge again when Wi-Fi is ready.",
-        _ => "The bridge stopped unexpectedly. Try again or check the host agent status.",
+        _ => "GameLink stopped unexpectedly. Try again or check the host agent status.",
     }
 }
 
@@ -334,6 +354,33 @@ mod tests {
     }
 
     #[test]
+    fn phone_needs_ordinary_bedrock_and_no_lan_selection() {
+        for (game, version, accepted) in [
+            ("minecraft-bedrock", 0, true),
+            ("minecraft-bedrock", 1, false),
+            ("minecraft-bedrock", 2, false),
+            ("minecraft-java", 0, false),
+        ] {
+            let event = serde_json::json!({"type":"start_phone", "server":{
+                "id":"world", "name":"World", "game":game, "bridgeVersion":version
+            }});
+            let result = reduce_to(&input(&State::default(), &event.to_string()));
+            assert_eq!(result.state.phase == Phase::Connecting, accepted);
+            if accepted {
+                assert!(matches!(
+                    result.effects.as_slice(),
+                    [Effect::StartTransport {
+                        local_ipv4: None,
+                        ..
+                    }]
+                ));
+            } else {
+                assert!(result.effects.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn valid_start_emits_only_safe_transport_metadata() {
         let raw = input(
             &State::default(),
@@ -353,7 +400,7 @@ mod tests {
                 generation: 1,
                 server_id: "our-server".to_owned(),
                 name: "World".to_owned(),
-                local_ipv4: "192.168.1.9".to_owned(),
+                local_ipv4: Some("192.168.1.9".to_owned()),
             }
         );
         assert!(!output.contains("secret"));

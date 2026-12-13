@@ -32,10 +32,11 @@ forced DERP paths. Every matrix row is currently **not yet verified**.
   binding and stop on selected-network change
 - [x] CI and local Go, frontend and Android build/test paths
 
-## Android Console Bridge internal beta
+## Android Bedrock internal beta
 
-The [internal beta](android-beta.md) covers the existing Bedrock bridge and
-Play packaging. Other Android features remain on hold pending
+The [internal beta](android-beta.md) covers phone play, Console Bridge and
+Play packaging. Real phone gameplay still needs Wi-Fi and mobile data tests.
+Other Android features remain on hold pending
 [PC validation](validation.md). The checks below track the evidence needed
 to claim console support.
 

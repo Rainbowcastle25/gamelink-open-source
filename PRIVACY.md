@@ -6,15 +6,19 @@ ENZIGN ENTERPRISES LLC publishes GameLink. Contact privacy@ensignenterprises.com
 
 ## On this phone
 
-GameLink creates a device key and saves the private key and imported server invitations in encrypted, backup-excluded app storage protected by Android Keystore. These identify the phone to a host and let it reconnect. The bridge uses the active Wi-Fi interface, local address and subnet to limit discovery and forwarding to that network. The ongoing notification lets you stop the bridge.
+GameLink creates a device key and saves the private key and imported server invitations in encrypted, backup-excluded app storage protected by Android Keystore. These identify the phone to a host and let it reconnect. Phone play uses the active network and local address to route game traffic. Console Bridge uses the active Wi-Fi interface, local address and subnet to limit discovery and forwarding to that network. The ongoing notification lets you stop either connection.
 
-## While you use the bridge
+## While you play
 
-You give the host your public device key for approval. Starting the bridge lets devices on the selected Wi-Fi discover the shared world and use that approval. Only start it on a trusted network. The phone forwards discovery, connection information and game traffic between those devices and the chosen host. The host and game server can receive device identifiers, session information and player data needed for the game. Their operators and the game's account provider have their own privacy practices.
+You give the host your public device key for approval. When you play on this phone, GameLink opens a local connection for Minecraft and forwards signaling and game traffic to the chosen host. Other apps on this phone could use the same approval while it runs. Phone play does not advertise the world on Wi-Fi.
+
+Starting Console Bridge lets devices on the selected Wi-Fi discover the shared world and use that approval. Only start it on a trusted network. The phone forwards discovery, connection information and game traffic between those devices and the chosen host.
+
+In both modes, the host and game server can receive device identifiers, session information and player data needed for the game. Their operators and the game's account provider have their own privacy practices.
 
 The phone uses DNS, connection discovery services and Tailcat relays to reach the host. The invitation selects third-party public DERP relays or a host-selected relay. Network operators and relays can see connection metadata such as IP addresses, timing and traffic volume. Relays can also see public routing keys. The tunnel encrypts traffic between phone and host, including when relayed. LAN discovery is visible on the local network.
 
-GameLink requires no GameLink account and includes no advertising, analytics or automatic crash reporting. We do not operate a database of your sessions or sell your data. Copying the public key or diagnostics puts that information on the system clipboard. You choose whom to send it to.
+GameLink requires no GameLink account and includes no advertising, analytics or automatic crash reporting. We do not operate a database of your sessions or sell your data. Copying the public key, local server address, port or diagnostics puts that information on the system clipboard. You choose whom to send it to.
 
 ## Stopping and deleting
 

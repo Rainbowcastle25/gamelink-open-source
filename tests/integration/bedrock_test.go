@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -14,14 +15,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gamelink-project/gamelink/mobile"
 	"github.com/gamelink-project/gamelink/shim/consolebridge"
 	"github.com/gamelink-project/gamelink/shim/games"
+	"github.com/gamelink-project/gamelink/shim/invite"
 	"github.com/gamelink-project/gamelink/shim/transport"
 )
 
-// Uses the shipped Rust host and real encrypted Tailcat path. The BDS endpoint
-// is synthetic: this proves forwarding and health, not a real Minecraft join.
-func TestDesktopBedrockSignalingMediaAndGameHealth(t *testing.T) {
+func syntheticBedrock(t *testing.T) (netip.AddrPort, *atomic.Bool) {
+	t.Helper()
 	var online atomic.Bool
 	online.Store(true)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +58,13 @@ func TestDesktopBedrockSignalingMediaAndGameHealth(t *testing.T) {
 			_, _ = media.WriteToUDPAddrPort(buf[:n], src)
 		}
 	}()
+	return dest, &online
+}
+
+// Uses the shipped Rust host and real encrypted Tailcat path. The BDS endpoint
+// is synthetic: this proves forwarding and health, not a real Minecraft join.
+func TestDesktopBedrockSignalingMediaAndGameHealth(t *testing.T) {
+	dest, online := syntheticBedrock(t)
 	env := newAgentEnv(t, startRelay(t))
 	env.addGame("bedrock", games.MinecraftBedrock, games.UDP, 19132, dest)
 	identity, pub := newKey()
@@ -183,4 +192,50 @@ func TestBedrockStalledCapabilityKeepsAgentConnected(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("parent canceled instead of internal probe timing out")
 	}
+}
+
+func TestPhoneStopReleasesConnectedBedrockTunnel(t *testing.T) {
+	dest, _ := syntheticBedrock(t)
+	env := newAgentEnv(t, startRelay(t))
+	env.addGame("phone", games.MinecraftBedrock, games.UDP, 19132, dest)
+	identity, pub := newKey()
+	env.approve("phone", pub, "Phone")
+	env.serve()
+	env.addr("phone")
+	invitation, err := invite.Encode(env.invite("phone"), invite.Options{AllowLocalRelay: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := json.Marshal(map[string]any{"phone": true, "invitation": invitation, "allowLocalRelay": true})
+	k, _ := identity.MarshalText()
+	defer clear(k)
+	r, err := mobile.Start(string(cfg), k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop()
+	var s transport.Status
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if err := json.Unmarshal([]byte(r.Status()), &s); err != nil {
+			t.Fatal(err)
+		}
+		if s.State == transport.StateConnected {
+			break
+		}
+	}
+	if s.State != transport.StateConnected || s.GameReachable != "yes" || s.LocalPort == 0 {
+		t.Fatalf("phone join failed: %s", s.State)
+	}
+	r.Stop()
+	addr := fmt.Sprintf("127.0.0.1:%d", s.LocalPort)
+	tcp, err := net.Listen("tcp4", addr)
+	if err != nil {
+		t.Fatalf("Stop did not release TCP: %v", err)
+	}
+	defer tcp.Close()
+	udp, err := net.ListenPacket("udp4", addr)
+	if err != nil {
+		t.Fatalf("Stop did not release UDP: %v", err)
+	}
+	udp.Close()
 }
