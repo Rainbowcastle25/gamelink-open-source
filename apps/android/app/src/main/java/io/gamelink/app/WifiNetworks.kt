@@ -7,7 +7,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import java.net.Inet4Address
 
-data class PhoneLink(val network: Network, val address: android.net.LinkAddress?)
+// LinkAddress also carries lease metadata that can change on DHCP renewal.
+data class PhoneLink(val handle: Long, val address: Inet4Address?, val prefix: Int)
 
 data class WifiNetwork(val network: Network, val address: String, val prefix: Int,
                        val interfaceName: String) {
@@ -50,7 +51,7 @@ class WifiNetworks(context: Context, private val changed: (List<WifiNetwork>) ->
         val address = props.linkAddresses.firstOrNull {
             it.address is Inet4Address && !it.address.isLoopbackAddress && !it.address.isLinkLocalAddress
         }
-        return PhoneLink(n, address)
+        return PhoneLink(n.networkHandle, address?.address as? Inet4Address, address?.prefixLength ?: 0)
     }
 
     fun activeWifi(): WifiNetwork? {

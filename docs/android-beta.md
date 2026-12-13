@@ -111,7 +111,9 @@ workflow resets its counter, raise the offset above the last Play version code.
 1. Confirm that `privacy@ensignenterprises.com` receives mail or change the
    contact in [PRIVACY.md](../PRIVACY.md) before publishing the policy URL.
 2. Confirm **com.ensignenterprises.gamelink** before the first Play upload.
-   It can be changed until then. Keep the Kotlin/JNI namespace unchanged.
+   Decide whether to include phone play after reviewing foreground-service
+   eligibility below. The package can be changed until the first upload.
+   Keep the Kotlin/JNI namespace unchanged.
    Create GameLink under **ENZIGN ENTERPRISES LLC**, complete developer
    verification and select Play App Signing. Keep the upload key separate
    from Google's app signing key.
@@ -130,7 +132,8 @@ workflow resets its counter, raise the offset above the last Play version code.
    `gamelink-<run number>-aab` artifact within seven days. It contains
    `app-release.aab` with a verified upload signature and `privacy.html`.
    Signed artifacts in a public repository are publicly downloadable.
-5. Prepare the store listing (name, descriptions, icon, feature graphic,
+5. Use GameLink as the title and mention Minecraft only for compatibility.
+   Prepare the store listing (name, descriptions, icon, feature graphic,
    phone screenshots, category, contact and feedback address). Complete
    applicable App content prompts including ads, audience, rating and app
    access. Describe the hardware and provide safe reviewer access if asked.
@@ -172,11 +175,16 @@ retry and start a new run if the version code was already used.
   `CHANGE_WIFI_MULTICAST_STATE`, a qualifying
   [Android prerequisite](https://developer.android.com/develop/background-work/services/fgs/service-types#connected-device).
   In [App content](https://support.google.com/googleplay/android-developer/answer/13392821)
-  select continuous data transfer to an external device. Explain that
-  deferral prevents discovery and interruption drops the session. Provide a
-  video link showing setup, user start, both play modes, notification and
-  Stop. Confirm the phone use case is eligible before distribution. Hide
-  keys and invitations. Approval remains Google's decision.
+  describe continuous data transfer to an external console for Console Bridge.
+  Deferral prevents discovery and interruption drops the session. Supply a
+  video showing setup, user start, device interaction, notification and Stop.
+  Hide keys and invitations.
+- **Rain's decision before the first upload.** Phone play connects Minecraft
+  on the same phone to a remote game server. Whether Play accepts that as
+  external device interaction under `connectedDevice` is unresolved.
+  Confirm eligibility and document the actual phone flow with its own video,
+  or hold phone play back and ship the console-only build. A different service
+  type would need a separate implementation and declaration review.
 - [Data safety](https://support.google.com/googleplay/android-developer/answer/10787469)
   is exempt while exclusively on internal testing. Complete it before a
   closed, open or production release. Review public identifiers, network

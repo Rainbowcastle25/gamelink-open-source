@@ -47,7 +47,8 @@ apps could use this approval while the tunnel runs. Stop closes all sockets.
 The [manual relay](../shim/bedrock/bridge.go) handles GET /v1/join and POST
 /v1/join/{networkId}. It rewrites permitted IPv4 UDP candidates, preserves
 identity and fingerprints, and carries each negotiation's datagrams over its
-own authenticated Tailcat stream. The host pins candidates to the configured
+own authenticated Tailcat stream. The listener accepts only 127.0.0.1 or
+localhost with its actual port and rejects HTTP Origin headers. The host pins candidates to the configured
 BDS address and bounded media ports. A plain UDP forward misses signaling and
 has a 1232-byte limit. See [host configuration](bedrock-research.md#desktop-manual-server-connections).
 
@@ -55,6 +56,9 @@ Android restricts Go interface enumeration. Use the existing [Android
 interface provider](../mobile/platform_android.go) with the default network's
 [link properties](https://developer.android.com/reference/android/net/LinkProperties)
 for local candidate validation. Allow loopback and actual local IPv4 only.
+If the interface lookup fails, only loopback candidates are eligible. The
+network handle, address and prefix determine when to stop. A DHCP lease
+renewal with the same network and addressing does not require a restart.
 Wi-Fi and cellular should both work with an IPv4 candidate and internet
 connectivity. IPv6-only offers and seamless handoff are outside the beta.
 

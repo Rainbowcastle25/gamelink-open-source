@@ -67,6 +67,21 @@ class NativeSandboxTest {
     }
 
     @Test
+    fun phoneNetworkUsesStableAddressAndFallsBackToLoopback() {
+        val address = InetAddress.getByName("192.0.2.44") as Inet4Address
+        val link = PhoneLink(42, address, 24)
+        assertEquals(link, PhoneLink(42, InetAddress.getByAddress(address.address) as Inet4Address, 24))
+        assertNotEquals(link, link.copy(handle = 43))
+        assertNotEquals(link, link.copy(prefix = 16))
+        assertNotEquals(link, link.copy(address = null))
+        for (candidate in listOf(link, link.copy(address = null))) {
+            val config = GoTransport.phoneConfig("test", candidate)
+            assertTrue(config.getBoolean("phone"))
+            assertFalse(config.has("lanIPv4") || config.has("lanPrefix") || config.has("interfaceIndex"))
+        }
+    }
+
+    @Test
     fun secretStoreEncryptsAndPersistsWithinAnIsolatedDirectory() {
         val isolatedDir = File(
             targetContext.cacheDir,
@@ -284,7 +299,7 @@ class NativeSandboxTest {
                 assertNotEquals(19132, port)
                 assertTrue(signal(port, "GET /v1/join").contains("Synthetic BDS"))
                 // Exercise both loopback and Android's actual interface snapshot.
-                for (address in listOf(loop, requireNotNull(link.address).address)) {
+                for (address in listOf(loop, requireNotNull(link.address))) {
                     DatagramSocket(0, address).use { player ->
                         val offer = "v=0\r\na=candidate:a 1 UDP 1 ${address.hostAddress} ${player.localPort} typ host\r\n"
                         val answer = signal(port, "POST /v1/join/android-test", offer)

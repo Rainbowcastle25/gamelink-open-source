@@ -11,10 +11,18 @@ object GoTransport {
     fun preview(invitation: String): JSONObject = JSONObject(Mobile.previewInvitation(invitation))
     fun phoneConfig(invitation: String, link: PhoneLink): JSONObject {
         val config = JSONObject().put("invitation", invitation).put("phone", true)
-        link.address?.let {
-            val index = java.net.NetworkInterface.getByInetAddress(it.address).index
-            config.put("lanIPv4", it.address.hostAddress).put("lanPrefix", it.prefixLength)
-                .put("interfaceIndex", index)
+        // The native runtime can still validate loopback candidates without
+        // an interface snapshot. Never send it an incomplete address tuple.
+        val address = link.address ?: return config
+        val index = try {
+            java.net.NetworkInterface.getByInetAddress(address)?.index
+        } catch (_: java.net.SocketException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+        if (index != null && index > 0) {
+            config.put("lanIPv4", address.hostAddress).put("lanPrefix", link.prefix).put("interfaceIndex", index)
         }
         return config
     }

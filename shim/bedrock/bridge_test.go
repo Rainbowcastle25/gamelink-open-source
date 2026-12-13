@@ -164,3 +164,41 @@ func TestRequestAndFrameLimits(t *testing.T) {
 		t.Fatal("accepted foreign offer candidate")
 	}
 }
+
+func TestLocalSignalingRequiresLoopbackHostAndNoOrigin(t *testing.T) {
+	client := NewClient(context.Background(), func(context.Context) (net.Conn, error) {
+		return nil, io.EOF // valid requests reach the dial and get a 502
+	})
+	defer client.Close()
+	local := httptest.NewServer(client)
+	defer local.Close()
+	_, port, _ := net.SplitHostPort(local.Listener.Addr().String())
+	for _, tc := range []struct {
+		host, origin string
+		want         int
+	}{
+		{"127.0.0.1:" + port, "", 502},
+		{"localhost:" + port, "", 502},
+		{"127.0.0.1:1", "", 403},
+		{"example.invalid:" + port, "", 403},
+		{"127.0.0.1:" + port, "https://example.invalid", 403},
+		{"localhost:" + port, "null", 403},
+	} {
+		req, err := http.NewRequest(http.MethodGet, local.URL+"/v1/join", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = tc.host
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		resp, err := local.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("Host %q Origin %q got %d, want %d", tc.host, tc.origin, resp.StatusCode, tc.want)
+		}
+	}
+}
