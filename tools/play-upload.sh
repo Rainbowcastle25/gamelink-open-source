@@ -38,14 +38,14 @@ claims=$(jq -nc --arg iss "$email" --arg aud "$oauth" --argjson now "$(date +%s)
 sig=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign "$work/key" -binary | base64url)
 unlink "$work/key"
 printf '%s.%s.%s' "$header" "$claims" "$sig" > "$work/assertion"
-token=$(curl -q -fsS --retry 3 "$oauth" \
+token=$(curl -q -fsS --max-time 60 --retry 3 "$oauth" \
     --data-urlencode grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer \
     --data-urlencode "assertion@$work/assertion" | jq -er '.access_token | strings | select(length > 0)')
 printf 'Authorization: Bearer %s\n' "$token" > "$work/auth"
 unset token
 unlink "$work/assertion"
 
-play() { curl -q -fsS -H @"$work/auth" "$@"; }
+play() { curl -q -fsS --max-time 900 -H @"$work/auth" "$@"; }
 edit=$(play -X POST -H 'Content-Type: application/json' --data '{}' "$api/edits" |
     jq -er '.id | strings | select(test("^[A-Za-z0-9_-]+$"))')
 code=$(play -X POST -H 'Content-Type: application/octet-stream' --data-binary @"$bundle" \

@@ -126,7 +126,9 @@ class BridgeService : Service() {
             val created = try {
                 if (stopping || destroying || state.getLong("generation") != generation) return
                 val selected = network ?: error("network")
-                val index = java.net.NetworkInterface.getByInetAddress(java.net.InetAddress.getByName(address)).index
+                // Console discovery must stay bound to the selected Wi-Fi.
+                val index = java.net.NetworkInterface.getByInetAddress(java.net.InetAddress.getByName(address))
+                    ?.index?.takeIf { it > 0 } ?: error("Wi-Fi interface unavailable")
                 GoTransport.start(credentials.first, address, selected.prefix, index, credentials.second)
             } finally { credentials.second.fill(0) }
             runtime = created

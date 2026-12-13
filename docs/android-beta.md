@@ -79,6 +79,10 @@ reuses that number, so Play won't accept the bundle over an earlier upload
 with the same version code. Start a **new run** instead. If replacing the
 workflow resets its counter, raise the offset above the last Play version code.
 
+Tags and manual builds share one queue to avoid overlapping Play edits.
+GitHub keeps one running and one pending build. A new run replaces an older
+pending one, even for a tag. Let the queue clear before dispatching.
+
 ## Rain's Play Console checklist
 
 1. Confirm that `privacy@ensignenterprises.com` receives mail or change the
@@ -133,6 +137,9 @@ the artifact first, then [rolls it out](../tools/play-upload.sh) to **internal**
 testers only. Without it the workflow logs a notice and keeps the artifact.
 An invalid credential or failed upload fails the job. Inspect Play before a
 retry and start a new run if the version code was already used.
+If Play requests `changesNotSentForReview`, review outstanding changes in
+Publishing overview and resolve them before retrying. The workflow never
+changes review settings for you.
 
 ### Policy checks (December 12, 2026)
 
