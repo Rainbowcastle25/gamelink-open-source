@@ -174,23 +174,28 @@ func TestLocalSignalingRequiresLoopbackHostAndNoOrigin(t *testing.T) {
 	defer local.Close()
 	_, port, _ := net.SplitHostPort(local.Listener.Addr().String())
 	for _, tc := range []struct {
-		host, origin string
-		want         int
+		host, header, value string
+		want                int
 	}{
-		{"127.0.0.1:" + port, "", 502},
-		{"localhost:" + port, "", 502},
-		{"127.0.0.1:1", "", 403},
-		{"example.invalid:" + port, "", 403},
-		{"127.0.0.1:" + port, "https://example.invalid", 403},
-		{"localhost:" + port, "null", 403},
+		{"127.0.0.1:" + port, "", "", 502},
+		{"LOCALHOST:" + port, "", "", 502},
+		{"127.0.0.1", "", "", 502},
+		{"localhost", "", "", 502},
+		{"127.0.0.1:1", "", "", 403},
+		{"127.0.0.1:", "", "", 403},
+		{"example.invalid:" + port, "", "", 403},
+		{"example.invalid", "", "", 403},
+		{"127.0.0.1:" + port, "Origin", "https://example.invalid", 403},
+		{"localhost:" + port, "Origin", "null", 403},
+		{"127.0.0.1:" + port, "Sec-Fetch-Site", "cross-site", 403},
 	} {
 		req, err := http.NewRequest(http.MethodGet, local.URL+"/v1/join", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		req.Host = tc.host
-		if tc.origin != "" {
-			req.Header.Set("Origin", tc.origin)
+		if tc.header != "" {
+			req.Header.Set(tc.header, tc.value)
 		}
 		resp, err := local.Client().Do(req)
 		if err != nil {
@@ -198,7 +203,7 @@ func TestLocalSignalingRequiresLoopbackHostAndNoOrigin(t *testing.T) {
 		}
 		resp.Body.Close()
 		if resp.StatusCode != tc.want {
-			t.Errorf("Host %q Origin %q got %d, want %d", tc.host, tc.origin, resp.StatusCode, tc.want)
+			t.Errorf("Host %q %s %q got %d, want %d", tc.host, tc.header, tc.value, resp.StatusCode, tc.want)
 		}
 	}
 }

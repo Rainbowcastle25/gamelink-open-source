@@ -48,7 +48,9 @@ The [manual relay](../shim/bedrock/bridge.go) handles GET /v1/join and POST
 /v1/join/{networkId}. It rewrites permitted IPv4 UDP candidates, preserves
 identity and fingerprints, and carries each negotiation's datagrams over its
 own authenticated Tailcat stream. The listener accepts only 127.0.0.1 or
-localhost with its actual port and rejects HTTP Origin headers. The host pins candidates to the configured
+localhost. If a port is supplied it must match the listener. Requests with
+`Origin` or `Sec-Fetch-Site` headers are rejected. This reduces browser access
+but cannot authenticate the local app. The host pins candidates to the configured
 BDS address and bounded media ports. A plain UDP forward misses signaling and
 has a 1232-byte limit. See [host configuration](bedrock-research.md#desktop-manual-server-connections).
 

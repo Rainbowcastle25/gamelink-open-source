@@ -48,9 +48,10 @@ class WifiNetworks(context: Context, private val changed: (List<WifiNetwork>) ->
     fun phoneLink(): PhoneLink? {
         val n = cm.activeNetwork ?: return null
         val props = cm.getLinkProperties(n) ?: return null
-        val address = props.linkAddresses.firstOrNull {
+        // Android may reorder addresses without changing the link.
+        val address = props.linkAddresses.filter {
             it.address is Inet4Address && !it.address.isLoopbackAddress && !it.address.isLinkLocalAddress
-        }
+        }.minWithOrNull(compareBy({ !it.address.isSiteLocalAddress }, { it.address.hostAddress }, { it.prefixLength }))
         return PhoneLink(n.networkHandle, address?.address as? Inet4Address, address?.prefixLength ?: 0)
     }
 

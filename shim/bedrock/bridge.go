@@ -195,8 +195,10 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Native Bedrock connects directly to this loopback port. Reject browser
 	// origins and DNS-rebound hostnames before using the device's approval.
 	local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
-	if !ok || len(r.Header.Values("Origin")) != 0 ||
-		(r.Host != "127.0.0.1:"+strconv.Itoa(local.Port) && r.Host != "localhost:"+strconv.Itoa(local.Port)) {
+	host, port, hasPort := strings.Cut(r.Host, ":")
+	if !ok || (hasPort && port != strconv.Itoa(local.Port)) ||
+		(host != "127.0.0.1" && !strings.EqualFold(host, "localhost")) ||
+		len(r.Header.Values("Origin")) != 0 || len(r.Header.Values("Sec-Fetch-Site")) != 0 {
 		http.Error(w, "Invalid local signaling request", http.StatusForbidden)
 		return
 	}
