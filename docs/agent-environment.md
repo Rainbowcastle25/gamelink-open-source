@@ -162,7 +162,7 @@ still require the configured harness and one short changed/main-flow playthrough
 ## Delivery boundary
 
 Implementation agents commit locally and hand off the branch/SHA, versions,
-commands/results/logs and blockers. The parent owns sol-loop review, PR delivery,
+commands/results/logs and blockers. The parent owns GPT 6.3 Astra review, PR delivery,
 required checks/protection enforcement, runner registration/isolation and any
 deployment. Never alter labels, bypass checks, push master, or edit secrets,
 `.env`, Compose or deployment configuration from this workflow. Deployment and
