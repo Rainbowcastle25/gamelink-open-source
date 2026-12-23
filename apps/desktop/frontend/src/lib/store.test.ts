@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { conn } from "../test/utils";
 import { createMockBackend } from "./mockBackend";
 import { GameLinkStore } from "./store";
+import { toast } from "./toast";
 
 function setup() {
   const backend = createMockBackend({ delayMs: 0, joinMs: 0 });
@@ -133,5 +134,79 @@ describe("Play (one-click join and launch)", () => {
     await vi.waitFor(() => expect(t.store.getState().servers.find((s) => s.id === "mock-survival")?.connection.state).toBe("connected"));
     await settle();
     expect(t.backend.launches).toHaveLength(0);
+  });
+});
+
+describe("Settings that are changed while others are being saved", () => {
+  it("takes back only the refused change", async () => {
+    const t = setup();
+    await vi.waitFor(() => expect(t.store.getState().ready).toBe(true));
+    const save = t.backend.updateSettings.bind(t.backend);
+    const update = vi.spyOn(t.backend, "updateSettings").mockImplementation(async (v) => {
+      await new Promise((r) => setTimeout(r, 10));
+      if (v.prismInstancesDir === "bad") throw new Error("use a full path to the Prism instances folder");
+      return save(v);
+    });
+    const changes = [
+      t.store.updateSettings({ prismInstancesDir: "bad" }),
+      t.store.updateSettings({ autoReconnect: false }),
+      t.store.setExecutable("factorio", "/games/factorio"),
+      t.store.setExecutable("custom", "/games/other"),
+    ];
+    // Everything shows at once, before anything is saved.
+    expect(t.store.getState().settings).toMatchObject({ prismInstancesDir: "bad", autoReconnect: false });
+    expect(await Promise.all(changes)).toEqual([false, true, true, true]);
+    await settle();
+    const saved = await t.backend.settings();
+    expect(saved).toMatchObject({ prismInstancesDir: "", autoReconnect: false });
+    expect(saved.gameExecutables).toMatchObject({ factorio: "/games/factorio", custom: "/games/other" });
+    expect(t.store.getState().settings).toEqual(saved);
+    expect(update).toHaveBeenCalledTimes(4);
+    t.stop();
+  });
+});
+
+describe("Connection attempts", () => {
+  it("Cancel stops an attempt that the backend has not accepted yet", async () => {
+    const t = setup();
+    await vi.waitFor(() => expect(t.store.getState().ready).toBe(true));
+    const calls: string[] = [];
+    let accept!: () => void;
+    vi.spyOn(t.backend, "join").mockImplementation(() => new Promise((resolve) => { accept = () => { calls.push("join"); resolve(); }; }));
+    vi.spyOn(t.backend, "disconnect").mockImplementation(async () => { calls.push("disconnect"); });
+    const joining = t.store.play("mock-survival");
+    const cancelling = t.store.disconnect("mock-survival");
+    await settle();
+    expect(calls).toEqual([]);
+    accept();
+    await Promise.all([joining, cancelling]);
+    expect(calls).toEqual(["join", "disconnect"]);
+    expect(t.store.isPlayPending("mock-survival")).toBe(false);
+    t.stop();
+  });
+
+  it("Keep trying still starts the game that Play was pressed for", async () => {
+    const t = setup();
+    await vi.waitFor(() => expect(t.store.getState().ready).toBe(true));
+    const bedrock = () => t.store.getState().servers.find((s) => s.id === "mock-bedrock")!.connection;
+    await t.store.play("mock-bedrock");
+    await vi.waitFor(() => expect(bedrock().state).toBe("unreachable"));
+    await t.store.keepTrying("mock-bedrock");
+    await vi.waitFor(() => expect(bedrock().keepTryingUntil).toBeTruthy());
+    t.backend.patchServer("mock-bedrock", { connection: conn({ state: "connected", localPort: 19132 }) });
+    await vi.waitFor(() => expect(t.backend.launches).toHaveLength(1));
+    t.stop();
+  });
+
+  it("says why a check was skipped", async () => {
+    const t = setup();
+    await vi.waitFor(() => expect(t.store.getState().ready).toBe(true));
+    const info = vi.spyOn(toast, "info");
+    vi.spyOn(t.backend, "check").mockResolvedValue({ state: "unknown", message: "", latencyMs: null, path: "", checkedAt: "", skipped: "not now" });
+    vi.spyOn(t.backend, "checkAll").mockResolvedValue("not all of them");
+    await t.store.check("mock-survival");
+    await t.store.checkAll();
+    expect(info.mock.calls).toEqual([["not now"], ["not all of them"]]);
+    t.stop();
   });
 });

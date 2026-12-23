@@ -61,7 +61,11 @@ pub fn dispatch(method: &str, v: Value) -> Result<Value, String> {
         "desktop.settings_view" => {
             let mut out = v["settings"].clone();
             out["checkForUpdates"] = json!(out["checkForUpdates"] == true);
-            for key in ["minecraftServerList", "presenceNotifications"] {
+            for key in [
+                "minecraftServerList",
+                "presenceNotifications",
+                "joinRequestNotifications",
+            ] {
                 out[key] = json!(out[key] == true);
             }
             out["prismInstancesDir"] = json!(text(&out, "prismInstancesDir"));

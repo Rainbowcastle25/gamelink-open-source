@@ -9,7 +9,7 @@ import { ServerList, useServerList } from "./ServerList";
 import { StatusIndicator } from "./StatusIndicator";
 
 const noop = () => {};
-const handlers = { onJoin: noop, onDisconnect: noop, onCheck: noop, onLaunch: noop, onOpenRequests: noop };
+const handlers = { onJoin: noop, onDisconnect: noop, onCheck: noop, onLaunch: noop, onKeepTrying: noop, onOpenRequests: noop, onImport: noop };
 
 describe("StatusIndicator", () => {
   it.each([
@@ -103,9 +103,9 @@ describe("ServerCard", () => {
   });
 
   it("online with a measured latency shows the milliseconds", () => {
-    renderApp(<ServerCard server={sv({ check: { state: "online", latencyMs: 42.4 } })} {...handlers} />);
+    renderApp(<ServerCard server={sv({ check: { state: "online", latencyMs: 42.4, checkedAt: new Date().toISOString() } })} {...handlers} />);
     expect(screen.getByText("Online")).toBeInTheDocument();
-    expect(screen.getByText("42 ms")).toBeInTheDocument();
+    expect(screen.getByText("42 ms · checked just now")).toBeInTheDocument();
   });
 
   it("online without a latency does not invent one", () => {
@@ -119,15 +119,19 @@ describe("ServerCard", () => {
     expect(screen.getByText("Checking...")).toBeInTheDocument();
   });
 
-  it("connecting disables the primary button", () => {
-    renderApp(<ServerCard server={sv({ connection: { state: "connecting" } })} {...handlers} />);
-    expect(screen.getByRole("button", { name: /connecting/i })).toBeDisabled();
+  it("connecting can be cancelled, also before the backend reports it", async () => {
+    const onDisconnect = vi.fn();
+    const { user, unmount } = renderApp(<ServerCard server={sv({ connection: { state: "connecting" } })} {...handlers} onDisconnect={onDisconnect} />);
+    expect(screen.getByText("Connecting...")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Join" })).not.toBeInTheDocument();
-  });
-
-  it("a Join in flight shows Connecting... before the backend reports it", () => {
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onDisconnect).toHaveBeenCalledOnce();
+    // The second half of a double click on Join.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }), { detail: 2 });
+    expect(onDisconnect).toHaveBeenCalledOnce();
+    unmount();
     renderApp(<ServerCard server={sv()} busy="joining" {...handlers} />);
-    expect(screen.getByRole("button", { name: /connecting/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
   });
 
   it("connected shows the local address, Copy Address and Disconnect", async () => {
@@ -149,7 +153,7 @@ describe("ServerCard", () => {
   it.each([
     ["yes", "Connected"],
     ["no", "Game server offline"],
-    ["unknown", "Agent online, game status unknown"],
+    ["unknown", "Connected, game status unknown"],
   ])("live reachability %s is shown as %s", (gameReachable, label) => {
     const { rerender } = renderApp(<ServerCard server={sv({ connection: { state: "connected", gameReachable } })} {...handlers} />);
     expect(screen.getByText(label)).toBeInTheDocument();
@@ -166,17 +170,55 @@ describe("ServerCard", () => {
     expect(await screen.findByRole("button", { name: "Copied" })).toBeInTheDocument();
   });
 
-  it("unreachable explains the likely causes and offers Retry and the Requests screen", async () => {
+  it("no response explains the likely causes and offers every next step", async () => {
     const onJoin = vi.fn();
+    const onKeepTrying = vi.fn();
     const onOpenRequests = vi.fn();
     const { user } = renderApp(
-      <ServerCard server={sv({ connection: { state: "unreachable", message: "No response" } })} {...handlers} onJoin={onJoin} onOpenRequests={onOpenRequests} />,
+      <ServerCard server={sv({ connection: { state: "unreachable", message: "No response" } })} {...handlers} onJoin={onJoin} onKeepTrying={onKeepTrying} onOpenRequests={onOpenRequests} />,
     );
-    expect(screen.getByText(/may be offline, or this device has not been approved/i)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.getByText(/host has not approved you yet, or the server is offline/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(onJoin).toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Open Requests" }));
+    await user.click(screen.getByRole("button", { name: "Keep trying" }));
+    expect(onKeepTrying).toHaveBeenCalled();
+    const write = vi.spyOn(navigator.clipboard, "writeText");
+    await user.click(await screen.findByRole("button", { name: "Copy your key" }));
+    expect(write).toHaveBeenCalledWith(expect.stringMatching(/^nodekey:/));
+    await user.click(screen.getByRole("button", { name: "Open People" }));
     expect(onOpenRequests).toHaveBeenCalled();
+  });
+
+  it.each(["connecting", "unreachable"])("keeps one calm message while it keeps trying (%s)", async (state) => {
+    const onDisconnect = vi.fn();
+    const keepTryingUntil = new Date(Date.now() + 240_000).toISOString();
+    const { user } = renderApp(<ServerCard server={sv({ connection: { state, keepTryingUntil } })} {...handlers} onDisconnect={onDisconnect} />);
+    expect(screen.getByText("Waiting for an answer")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(/keeps trying until .* and connects as soon as the server answers/);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Stop trying" }));
+    expect(onDisconnect).toHaveBeenCalledOnce();
+  });
+
+  it("a lost connection says that it comes back by itself and does not mention approval", () => {
+    renderApp(<ServerCard server={sv({ connection: { state: "unreachable", retrying: true } })} {...handlers} />);
+    expect(screen.getByRole("alert")).toHaveTextContent(/First check your own internet connection.*GameLink keeps trying and reconnects by itself/);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/approve/);
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["by its date", { expiresAt: "2026-01-01T00:00:00Z" }],
+    ["by the last check", { check: { state: "expired" } }],
+  ])("an expired invitation, known %s, asks for a new one", async (_how, over) => {
+    const onImport = vi.fn();
+    const { user } = renderApp(<ServerCard server={sv(over)} {...handlers} onImport={onImport} />);
+    expect(screen.getAllByText("Invitation expired")).toHaveLength(2);
+    expect(screen.getByRole("alert")).toHaveTextContent("Ask the host for a new one");
+    expect(screen.queryByRole("button", { name: "Join" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Import invitation" }));
+    expect(onImport).toHaveBeenCalledOnce();
   });
 
   it("error shows the backend message", () => {
@@ -187,7 +229,7 @@ describe("ServerCard", () => {
   it("an unreachable check says No response and explains why in a tooltip", () => {
     renderApp(<ServerCard server={sv({ check: { state: "unreachable" } })} {...handlers} />);
     expect(screen.getByText("No response")).toBeInTheDocument();
-    expect(screen.getByRole("img", { name: /cannot tell an offline server apart/i })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /cannot tell which/i })).toBeInTheDocument();
   });
 
   it("demo servers carry a Demo tag and no Check action", () => {
@@ -226,7 +268,7 @@ describe("ConnectionPanel", () => {
 
   it("warns when the game server is not accepting connections", () => {
     renderApp(<ConnectionPanel server={connected({ gameReachable: "no" })} />);
-    expect(screen.getByText("Connected to the server, but the game server is not accepting connections - is it running?")).toBeInTheDocument();
+    expect(screen.getByText(/connected to the host, but the game server is not running. Ask the host to start it/)).toBeInTheDocument();
   });
 
   it("warns about dropped oversized UDP packets and states the limit", () => {
@@ -244,7 +286,7 @@ describe("ConnectionPanel", () => {
   it("keeps the synced Minecraft entry during a port fallback", () => {
     const server = { ...connected({ portFallback: true, localPort: 34198, localAddr: "127.0.0.1:34198" }), stablePort: 25565, minecraftListed: true };
     renderApp(<ConnectionPanel server={server} />);
-    expect(screen.getByText(/Using temporary port 34198/)).not.toHaveTextContent("still points to the stable port");
+    expect(screen.getByText(/Using temporary port 34198/)).toBeVisible();
     expect(screen.getByText(`In Minecraft Multiplayer, select “${server.name} (GameLink)”.`)).toBeVisible();
   });
 
@@ -267,13 +309,18 @@ describe("ConnectionPanel", () => {
 
   it("shows no warnings on a healthy connection", () => {
     renderApp(<ConnectionPanel server={connected({ gameReachable: "yes" })} />);
-    expect(screen.queryByText(/not accepting connections/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/connected to the host/)).not.toBeInTheDocument();
     expect(screen.queryByText(/oversized/)).not.toBeInTheDocument();
   });
 
-  it("explains when the game endpoint has not been checked", () => {
-    renderApp(<ConnectionPanel server={connected({ gameReachable: "unknown" })} />);
-    expect(screen.getByText("GameLink is connected, but the game server status is unknown. The game endpoint has not responded to a check yet.")).toBeInTheDocument();
+  it("warns about a silent game only if it normally answers", () => {
+    const silent = { ...connected({ gameReachable: "unknown" }) };
+    const { unmount } = renderApp(<ConnectionPanel server={{ ...silent, game: "custom" }} />);
+    const hint = screen.getByText(/does not tell GameLink whether it is running, so just try to join/);
+    expect(hint.closest(".border-warn\\/25")).toBeNull();
+    unmount();
+    renderApp(<ConnectionPanel server={{ ...silent, game: "factorio" }} />);
+    expect(screen.getByText(/the game has not answered yet/).closest(".border-warn\\/25")).not.toBeNull();
   });
 
   it("Launch Game only appears when an executable is configured", async () => {

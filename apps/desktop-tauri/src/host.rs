@@ -2,8 +2,8 @@
 //! Go callbacks only enqueue snapshots, so closure barriers cannot reenter it.
 use crate::{bridge, hosting::Hosting};
 use crate::{
-    minecraft_lists::MinecraftLists,
-    presence::Presence,
+    minecraft_lists::ListSync,
+    presence::{Presence, RequestNotices},
     startup::{Failure, Reason},
 };
 use gamelink_core::{client_lifecycle, config, desktop, launch, pure, storage};
@@ -24,6 +24,13 @@ static WORK: Mutex<bool> = Mutex::new(false);
 static WORK_ADDED: Condvar = Condvar::new();
 /// The last known `Disconnects`, for the UI thread, which must not wait for APP.
 static DISCONNECTS: AtomicU8 = AtomicU8::new(0);
+type Host = Mutex<Option<App>>;
+/// The log may grow to this size, and one older file of that size is kept.
+const LOG_LIMIT: u64 = 2 << 20;
+/// "Keep trying" waits this long between two attempts. An attempt asks the host
+/// for about ten seconds, and a host only notes a few new devices per second.
+const RETRY_PAUSE: Duration = Duration::from_secs(20);
+const RETRY_LIMIT: Duration = Duration::from_secs(5 * 60);
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
@@ -49,6 +56,7 @@ struct SettingsInput {
     minecraft_server_list: bool,
     prism_instances_dir: String,
     presence_notifications: bool,
+    join_request_notifications: bool,
     game_executables: Option<BTreeMap<String, String>>,
     game_launch_args: Option<BTreeMap<String, String>>,
 }
@@ -79,6 +87,7 @@ struct Request {
     label: String,
     enabled: Option<bool>,
     limit: i64,
+    replace: String,
     form: FormInput,
     settings: SettingsInput,
 }
@@ -168,15 +177,10 @@ pub fn open() -> std::result::Result<(), Failure> {
     Ok(())
 }
 pub fn call(request: Value) -> Result<Value> {
-    let result = call_with_region(request.clone(), None)?;
-    if result["resolveRelay"] == true {
-        let region = bridge::call(json!({"method":"host_resolve"}))?;
-        return call_with_region(request, Some(&region));
-    }
-    Ok(result)
+    call_in(APP.get_or_init(|| Mutex::new(None)), request)
 }
 
-fn call_with_region(request: Value, region: Option<&Value>) -> Result<Value> {
+fn call_in(host: &Host, request: Value) -> Result<Value> {
     if serde_json::to_vec(&request)
         .map_err(|_| "invalid desktop request")?
         .len()
@@ -187,80 +191,143 @@ fn call_with_region(request: Value, region: Option<&Value>) -> Result<Value> {
     let request: Request =
         serde_json::from_value(request).map_err(|_| "invalid desktop request")?;
     let request = serde_json::to_value(request).map_err(|_| "invalid desktop request")?;
-    let mut lock = APP
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .map_err(|_| "desktop host unavailable")?;
-    let check_id = if request["method"] == "check" {
-        Some(text(&request, "id").to_owned())
-    } else {
-        None
-    };
-    let already_checking = check_id.as_ref().is_some_and(|id| {
-        lock.as_ref()
-            .and_then(|app| app.states.get(id))
-            .is_some_and(|state| !state["probe"].is_null())
-    });
-    let polled = request["method"] == "updates";
-    let result = match text(&request, "method") {
-        "shutdown" => {
-            if let Some(mut app) = lock.take() {
-                DISCONNECTS.store(0, Ordering::Release);
-                app.shutdown()?;
-            }
-            Ok(Value::Null)
+    let id = text(&request, "id");
+    match text(&request, "method") {
+        "shutdown" => shutdown(host).map(|()| Value::Null),
+        "updates" => locked(host, false, |app| app.command(&request, None)),
+        "check" => check_and_wait(host, id, &request),
+        "launchGame" => {
+            let plan = with_app(host, |app| app.command(&request, None))?;
+            launch(host, id, &plan)
         }
-        _ => lock
-            .as_mut()
-            .ok_or("desktop is not initialized".to_owned())?
-            .command_with_region(request, region),
-    };
-    let wake = lock.as_mut().is_some_and(|app| {
-        app.publish_disconnects();
-        !polled && (app.updates != 0 || app.busy())
-    });
+        "createHostedGame" | "shareLanWorld" => {
+            let mut result = with_app(host, |app| app.command(&request, None))?;
+            if result["resolveRelay"] == true {
+                let region = bridge::call(json!({"method":"host_resolve"}))?;
+                result = with_app(host, |app| app.command(&request, Some(&region)))?;
+            }
+            Ok(with_port_warning(result))
+        }
+        _ => with_app(host, |app| app.command(&request, None)),
+    }
+}
+
+/// Runs `work` with the application lock and wakes the worker if that left
+/// something to do.
+fn with_app<T>(host: &Host, work: impl FnOnce(&mut App) -> Result<T>) -> Result<T> {
+    locked(host, true, work)
+}
+
+/// Runs `work` with the application lock, and then finishes the connections it
+/// ended without that lock: closing one can take seconds.
+fn locked<T>(host: &Host, wake: bool, work: impl FnOnce(&mut App) -> Result<T>) -> Result<T> {
+    let mut lock = host.lock().map_err(|_| "desktop host unavailable")?;
+    let app = lock.as_mut().ok_or("desktop is not initialized")?;
+    let result = work(app);
+    let stops = std::mem::take(&mut app.stops);
+    app.announce();
+    let wake = wake && (app.updates != 0 || app.busy());
     drop(lock);
     if wake {
         wake_worker();
     }
-    // Preserve the synchronous Check result while permitting another command
-    // to cancel it. No application lock is held during this bounded wait.
-    if !already_checking && result.as_ref().is_ok_and(|v| v["state"] == "checking") {
-        if let Some(id) = check_id {
-            loop {
-                std::thread::sleep(Duration::from_millis(20));
-                let mut lock = APP
-                    .get()
-                    .expect("initialized host")
-                    .lock()
-                    .map_err(|_| "desktop host unavailable")?;
-                let Some(app) = lock.as_mut() else {
-                    return Ok(json!({"state":"unknown"}));
-                };
-                app.pump()?;
-                let view = app.step(&id, json!({"type":"view"}))?;
-                if view["check"]["state"] != "checking" {
-                    return Ok(view["check"].clone());
-                }
-            }
+    for (id, generation) in stops {
+        let _ = bridge::call(json!({"method":"stop","id":id,"generation":generation}));
+        let mut lock = host.lock().map_err(|_| "desktop host unavailable")?;
+        if let Some(app) = lock.as_mut() {
+            app.stopped(&id, generation);
         }
     }
     result
 }
 
-pub fn take_online_notification() -> Option<String> {
-    let mut lock = APP.get()?.lock().ok()?;
-    let app = lock.as_mut()?;
-    let id = app.presence.take_notice(Instant::now())?;
-    let server = app.server(&id).ok()?;
-    Some(format!("{} is online", text(&server, "name")))
+fn shutdown(host: &Host) -> Result<()> {
+    let mut lock = host.lock().map_err(|_| "desktop host unavailable")?;
+    let Some(mut app) = lock.take() else {
+        return Ok(());
+    };
+    DISCONNECTS.store(0, Ordering::Release);
+    app.shutdown()
 }
 
-pub fn write_log(dir: &Path, line: &str) {
+/// A check returns its result, but holds no lock while it waits for it, so
+/// that another command can cancel it.
+fn check_and_wait(host: &Host, id: &str, request: &Value) -> Result<Value> {
+    let (already_checking, mut check) = with_app(host, |app| {
+        let running = |app: &App| {
+            app.states
+                .get(id)
+                .is_some_and(|state| !state["probe"].is_null())
+        };
+        let before = running(app);
+        Ok((before, app.command(request, None)?))
+    })?;
+    while !already_checking && check["state"] == "checking" {
+        std::thread::sleep(Duration::from_millis(20));
+        check = locked(host, false, |app| {
+            app.pump()?;
+            Ok(app.step(id, json!({"type":"view"}))?["check"].clone())
+        })
+        .or_else(|error| match host.lock() {
+            Ok(lock) if lock.is_none() => Ok(json!({"state":"unknown"})),
+            _ => Err(error),
+        })?;
+    }
+    Ok(check)
+}
+
+/// Starting a program can wait for a Windows permission prompt.
+fn launch(host: &Host, id: &str, plan: &Value) -> Result<Value> {
+    if plan["waitForList"] == true {
+        // Minecraft reads its server list when it starts.
+        with_app(host, |app| Ok(app.minecraft.shared()))?.wait();
+        with_app(host, |app| app.still_connected(id, plan))?;
+    }
+    #[cfg(test)]
+    std::thread::sleep(tests::LAUNCH_TAKES.get());
+    launch::dispatch(
+        if plan["kind"] == "uri" {
+            "launch.uri"
+        } else {
+            "launch.program"
+        },
+        json!({"exe":plan["target"],"uri":plan["target"],"args":plan["args"]}),
+    )
+    .map_err(|e| format!("could not start the game: {e}"))?;
+    with_app(host, |app| Ok(app.launched(id, plan)))
+}
+
+/// Tells the host if nothing answers on the port of a new TCP game. That is
+/// only a warning, because the game may well be started later.
+fn with_port_warning(mut result: Value) -> Value {
+    let port = result["checkPort"].as_u64().unwrap_or(0) as u16;
+    if let Some(result) = result.as_object_mut() {
+        result.remove("checkPort");
+    }
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if port != 0 && std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err()
+    {
+        result["warning"] = json!(format!(
+            "Nothing is answering on port {port} yet. Start the game server, or check that this is its port."
+        ));
+    }
+    result
+}
+
+/// The next desktop notification that is due.
+pub fn take_notification() -> Option<String> {
+    let mut lock = APP.get()?.lock().ok()?;
+    lock.as_mut()?.take_notification(Instant::now())
+}
+
+fn append_log(dir: &Path, lines: &str) {
     use std::io::Write;
     let path = dir.join("gamelink.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2 << 20) {
-        let _ = std::fs::remove_file(&path);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_LIMIT) {
+        // The start of a connection problem is often in the older file.
+        if std::fs::rename(&path, dir.join("gamelink.log.1")).is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
@@ -270,13 +337,13 @@ pub fn write_log(dir: &Path, line: &str) {
         options.mode(0o600);
     }
     if let Ok(mut file) = options.open(path) {
-        let _ = writeln!(
-            file,
-            "{} {}",
-            chrono::Local::now().format("%H:%M:%S%.3f"),
-            line
-        );
+        let _ = file.write_all(lines.as_bytes());
     }
+}
+
+pub fn write_log(dir: &Path, line: &str) {
+    let time = chrono::Local::now().format("%H:%M:%S%.3f");
+    append_log(dir, &format!("{time} {line}\n"));
 }
 
 /// Held while this process uses the profile folder. Two processes would each
@@ -315,7 +382,6 @@ impl Drop for ProfileLock {
 
 struct App {
     dir: PathBuf,
-    _profile: Option<ProfileLock>,
     cfg: Value,
     identity: Value,
     states: BTreeMap<String, Value>,
@@ -326,12 +392,66 @@ struct App {
     startup: Option<Instant>,
     checks: Vec<String>,
     hosting: Hosting,
-    minecraft: MinecraftLists,
+    minecraft: ListSync,
     presence: Presence,
+    request_notices: RequestNotices,
+    /// Devices waiting for approval on games hosted here, as last announced.
+    join_requests: usize,
+    /// Who a closing window would disconnect, as last announced.
+    announced: Disconnects,
+    /// Connections and checks to stop once the application lock is free.
+    stops: Vec<(String, u64)>,
+    /// Those that have not finished stopping. The next connection or check of
+    /// the same server waits for that in `waiting`.
+    closing: BTreeMap<String, u64>,
+    waiting: BTreeMap<String, Value>,
+    keep_trying: Option<KeepTrying>,
     /// Relay and key facts per server ID, with the sealed address they belong
     /// to, so that showing a list does not unlock every address again.
     details: BTreeMap<String, (String, Value)>,
+    /// Fields are dropped in this order, so this must stay last: dropping
+    /// `minecraft` finishes a sync that writes to the profile, and another
+    /// GameLink may use the folder as soon as this lock is gone.
+    _profile: Option<ProfileLock>,
 }
+
+/// Repeats a connection attempt that the server did not answer, usually while
+/// its host has yet to approve this device.
+struct KeepTrying {
+    id: String,
+    until: Instant,
+    until_time: String,
+    next: Option<Instant>,
+}
+
+/// Commands that only look. Any other one is the user moving on to something
+/// else, which ends "Keep trying".
+fn is_passive(method: &str) -> bool {
+    matches!(
+        method,
+        "updates"
+            | "version"
+            | "identity"
+            | "paths"
+            | "overview"
+            | "servers"
+            | "settings"
+            | "activity"
+            | "diagnostics"
+            | "previewInvite"
+            | "hostedGames"
+            | "scanLanWorlds"
+            | "stopLanScan"
+    )
+}
+
+/// Whether the player would take these two for the same server. Never enough to
+/// replace one without asking: the sender chooses the name.
+fn same_name(a: &Value, b: &Value) -> bool {
+    text(a, "name").trim().to_lowercase() == text(b, "name").trim().to_lowercase()
+        && a["game"] == b["game"]
+}
+
 impl App {
     fn open() -> std::result::Result<Self, Failure> {
         bridge::call(json!({"method":"init"})).map_err(|e| Failure::other(e, None))?;
@@ -435,6 +555,7 @@ impl App {
             None
         };
         let hosting = Hosting::new(dir.join("hosting"));
+        let minecraft = ListSync::new(dir.clone());
         let mut app = Self {
             dir,
             _profile: profile,
@@ -448,15 +569,27 @@ impl App {
             startup,
             checks: vec![],
             hosting,
-            minecraft: MinecraftLists::default(),
+            minecraft,
             presence: Presence::default(),
+            request_notices: RequestNotices::default(),
+            join_requests: 0,
+            announced: Disconnects::default(),
+            stops: vec![],
+            closing: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            keep_trying: None,
             details: BTreeMap::new(),
         };
-        app.minecraft.refresh(&app.dir, &app.cfg);
+        app.minecraft.refresh(&app.cfg);
         app.presence.set_enabled(
             app.cfg["settings"]["presenceNotifications"] == true,
             Instant::now(),
         );
+        app.request_notices
+            .set_enabled(app.cfg["settings"]["joinRequestNotifications"] == true, 0);
+        if app.cfg["settings"]["verboseLogging"] == true {
+            bridge::call(json!({"method":"verbose","verbose":true}))?;
+        }
         if created {
             app.add_log("info", "", "Created this device's identity");
         }
@@ -469,12 +602,16 @@ impl App {
         self.timers.clear();
         self.checks.clear();
         self.startup = None;
+        self.keep_trying = None;
         let mut failure = self.hosting.shutdown().err();
         for id in self.states.keys().cloned().collect::<Vec<_>>() {
             if let Err(error) = self.step(&id, json!({"type":"close"})) {
                 failure = Some(error);
             }
         }
+        // This closes every connection at once, and waits for all of them.
+        self.stops.clear();
+        self.waiting.clear();
         bridge::call(json!({"method":"shutdown"}))?;
         failure.map_or(Ok(()), Err)
     }
@@ -494,8 +631,6 @@ impl App {
         !self.timers.is_empty()
             || !self.checks.is_empty()
             || self.startup.is_some()
-            // The bridge keeps only the latest log line between two passes.
-            || (self.cfg["settings"]["verboseLogging"] == true && !self.resources.is_empty())
             || self
                 .states
                 .values()
@@ -504,12 +639,23 @@ impl App {
     fn disconnects(&self) -> Disconnects {
         Disconnects::of(self.hosting.serving(), self.states.values())
     }
-    fn publish_disconnects(&mut self) {
-        let now = self.disconnects();
-        let bits = u8::from(now.friends) | u8::from(now.player) << 1;
-        if DISCONNECTS.swap(bits, Ordering::AcqRel) != bits {
+    /// Notes changes that the window shows and that no command reports itself.
+    fn announce(&mut self) {
+        self.publish_disconnects();
+        let requests = self.hosting.join_requests().count;
+        if self.join_requests != requests {
+            self.join_requests = requests;
             self.updates |= 1;
         }
+    }
+    fn publish_disconnects(&mut self) {
+        let now = self.disconnects();
+        if self.announced != now {
+            self.announced = now;
+            self.updates |= 1;
+        }
+        let bits = u8::from(now.friends) | u8::from(now.player) << 1;
+        DISCONNECTS.store(bits, Ordering::Release);
     }
     fn save_activity(&self) {
         if let Ok(bytes) = serde_json::to_vec(&self.activity) {
@@ -548,7 +694,7 @@ impl App {
         for server in cfg["servers"].as_array_mut().into_iter().flatten() {
             server["stablePort"] = self.list_port(server);
         }
-        self.minecraft.refresh(&self.dir, &cfg);
+        self.minecraft.refresh(&cfg);
         self.updates |= 5;
     }
     fn minecraft_listed(&self) -> bool {
@@ -562,7 +708,7 @@ impl App {
             "desktop.settings_view",
             json!({"settings":self.cfg["settings"]}),
         )?;
-        settings["minecraftSyncError"] = json!(self.minecraft.error);
+        settings["minecraftSyncError"] = json!(self.minecraft.error());
         settings["canCheckForUpdates"] = json!(gamelink_core::update::can_check());
         Ok(settings)
     }
@@ -593,11 +739,8 @@ impl App {
         for effect in rows(&result["effects"]) {
             let generation = effect["generation"].as_u64().unwrap_or(0);
             match text(effect, "type") {
-                "stop" | "cancel_probe" | "close_returned" => {
-                    bridge::call(json!({"method":"stop","id":id,"generation":generation}))?;
-                    if self.resources.get(id) == Some(&generation) {
-                        self.resources.remove(id);
-                    }
+                "stop" | "cancel_probe" => {
+                    self.stop(id, generation);
                     if self
                         .presence
                         .active
@@ -627,18 +770,96 @@ impl App {
             .find(|e| e["type"] == kind)
             .and_then(|e| e["generation"].as_u64())
     }
-    fn stop_retiring(&mut self, id: &str) -> Result<()> {
-        if let Some(generation) = self.resources.remove(id) {
-            bridge::call(json!({"method":"stop","id":id,"generation":generation}))?;
+    /// Ends a connection or check. `with_app` does so when the lock is free.
+    fn stop(&mut self, id: &str, generation: u64) {
+        if self.resources.get(id) != Some(&generation) {
+            return;
+        }
+        self.resources.remove(id);
+        if self.waiting.remove(id).is_none() {
+            self.closing.insert(id.into(), generation);
+            self.stops.push((id.into(), generation));
+        }
+    }
+    fn stop_retiring(&mut self, id: &str) {
+        if let Some(&generation) = self.resources.get(id) {
+            self.stop(id, generation);
         }
         self.timers.remove(id);
-        Ok(())
+    }
+    /// A stop has finished, so what was waiting for it can begin.
+    fn stopped(&mut self, id: &str, generation: u64) {
+        if self.closing.get(id) == Some(&generation) {
+            self.closing.remove(id);
+        }
+        if let Some(request) = self.waiting.remove(id) {
+            // A failure is shown on the server's card.
+            let _ = self.begin(request);
+        }
+    }
+    /// Starts a connection or check, after the previous one of this server.
+    fn begin(&mut self, request: Value) -> Result<()> {
+        let id = text(&request, "id").to_owned();
+        let generation = request["generation"].as_u64().unwrap_or(0);
+        self.resources.insert(id.clone(), generation);
+        if self.closing.contains_key(&id) {
+            self.waiting.insert(id, request);
+            return Ok(());
+        }
+        let joining = request["method"] == "join";
+        let Err(error) = bridge::call(request) else {
+            return Ok(());
+        };
+        // Nothing was started, so no end will be reported. Report it here, so
+        // that the display does not stay at "connecting" and a retry works.
+        self.resources.remove(&id);
+        let ended = if joining {
+            json!({"type":"join_end","generation":generation,"failed":true,"error":error,"now":now()})
+        } else {
+            json!({"type":"check_end","generation":generation,"outcome":"start_error","now":now()})
+        };
+        self.step(&id, ended)?;
+        Err(error)
+    }
+    fn expired(server: &Value) -> bool {
+        pure::check_invite_expiry(&server["expiresAt"]).is_err()
+    }
+    /// The connected game, if any, that would lose traffic to a check of this
+    /// server. All connections of this device share one key, and a relay sends
+    /// replies for a key to whichever of them wrote last.
+    fn disturbs(&mut self, id: &str) -> Option<String> {
+        let relayed: Vec<_> = rows(&self.cfg["servers"])
+            .iter()
+            .filter(|server| {
+                self.states.get(text(server, "id")).is_some_and(|state| {
+                    server["id"] != id
+                        && state["tunnel"] == true
+                        && state["status"]["path"] == "relay"
+                })
+            })
+            .cloned()
+            .collect();
+        if relayed.is_empty() {
+            return None;
+        }
+        let target = self.server(id).ok()?;
+        let relays = self.details(&target)["relayHosts"].clone();
+        relayed.into_iter().find_map(|server| {
+            let busy = self.details(&server)["relayHosts"].clone();
+            rows(&relays)
+                .iter()
+                .any(|relay| rows(&busy).contains(relay))
+                .then(|| text(&server, "name").to_owned())
+        })
     }
     fn join(&mut self, id: &str) -> Result<()> {
+        self.attempt(id, false)
+    }
+    fn attempt(&mut self, id: &str, quiet: bool) -> Result<()> {
         if id.starts_with("demo-") {
             let info = demo_info(id);
             let result=self.step(id,json!({"type":"demo_join","enabled":self.cfg["settings"]["demoMode"]==true,"valid":!info.is_null()}))?;
-            self.stop_retiring(id)?;
+            self.stop_retiring(id);
             if let Some(generation) = Self::generation(&result, "start_timer") {
                 self.timers.insert(
                     id.into(),
@@ -652,9 +873,15 @@ impl App {
             return Ok(());
         }
         let server = self.server(id)?;
+        if Self::expired(&server) {
+            self.step(id, json!({"type":"expired","now":now()}))?;
+        }
         let address = self.address(id)?;
-        let result = self.step(id, json!({"type":"join","name":server["name"]}))?;
-        self.stop_retiring(id)?;
+        let result = self.step(
+            id,
+            json!({"type":"join","name":server["name"],"quiet":quiet}),
+        )?;
+        self.stop_retiring(id);
         if let Some(generation) = Self::generation(&result, "start_join") {
             if server["game"] == "minecraft-java"
                 && self.cfg["settings"]["minecraftServerList"] == true
@@ -668,20 +895,9 @@ impl App {
                 .filter_map(|row| row["stablePort"].as_u64())
                 .collect::<Vec<_>>();
             let options = json!({"Name":server["name"],"Game":server["game"],"Proto":server["proto"],"TunnelPort":server["port"],"LocalPort":server["localPort"],"PreferPort":params["preferPort"],"ReservedPorts":reserved,"AutoReconnect":self.cfg["settings"]["autoReconnect"]});
-            let started = bridge::call(
-                json!({"method":"join","id":id,"generation":generation,"address":address,"verbose":self.cfg["settings"]["verboseLogging"],"allowLocalRelay":self.cfg["settings"]["allowLocalRelay"],"options":options}),
-            );
-            if let Err(error) = started {
-                // The bridge never started a join, so no join_end will arrive.
-                // Report the failure through the lifecycle as if it had, so the
-                // display leaves "connecting" and the user can retry.
-                self.step(
-                    id,
-                    json!({"type":"join_end","generation":generation,"failed":true,"error":error,"now":now()}),
-                )?;
-                return Err(error);
-            }
-            self.resources.insert(id.into(), generation);
+            self.begin(
+                json!({"method":"join","id":id,"generation":generation,"address":address,"allowLocalRelay":self.cfg["settings"]["allowLocalRelay"],"options":options}),
+            )?;
         }
         Ok(())
     }
@@ -690,47 +906,124 @@ impl App {
             Ok(s) => s,
             Err(_) => return Ok(json!({"state":"unknown"})),
         };
-        let checked_at = now();
+        let connected = self
+            .states
+            .get(id)
+            .is_some_and(|state| state["pending"] == true || state["tunnel"] == true);
+        if !connected && Self::expired(&server) {
+            return Ok(self.step(id, json!({"type":"expired","now":now()}))?["result"].clone());
+        }
         let result = self.step(
             id,
-            json!({"type":"check","name":server["name"],"now":checked_at}),
+            json!({"type":"check","name":server["name"],"now":now()}),
         )?;
         if let Some(generation) = Self::generation(&result, "start_probe") {
-            self.stop_retiring(id)?;
-            match self.address(id) {
-                Ok(address) => {
-                    if let Err(error) = bridge::call(
-                        json!({"method":"check","id":id,"generation":generation,"address":address,"options":{"Game":server["game"],"Proto":server["proto"],"TunnelPort":server["port"]},"allowLocalRelay":self.cfg["settings"]["allowLocalRelay"]}),
-                    ) {
-                        self.step(id, json!({"type":"check_end","generation":generation,"outcome":"start_error","now":checked_at}))?;
-                        return Err(error);
-                    }
-                    self.resources.insert(id.into(), generation);
-                }
-                Err(_) => {
-                    return Ok(self.step(id,json!({"type":"check_end","generation":generation,"outcome":"address_error","now":now()}))?["result"].clone());
-                }
-            }
+            self.stop_retiring(id);
+            let Ok(address) = self.address(id) else {
+                return Ok(self.step(id,json!({"type":"check_end","generation":generation,"outcome":"address_error","now":now()}))?["result"].clone());
+            };
+            self.begin(
+                json!({"method":"check","id":id,"generation":generation,"address":address,"options":{"Game":server["game"],"Proto":server["proto"],"TunnelPort":server["port"]},"allowLocalRelay":self.cfg["settings"]["allowLocalRelay"]}),
+            )?;
         } else if result["connection"]["state"] == "connected" {
-            self.observe_presence(id, &result["result"], true);
+            if let Some(online) = self.is_online(id, &result["result"], true) {
+                self.presence.observe(id, online, Instant::now());
+            }
         }
         Ok(result["result"].clone())
     }
-    fn observe_presence(&mut self, id: &str, check: &Value, agent_answered: bool) {
-        match text(check, "state") {
-            "online" => self.presence.observe(id, true, Instant::now()),
-            "offline" | "unreachable" => self.presence.observe(id, false, Instant::now()),
-            "unknown"
-                if agent_answered
-                    && self.server(id).is_ok_and(|s| {
-                        s["proto"] == "udp"
-                            && !matches!(s["game"].as_str(), Some("minecraft-bedrock" | "factorio"))
-                    }) =>
-            {
-                self.presence.observe(id, true, Instant::now());
-            }
-            _ => (),
+    /// A check the player asked for. It says so if it was skipped.
+    fn manual_check(&mut self, id: &str) -> Result<Value> {
+        let idle = self.states.get(id).is_none_or(|state| {
+            state["probe"].is_null() && state["tunnel"] != true && state["pending"] != true
+        });
+        if let Some(game) = idle.then(|| self.disturbs(id)).flatten() {
+            let name = text(&self.server(id)?, "name").to_owned();
+            let mut check = self.step(id, json!({"type":"view"}))?["check"].clone();
+            check["skipped"] = json!(format!(
+                "“{name}” was not checked. It uses the same relay as “{game}”, and a check now could make your game lag."
+            ));
+            return Ok(check);
         }
+        self.check(id)
+    }
+    /// What a check says about whether the game can be played. None if it says
+    /// nothing. Bedrock and Factorio answer checks when they run. For other
+    /// games a silent answer still means that the host is online.
+    fn is_online(&self, id: &str, check: &Value, agent_answered: bool) -> Option<bool> {
+        match text(check, "state") {
+            "online" => Some(true),
+            "offline" | "unreachable" => Some(false),
+            "unknown" if agent_answered => self
+                .server(id)
+                .is_ok_and(|s| !matches!(text(&s, "game"), "minecraft-bedrock" | "factorio"))
+                .then_some(true),
+            _ => None,
+        }
+    }
+    fn take_notification(&mut self, now: Instant) -> Option<String> {
+        let waiting = self.hosting.join_requests();
+        if self.request_notices.take(now, waiting.newest) {
+            let who = match waiting.count {
+                1 => "Someone wants".to_owned(),
+                n => format!("{n} devices want"),
+            };
+            let game = match waiting.game {
+                Some(name) => format!("“{name}”"),
+                None => "your games".into(),
+            };
+            return Some(format!("{who} to join {game}. Open People to review."));
+        }
+        let id = self.presence.take_notice(now)?;
+        let server = self.server(&id).ok()?;
+        let answered = self
+            .states
+            .get(&id)
+            .is_some_and(|state| state["check"]["state"] == "online");
+        Some(if answered {
+            format!("{} is online", text(&server, "name"))
+        } else {
+            format!("The host of {} is online", text(&server, "name"))
+        })
+    }
+    /// Makes the next "Keep trying" attempt if it is due, or gives up.
+    fn try_again(&mut self, now: Instant) -> Result<()> {
+        let Some(trying) = &mut self.keep_trying else {
+            return Ok(());
+        };
+        let id = trying.id.clone();
+        let state = self.states.get(&id).unwrap_or(&Value::Null);
+        if state["pending"] == true {
+            return Ok(());
+        }
+        let refused = state["tunnel"] != true && state["phase"] == "unreachable";
+        let next = *trying.next.get_or_insert(now + RETRY_PAUSE);
+        if refused && now < next && now < trying.until {
+            return Ok(());
+        }
+        trying.next = None; // the pause starts when this attempt has ended
+        let expired = refused && now >= trying.until;
+        let game = self.disturbs(&id);
+        // A failure to start is shown on the card, and ends this.
+        if refused && !expired && game.is_none() && self.attempt(&id, true).is_ok() {
+            return Ok(());
+        }
+        self.keep_trying = None;
+        self.updates |= 1;
+        let why = match game {
+            _ if expired => "The server did not answer".into(),
+            Some(game) if refused => {
+                format!("It uses the same relay as “{game}”, which could make your game lag")
+            }
+            _ => return Ok(()),
+        };
+        let name = text(&self.server(&id)?, "name").to_owned();
+        self.add_log(
+            "warning",
+            &id,
+            &format!("Stopped trying to reach “{name}”. {why}"),
+        );
+        Ok(())
     }
     fn pump(&mut self) -> Result<()> {
         let events = bridge::call(json!({"method":"events"}))?;
@@ -741,10 +1034,19 @@ impl App {
                 let kind = text(callback, "kind");
                 if kind == "log" {
                     if terminal {
-                        write_log(
-                            &self.dir,
-                            callback["value"].as_str().unwrap_or("[redacted]"),
-                        );
+                        let log = &callback["value"];
+                        let mut lines = String::new();
+                        for line in rows(&log["lines"]).iter().filter_map(Value::as_str) {
+                            lines.push_str(line);
+                            lines.push('\n');
+                        }
+                        append_log(&self.dir, &lines);
+                        if let Some(dropped) = log["dropped"].as_u64().filter(|n| *n > 0) {
+                            write_log(
+                                &self.dir,
+                                &format!("{dropped} more lines were not recorded"),
+                            );
+                        }
                     }
                     continue;
                 }
@@ -762,7 +1064,10 @@ impl App {
                 event["generation"] = generation.clone();
                 event["now"] = json!(now());
                 let observed = kind == "check_end"
-                    && matches!(text(&event, "outcome"), "online" | "error")
+                    && matches!(
+                        text(&event, "outcome"),
+                        "online" | "error" | "network_error"
+                    )
                     && generation.is_u64()
                     && self
                         .states
@@ -781,7 +1086,20 @@ impl App {
                     self.refresh_minecraft_lists();
                 }
                 if observed {
-                    self.observe_presence(id, &result["check"], agent_answered);
+                    let online = self.is_online(id, &result["check"], agent_answered);
+                    let round = self
+                        .presence
+                        .active
+                        .as_ref()
+                        .is_some_and(|(server, active)| {
+                            server == id && Some(*active) == generation.as_u64()
+                        });
+                    if round {
+                        self.presence
+                            .probed(id, online, agent_answered, Instant::now());
+                    } else if let Some(online) = online {
+                        self.presence.observe(id, online, Instant::now());
+                    }
                 }
                 if kind == "check_end"
                     || (kind == "join_end" && callback["value"]["failed"] == true)
@@ -816,7 +1134,11 @@ impl App {
             self.startup = None;
             self.schedule_checks();
         }
+        if self.minecraft.take_finished() {
+            self.updates |= 5;
+        }
         let instant = Instant::now();
+        self.try_again(instant)?;
         self.presence.schedule(
             instant,
             rows(&self.cfg["servers"]).iter().map(|s| text(s, "id")),
@@ -826,9 +1148,17 @@ impl App {
                 .get(id)
                 .is_some_and(|s| s["check"]["state"] == "checking")
         }) {
+            // These checks run by themselves, so they never get in the way of a
+            // game. The previous result stays, with its age.
             if let Some(id) = self.checks.pop() {
-                self.check(&id)?;
-            } else if let Some(id) = self.presence.next_probe(instant) {
+                if self.disturbs(&id).is_none() {
+                    self.check(&id)?;
+                }
+            } else if let Some(id) = self
+                .presence
+                .next_probe(instant)
+                .filter(|id| self.disturbs(id).is_none())
+            {
                 self.check(&id)?;
                 if let Some(generation) = self
                     .states
@@ -872,10 +1202,12 @@ impl App {
     fn view_with(&mut self, server: Value, stats: &Value) -> Result<Value> {
         let id = text(&server, "id");
         let info = info(&server["game"]);
-        let connection = self.step(id, json!({"type":"view","liveStatus":stats[id]}))?;
+        let mut connection = self.step(id, json!({"type":"view","liveStatus":stats[id]}))?;
+        let trying = self.keep_trying.as_ref().filter(|trying| trying.id == id);
+        connection["connection"]["keepTryingUntil"] = json!(trying.map(|t| &t.until_time));
         let details = self.details(&server);
         Ok(
-            json!({"id":server["id"],"name":server["name"],"description":text(&server,"description"),"game":server["game"],"gameName":info["name"],"proto":server["proto"],"port":server["port"],"localPort":server["localPort"],"stablePort":server["stablePort"],"minecraftListed":server["game"]=="minecraft-java"&&self.minecraft_listed(),"launchConnects":desktop::launch_connects(&server["game"],&self.cfg["settings"],cfg!(windows)),"defaultPort":info["defaultPort"],"addedAt":server["addedAt"],"hint":info["hint"],"hasExecutable":!text(&self.cfg["settings"]["gameExecutables"],text(&server,"game")).is_empty() || (cfg!(windows)&&!text(&info,"launchUri").is_empty()),"relayHosts":details["relayHosts"],"defaultRelay":details["defaultRelay"]==true,"serverKey":text(&details,"serverKey"),"serverFingerprint":details["serverPublicKey"].as_str().map(gamelink_core::requests::server_fingerprint),"demo":false,"connection":connection["connection"],"check":connection["check"]}),
+            json!({"id":server["id"],"name":server["name"],"description":text(&server,"description"),"game":server["game"],"gameName":info["name"],"proto":server["proto"],"port":server["port"],"localPort":server["localPort"],"stablePort":server["stablePort"],"minecraftListed":server["game"]=="minecraft-java"&&self.minecraft_listed(),"launchConnects":desktop::launch_connects(&server["game"],&self.cfg["settings"],cfg!(windows)),"defaultPort":info["defaultPort"],"addedAt":server["addedAt"],"expiresAt":server["expiresAt"],"hint":info["hint"],"hasExecutable":!text(&self.cfg["settings"]["gameExecutables"],text(&server,"game")).is_empty() || (cfg!(windows)&&!text(&info,"launchUri").is_empty()),"relayHosts":details["relayHosts"],"defaultRelay":details["defaultRelay"]==true,"serverKey":text(&details,"serverKey"),"serverFingerprint":details["serverPublicKey"].as_str().map(gamelink_core::requests::server_fingerprint),"demo":false,"connection":connection["connection"],"check":connection["check"]}),
         )
     }
     fn servers(&mut self) -> Result<Value> {
@@ -897,13 +1229,15 @@ impl App {
         }
         Ok(json!(out))
     }
-    #[cfg(test)]
-    fn command(&mut self, r: Value) -> Result<Value> {
-        self.command_with_region(r, None)
-    }
-
-    fn command_with_region(&mut self, r: Value, region: Option<&Value>) -> Result<Value> {
-        let method = text(&r, "method");
+    fn command(&mut self, r: &Value, region: Option<&Value>) -> Result<Value> {
+        let method = text(r, "method");
+        let trying = self.keep_trying.as_ref().map(|trying| trying.id.as_str());
+        if method == "keepTrying" && trying == Some(text(r, "id")) {
+            return Ok(Value::Null); // pressed twice
+        }
+        if !is_passive(method) && self.keep_trying.take().is_some() {
+            self.updates |= 1;
+        }
         match method {
             "hostedGames"
             | "createHostedGame"
@@ -916,14 +1250,15 @@ impl App {
             | "revokeHostedDevice"
             | "setHostingEnabled"
             | "removeHostedGame"
-            | "hostedInvitation" => return self.hosting.command(&r, region),
+            | "hostedInvitation" => return self.hosting.command(r, region),
             "updates" => self.hosting.pump(),
             _ => {}
         }
         self.pump()?;
-        let id = text(&r, "id");
+        let id = text(r, "id");
         match method {
             "updates" => {
+                self.announce();
                 let bits = self.updates;
                 self.updates = 0;
                 Ok(json!(bits))
@@ -947,13 +1282,23 @@ impl App {
                 let list_changed = ["minecraftServerList", "prismInstancesDir"]
                     .iter()
                     .any(|&key| old[key] != settings[key]);
+                let verbose = settings["verboseLogging"] == true;
+                let verbose_changed = verbose != (old["verboseLogging"] == true);
                 #[cfg(windows)]
-                let remove_notice = old["presenceNotifications"] == true
-                    && settings["presenceNotifications"] != true;
+                let remove_notice = ["presenceNotifications", "joinRequestNotifications"]
+                    .iter()
+                    .any(|&key| old[key] == true && settings[key] != true);
                 self.mutate("settings", "", settings)?;
                 if list_changed {
                     self.refresh_minecraft_lists();
                 }
+                if verbose_changed {
+                    bridge::call(json!({"method":"verbose","verbose":verbose}))?;
+                }
+                self.request_notices.set_enabled(
+                    self.cfg["settings"]["joinRequestNotifications"] == true,
+                    self.hosting.join_requests().newest,
+                );
                 if let Some((id, generation)) = self.presence.set_enabled(
                     self.cfg["settings"]["presenceNotifications"] == true,
                     Instant::now(),
@@ -975,6 +1320,7 @@ impl App {
                     json!({"servers":servers,"publicKey":self.identity["publicKey"]}),
                 )?;
                 overview["closingWarning"] = json!(self.disconnects().warning());
+                overview["joinRequests"] = json!(self.hosting.join_requests().count);
                 Ok(overview)
             }
             "activity" => {
@@ -998,22 +1344,37 @@ impl App {
                     self.cfg["settings"]["allowLocalRelay"] == true,
                 )?;
                 if r["method"] == "previewInvite" {
-                    policy("desktop.preview", json!({"invite":inv,"details":details}))
+                    let mut preview =
+                        policy("desktop.preview", json!({"invite":inv,"details":details}))?;
+                    preview["expiresAt"] = inv["expiresAt"].clone();
+                    let named =
+                        |s: &Value| json!({"id":s["id"],"name":s["name"],"addedAt":s["addedAt"]});
+                    let saved = self.saved_as(&inv, &details);
+                    preview["similar"] = match saved {
+                        Some(_) => json!([]),
+                        None => rows(&self.cfg["servers"])
+                            .iter()
+                            .filter(|s| same_name(s, &inv))
+                            .map(named)
+                            .collect(),
+                    };
+                    preview["saved"] = saved.as_ref().map(named).unwrap_or(Value::Null);
+                    Ok(preview)
                 } else {
                     let input = policy(
                         "desktop.server_input",
                         json!({"value":inv,"import":true,"localPort":r["localPort"]}),
                     )?;
-                    self.save_server(input, "Imported")
+                    self.save_server(input, &details, text(r, "replace"), "Imported")
                 }
             }
             "addServer" => {
-                self.validate(
+                let details = self.validate(
                     text(&r["form"], "address"),
                     self.cfg["settings"]["allowLocalRelay"] == true,
                 )?;
                 let input = policy("desktop.server_input", json!({"value":r["form"]}))?;
-                self.save_server(input, "Added")
+                self.save_server(input, &details, "", "Added")
             }
             "updateServer" => {
                 pure::dispatch(
@@ -1025,7 +1386,7 @@ impl App {
                     id,
                     json!({"type":"edit_port","changed":old["localPort"]!=r["localPort"]}),
                 )?;
-                let server=self.mutate("update",id,json!({"name":text(&r,"name").trim(),"description":text(&r,"description").trim(),"localPort":r["localPort"]}))?;
+                let server=self.mutate("update",id,json!({"name":text(r,"name").trim(),"description":text(r,"description").trim(),"localPort":r["localPort"]}))?;
                 if server["game"] == "minecraft-java"
                     && self.cfg["settings"]["minecraftServerList"] == true
                 {
@@ -1062,9 +1423,44 @@ impl App {
                 self.step(id, json!({"type":"disconnect"}))?;
                 Ok(Value::Null)
             }
-            "check" => self.check(id),
+            "check" => self.manual_check(id),
             "checkAll" => {
                 self.schedule_checks();
+                let ids: Vec<_> = rows(&self.cfg["servers"])
+                    .iter()
+                    .map(|s| text(s, "id").to_owned())
+                    .collect();
+                let skipped = ids.iter().filter(|id| self.disturbs(id).is_some()).count();
+                Ok(match skipped {
+                    0 => Value::Null,
+                    1 => json!("1 server was not checked. It uses the same relay as your game, and a check now could make the game lag."),
+                    n => json!(format!("{n} servers were not checked. They use the same relay as your game, and checks now could make the game lag.")),
+                })
+            }
+            "keepTrying" => {
+                let name = text(&self.server(id)?, "name").to_owned();
+                if self
+                    .states
+                    .get(id)
+                    .is_none_or(|state| state["phase"] != "unreachable" || state["tunnel"] == true)
+                {
+                    return Err("join the server first".into());
+                }
+                if let Some(game) = self.disturbs(id) {
+                    return Err(format!(
+                        "GameLink cannot keep trying “{name}” now. It uses the same relay as “{game}”, and that could make your game lag. Disconnect from “{game}” first."
+                    ));
+                }
+                let limit = chrono::Duration::from_std(RETRY_LIMIT).expect("a short time");
+                self.keep_trying = Some(KeepTrying {
+                    id: id.into(),
+                    until: Instant::now() + RETRY_LIMIT,
+                    until_time: (chrono::Utc::now() + limit)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    next: Some(Instant::now()),
+                });
+                self.try_again(Instant::now())?;
+                self.updates |= 1;
                 Ok(Value::Null)
             }
             "launchGame" => {
@@ -1079,24 +1475,8 @@ impl App {
                     "desktop.launch_plan",
                     json!({"server":server,"connection":connection,"settings":self.cfg["settings"],"canOpenURI":cfg!(windows)}),
                 )?;
-                if java_list
-                    && self.minecraft_listed()
-                    && connection["localPort"] == self.list_port(&server)
-                {
-                    plan["result"]["minecraftEntry"] =
-                        json!(format!("{} (GameLink)", text(&server, "name")));
-                }
-                launch::dispatch(
-                    if plan["kind"] == "uri" {
-                        "launch.uri"
-                    } else {
-                        "launch.program"
-                    },
-                    json!({"exe":plan["target"],"uri":plan["target"],"args":plan["args"]}),
-                )
-                .map_err(|e| format!("could not start the game: {e}"))?;
-                self.add_log("info", id, text(&plan, "message"));
-                Ok(plan["result"].clone())
+                plan["waitForList"] = json!(java_list);
+                Ok(plan)
             }
             "diagnostics" => {
                 let server = self.server(id)?;
@@ -1106,25 +1486,130 @@ impl App {
             _ => Err("unknown desktop command".into()),
         }
     }
-    fn save_server(&mut self, mut input: Value, verb: &str) -> Result<Value> {
+    /// Fails if the player left the server since the plan to start its game.
+    fn still_connected(&self, id: &str, plan: &Value) -> Result<()> {
+        let connected = self.server(id).is_ok()
+            && self.states.get(id).is_some_and(|state| {
+                state["tunnel"] == true
+                    && matches!(
+                        text(&state["status"], "state"),
+                        "connected" | "reconnecting"
+                    )
+                    && state["status"]["localAddr"] == plan["result"]["address"]
+            });
+        connected
+            .then_some(())
+            .ok_or("The game was not started, because you are no longer connected.".into())
+    }
+    /// Logs a started game and returns what the player has to do next.
+    fn launched(&mut self, id: &str, plan: &Value) -> Value {
+        self.add_log("info", id, text(plan, "message"));
+        let mut result = plan["result"].clone();
+        let Ok(server) = self.server(id) else {
+            return result;
+        };
+        let port = self.list_port(&server);
+        if plan["waitForList"] == true
+            && self.minecraft_listed()
+            && result["address"] == format!("127.0.0.1:{port}")
+        {
+            result["minecraftEntry"] = json!(format!("{} (GameLink)", text(&server, "name")));
+        }
+        result
+    }
+    /// The saved server that an address leads to. Every hosted game has a key of
+    /// its own. Older versions could save one several times.
+    fn saved_as(&mut self, wanted: &Value, details: &Value) -> Option<Value> {
+        let key = details["serverPublicKey"]
+            .as_str()
+            .filter(|k| !k.is_empty())?;
+        let saved: Vec<_> = rows(&self.cfg["servers"])
+            .to_vec()
+            .into_iter()
+            .filter(|server| self.details(server)["serverPublicKey"] == key)
+            .collect();
+        saved
+            .iter()
+            .find(|server| same_tunnel(server, wanted))
+            .or(saved.first())
+            .cloned()
+    }
+    /// Saves a server, or updates the entry that already leads to it. `replace`
+    /// names an entry that the player chose to give this new address.
+    fn save_server(
+        &mut self,
+        mut input: Value,
+        details: &Value,
+        replace: &str,
+        verb: &str,
+    ) -> Result<Value> {
+        let saved = match self.saved_as(&input, details) {
+            None if !replace.is_empty() => Some(
+                self.server(replace)
+                    .ok()
+                    .filter(|server| same_name(server, &input))
+                    .ok_or("that saved server has changed; check the invitation again")?,
+            ),
+            saved => saved,
+        };
         input["addr"] = json!(storage::seal(text(&input, "addr"))?);
-        input["id"] = config::dispatch("config.new_id", json!({}))?;
-        input["addedAt"] = json!(now());
-        let server = self.mutate("add", "", input)?;
+        let updated = saved.is_some();
+        let server = if let Some(saved) = saved {
+            self.readdress(&saved, input, details)?
+        } else {
+            input["id"] = config::dispatch("config.new_id", json!({}))?;
+            input["addedAt"] = json!(now());
+            let server = self.mutate("add", "", input)?;
+            self.checks.push(text(&server, "id").into());
+            server
+        };
         if server["game"] == "minecraft-java" && self.cfg["settings"]["minecraftServerList"] == true
         {
             self.refresh_minecraft_lists();
         }
-        let id = text(&server, "id");
         self.add_log(
             "info",
-            id,
-            &format!("{verb} server “{}”", text(&server, "name")),
+            text(&server, "id"),
+            &format!(
+                "{} server “{}”",
+                if updated { "Updated" } else { verb },
+                text(&server, "name")
+            ),
         );
         self.updates |= 1;
-        self.checks.push(id.into());
-        self.view(server)
+        let mut view = self.view(server)?;
+        view["updated"] = json!(updated);
+        Ok(view)
     }
+    fn readdress(&mut self, saved: &Value, input: Value, details: &Value) -> Result<Value> {
+        let id = text(saved, "id");
+        let connected = self.states.get(id).is_some_and(|state| {
+            state["tunnel"] == true
+                && matches!(
+                    text(&state["status"], "state"),
+                    "connected" | "reconnecting"
+                )
+        });
+        let same_server = same_tunnel(saved, &input)
+            && self.details(saved)["serverPublicKey"] == details["serverPublicKey"];
+        if connected && !same_server {
+            return Err(format!(
+                "You are connected to “{}”. Disconnect from it first, then try again.",
+                text(saved, "name")
+            ));
+        }
+        let server = self.mutate("readdress", id, input)?;
+        if !connected {
+            self.step(id, json!({"type":"readdressed"}))?;
+            self.checks.push(id.into());
+        }
+        Ok(server)
+    }
+}
+fn same_tunnel(a: &Value, b: &Value) -> bool {
+    ["game", "proto", "port"]
+        .iter()
+        .all(|&key| a[key] == b[key])
 }
 fn info(typ: &Value) -> Value {
     rows(&pure::dispatch("games.all", json!({})).expect("catalog"))
@@ -1182,6 +1667,10 @@ mod tests {
         stats: Value,
         events: Vec<Value>,
         validate: Value,
+        /// Server keys by address, for tests with more than one server.
+        keys: BTreeMap<String, String>,
+        relays: BTreeMap<String, Value>,
+        peers: Value,
     }
     type Shared = Rc<RefCell<Script>>;
 
@@ -1192,6 +1681,9 @@ mod tests {
             stats: json!({}),
             events: vec![],
             validate: json!({"relayHosts":["derp.example.com"],"relayRegion":"Example","defaultRelay":true,"serverKey":"nodekey:servervalue","serverPublicKey":"nodekey:serverfullvalue"}),
+            keys: BTreeMap::new(),
+            relays: BTreeMap::new(),
+            peers: Value::Null,
         }))
     }
     // Strict: an unscripted bridge method is a test failure, never a real call.
@@ -1205,14 +1697,29 @@ mod tests {
                 return Err(error.clone());
             }
             match method.as_str() {
-                "init" | "shutdown" | "join" | "check" | "stop" => Ok(Value::Null),
+                "init" | "shutdown" | "join" | "check" | "stop" | "verbose" => Ok(Value::Null),
+                "host_stop_all" => Ok(json!({})),
+                "host_peers" => Ok(std::mem::take(&mut s.peers)),
+                "host_start" | "host_allow" | "host_stop" => Ok(Value::Null),
+                "host_public_key" => Ok(json!("nodekey:hosted")),
+                "host_generate" => Ok(json!({"privateKey":"a","presharedKey":"b"})),
                 "generate" => {
                     Ok(json!({"privateKey":"privkey:0011","publicKey":"nodekey:generated"}))
                 }
                 "identity" => Ok(json!("nodekey:devicepublickey")),
                 "stats" => Ok(s.stats.clone()),
                 "events" => Ok(json!(std::mem::take(&mut s.events))),
-                "validate" => Ok(s.validate.clone()),
+                "validate" => {
+                    let address = request["address"].as_str().unwrap().trim();
+                    let mut details = s.validate.clone();
+                    if let Some(key) = s.keys.get(address) {
+                        details["serverPublicKey"] = json!(key);
+                    }
+                    if let Some(relays) = s.relays.get(address) {
+                        details["relayHosts"] = relays.clone();
+                    }
+                    Ok(details)
+                }
                 other => panic!("unscripted bridge method {other:?}"),
             }
         })
@@ -1228,6 +1735,9 @@ mod tests {
         let script = script();
         let bridge = fake(&script);
         let app = App::load_in(dir.path().to_path_buf()).unwrap();
+        // The first list sync ends at any time, and would announce a change.
+        app.minecraft.shared().wait();
+        app.minecraft.take_finished();
         Env {
             app,
             script,
@@ -1293,7 +1803,7 @@ mod tests {
             self.app.step(id, json!({"type":"view"})).unwrap()["check"].clone()
         }
         fn connect(&mut self, id: &str, port: u16) {
-            self.app.join(id).unwrap();
+            self.join(id).unwrap();
             let generation = self.app.resources[id];
             self.push(
                 id,
@@ -1301,7 +1811,7 @@ mod tests {
                 "join_end",
                 json!({"hasTunnel":true,"failed":false,"status":connected(port)}),
             );
-            self.app.pump().unwrap();
+            self.pump().unwrap();
             assert_eq!(self.connection(id)["state"], "connected");
         }
         fn last_log(&self) -> Value {
@@ -1313,7 +1823,79 @@ mod tests {
             fs::create_dir(&path).unwrap();
         }
         fn command(&mut self, request: Value) -> Result<Value> {
-            self.app.command(request)
+            self.app.run(request)
+        }
+        fn join(&mut self, id: &str) -> Result<()> {
+            let result = self.app.join(id);
+            self.app.settle();
+            result
+        }
+        fn check(&mut self, id: &str) -> Result<Value> {
+            let result = self.app.check(id);
+            self.app.settle();
+            result
+        }
+        fn pump(&mut self) -> Result<()> {
+            let result = self.app.pump();
+            self.app.settle();
+            result
+        }
+        fn invite(&self, name: &str, port: u16, addr: &str) -> Value {
+            pure::dispatch(
+                "invite.encode",
+                json!({"name":name,"game":"minecraft-java","proto":"tcp","port":port,"addr":addr}),
+            )
+            .unwrap()
+        }
+        /// Fails the current attempt as a host that has not approved us does.
+        fn no_answer(&mut self, id: &str) {
+            let generation = self.app.resources[id];
+            self.push(
+                id,
+                generation,
+                "join_end",
+                json!({"failed":true,"noResponse":true,"error":"no response"}),
+            );
+            self.pump().unwrap();
+        }
+    }
+    thread_local! {
+        /// How long a launched game takes to start.
+        pub static LAUNCH_TAKES: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    }
+    impl App {
+        /// What `call_in` does, on an app that no lock protects.
+        fn run(&mut self, request: Value) -> Result<Value> {
+            let request: Request = serde_json::from_value(request).unwrap();
+            let request = serde_json::to_value(request).unwrap();
+            let result = self.command(&request, None);
+            self.settle();
+            let result = result?;
+            if request["method"] != "launchGame" {
+                return Ok(result);
+            }
+            let id = request["id"].as_str().unwrap();
+            let host = Mutex::new(None);
+            launch(
+                &host,
+                id,
+                &json!({"kind":result["kind"],"target":result["target"],"args":result["args"]}),
+            )
+            .or_else(|error| {
+                if error == "desktop is not initialized" {
+                    Ok(Value::Null)
+                } else {
+                    Err(error)
+                }
+            })?;
+            Ok(self.launched(id, &result))
+        }
+        fn settle(&mut self) {
+            for (id, generation) in std::mem::take(&mut self.stops) {
+                let _ = bridge::call(json!({"method":"stop","id":id,"generation":generation}));
+                self.stopped(&id, generation);
+            }
+            self.announce();
         }
     }
     fn connected(port: u16) -> Value {
@@ -1378,10 +1960,10 @@ mod tests {
         .unwrap();
         let server = old
             .app
-            .command(json!({"method":"importInvite","text":invite,"localPort":31000}))
+            .run(json!({"method":"importInvite","text":invite,"localPort":31000}))
             .unwrap();
-        old.app.command(json!({"method":"updateSettings","settings":{"autoReconnect":false,"checkOnStartup":false,"gameLaunchArgs":{"factorio":"--windowed"}}})).unwrap();
-        let expected_identity = old.app.command(json!({"method":"identity"})).unwrap();
+        old.app.run(json!({"method":"updateSettings","settings":{"autoReconnect":false,"checkOnStartup":false,"gameLaunchArgs":{"factorio":"--windowed"}}})).unwrap();
+        let expected_identity = old.app.run(json!({"method":"identity"})).unwrap();
         let expected_identity_file = fs::read(&identity).unwrap();
         let expected_config: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         let mut legacy_config = expected_config.clone();
@@ -1406,15 +1988,15 @@ mod tests {
         for _ in 0..2 {
             let mut app = App::load_in(dir.to_path_buf()).unwrap();
             assert_eq!(
-                app.command(json!({"method":"identity"})).unwrap(),
+                app.run(json!({"method":"identity"})).unwrap(),
                 expected_identity
             );
-            let list = app.command(json!({"method":"servers"})).unwrap();
+            let list = app.run(json!({"method":"servers"})).unwrap();
             assert_eq!(list.as_array().unwrap().len(), 1);
             for field in ["id", "name", "localPort", "serverFingerprint"] {
                 assert_eq!(list[0][field], server[field]);
             }
-            let settings = app.command(json!({"method":"settings"})).unwrap();
+            let settings = app.run(json!({"method":"settings"})).unwrap();
             assert_eq!(settings["autoReconnect"], false);
             assert_eq!(settings["checkOnStartup"], false);
             assert_eq!(settings["gameLaunchArgs"]["factorio"], "--windowed");
@@ -1499,11 +2081,10 @@ mod tests {
     fn join_passes_the_unsealed_address_and_owns_the_generation() {
         let mut e = env();
         e.mc("s1");
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         assert_eq!(e.lifecycle(), ["join:s1:1"]);
         let request = e.calls("join").remove(0);
         assert_eq!(request["address"], "synthetic-address");
-        assert_eq!(request["verbose"], false);
         assert_eq!(request["allowLocalRelay"], false);
         assert_eq!(request["options"]["Name"], "Server s1");
         assert_eq!(request["options"]["Game"], "minecraft-java");
@@ -1516,13 +2097,10 @@ mod tests {
         // Until the join completes the display stays "connecting", even if an
         // early status callback already says connected.
         e.push("s1", 1, "status", connected(25565));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.connection("s1")["state"], "connecting");
         // A second join is refused while one is pending.
-        assert_eq!(
-            e.app.join("s1").unwrap_err(),
-            "already connecting or connected"
-        );
+        assert_eq!(e.join("s1").unwrap_err(), "already connecting or connected");
         assert_eq!(e.calls("join").len(), 1);
         e.push(
             "s1",
@@ -1530,7 +2108,7 @@ mod tests {
             "join_end",
             json!({"hasTunnel":true,"failed":false,"status":connected(25565)}),
         );
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         let view = e.connection("s1");
         assert_eq!(view["state"], "connected");
         assert_eq!(view["localAddr"], "127.0.0.1:25565");
@@ -1555,7 +2133,7 @@ mod tests {
                 json!({"name":"Server s1","description":"","localPort":40000}),
             )
             .unwrap();
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         let request = e.calls("join").remove(0);
         assert_eq!(request["options"]["LocalPort"], 40000);
         assert_eq!(request["options"]["PreferPort"], 40000);
@@ -1595,7 +2173,7 @@ mod tests {
         let mut e = env();
         e.mc("s1");
         let game_dir = e.dir.path().join("minecraft-home");
-        e.app.minecraft.default_dir = Some(game_dir.clone());
+        e.app.minecraft.set_default_dir(game_dir.clone());
         e.app.cfg["settings"]["minecraftServerList"] = json!(true);
         let server = e.app.server("s1").unwrap();
         assert_eq!(server["stablePort"], 25565);
@@ -1605,6 +2183,7 @@ mod tests {
             raw.windows(needle.len()).any(|w| w == needle.as_bytes())
         };
         e.connect("s1", 41234);
+        e.app.minecraft.shared().wait();
         assert!(listed(41234) && !listed(25565));
         assert_eq!(e.app.list_port(&server), 41234);
         e.command(json!({"method":"disconnect","id":"s1"})).unwrap();
@@ -1614,7 +2193,7 @@ mod tests {
     #[test]
     fn join_rejects_unknown_servers_and_unreadable_addresses_before_any_effect() {
         let mut e = env();
-        assert_eq!(e.app.join("nope").unwrap_err(), "server not found");
+        assert_eq!(e.join("nope").unwrap_err(), "server not found");
         e.mc("s1");
         // A sealed address that cannot be opened (for example another user's).
         e.app.mutate("remove", "s1", Value::Null).unwrap();
@@ -1626,7 +2205,7 @@ mod tests {
                        "addr":"not-sealed","addedAt":"2026-01-01T00:00:00Z"}),
             )
             .unwrap();
-        assert_eq!(e.app.join("s1").unwrap_err(), "unrecognised secret format");
+        assert_eq!(e.join("s1").unwrap_err(), "unrecognised secret format");
         assert!(e.calls("join").is_empty());
         assert!(
             !e.app.states.contains_key("s1"),
@@ -1643,15 +2222,23 @@ mod tests {
                    "addr":"synthetic-address","expiresAt":"2000-01-01T00:00:00Z"}}),
         )
         .unwrap();
-        let view = e.app.save_server(stored, "Imported").unwrap();
+        let view = e
+            .app
+            .save_server(stored, &json!({}), "", "Imported")
+            .unwrap();
         e.app.cfg = config::dispatch(
             "config.client_open",
             json!({"path":e.dir.path().join("config.json")}),
         )
         .unwrap();
         let id = text(&view, "id");
-        assert!(e.app.join(id).unwrap_err().contains("expired"));
+        assert!(e.join(id).unwrap_err().contains("expired"));
         assert!(e.calls("join").is_empty());
+        // The card keeps saying so, and a check has nothing to ask.
+        assert_eq!(e.check_view(id)["state"], "expired");
+        assert_eq!(e.check(id).unwrap()["state"], "expired");
+        assert!(e.calls("check").is_empty());
+        assert_eq!(view["expiresAt"], "2000-01-01T00:00:00Z");
     }
 
     // When the bridge rejects the join outright, no join_end will ever arrive,
@@ -1663,13 +2250,13 @@ mod tests {
         e.mc("s1");
         e.fail("join", "resource must be stopped before replacement");
         assert_eq!(
-            e.app.join("s1").unwrap_err(),
+            e.join("s1").unwrap_err(),
             "resource must be stopped before replacement"
         );
         assert!(e.app.resources.is_empty());
         assert_eq!(e.connection("s1")["state"], "error");
         e.script.borrow_mut().errors.clear();
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         assert_eq!(e.connection("s1")["state"], "connecting");
         assert!(e.app.resources.contains_key("s1"));
         assert_eq!(e.calls("join").len(), 2);
@@ -1680,14 +2267,14 @@ mod tests {
     fn failed_join_reports_a_friendly_error_and_releases_the_resource() {
         let mut e = env();
         e.mc("s1");
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         e.push(
             "s1",
             1,
             "join_end",
             json!({"hasTunnel":false,"failed":true,"cancelled":false,"noResponse":false,"error":"connection refused"}),
         );
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         let view = e.connection("s1");
         assert_eq!(view["state"], "error");
         assert_eq!(view["message"], "Connection refused");
@@ -1699,7 +2286,7 @@ mod tests {
             "Could not connect to \u{201c}Server s1\u{201d}: Connection refused"
         );
         // A retry after an error is allowed and gets a fresh generation.
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         assert_eq!(e.lifecycle().last().unwrap(), "join:s1:2");
     }
 
@@ -1707,14 +2294,14 @@ mod tests {
     fn no_response_is_reported_as_unreachable_and_is_a_warning() {
         let mut e = env();
         e.mc("s1");
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         e.push(
             "s1",
             1,
             "join_end",
             json!({"failed":true,"noResponse":true,"error":"no response from server"}),
         );
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.connection("s1")["state"], "unreachable");
         assert_eq!(e.last_log()["kind"], "warning");
     }
@@ -1724,13 +2311,11 @@ mod tests {
     fn stale_generation_callbacks_cannot_change_a_newer_join() {
         let mut e = env();
         e.mc("s1");
-        e.app.join("s1").unwrap();
-        e.app
-            .command(json!({"method":"disconnect","id":"s1"}))
-            .unwrap();
+        e.join("s1").unwrap();
+        e.command(json!({"method":"disconnect","id":"s1"})).unwrap();
         // The old generation is stopped before the replacement binds.
         assert_eq!(e.lifecycle(), ["join:s1:1", "stop:s1:1"]);
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         assert_eq!(e.lifecycle(), ["join:s1:1", "stop:s1:1", "join:s1:2"]);
         let before = e.app.states["s1"].clone();
         let activity = e.app.activity.len();
@@ -1743,7 +2328,7 @@ mod tests {
             json!({"hasTunnel":true,"failed":false,"status":connected(25565)}),
         );
         e.push("s1", 1, "status", json!({"state":"error"}));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.app.states["s1"], before, "stale callback mutated state");
         assert_eq!(e.app.activity.len(), activity);
         assert_eq!(e.app.resources["s1"], 2);
@@ -1755,7 +2340,7 @@ mod tests {
             "join_end",
             json!({"hasTunnel":true,"failed":false,"status":connected(25565)}),
         );
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.connection("s1")["state"], "connected");
     }
 
@@ -1763,7 +2348,7 @@ mod tests {
     fn terminal_events_are_applied_after_statuses_regardless_of_arrival_order() {
         let mut e = env();
         e.mc("s1");
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         // The terminal event arrives first, but the status carries its final value.
         e.push(
             "s1",
@@ -1772,7 +2357,7 @@ mod tests {
             json!({"hasTunnel":true,"failed":false,"status":{"state":"connecting"}}),
         );
         e.push("s1", 1, "status", connected(25565));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         // Status was applied first (ignored while pending), then join_end; the
         // tunnel is up with the join_end status.
         assert_eq!(e.app.states["s1"]["tunnel"], true);
@@ -1783,17 +2368,13 @@ mod tests {
         let mut e = env();
         e.mc("s1");
         e.connect("s1", 25565);
-        e.app
-            .command(json!({"method":"disconnect","id":"s1"}))
-            .unwrap();
+        e.command(json!({"method":"disconnect","id":"s1"})).unwrap();
         assert_eq!(e.lifecycle(), ["join:s1:1", "stop:s1:1"]);
         assert!(e.app.resources.is_empty());
         assert_eq!(e.connection("s1")["state"], "disconnected");
         assert_eq!(e.last_log()["kind"], "disconnect");
         // Disconnecting again is harmless and stops nothing more.
-        e.app
-            .command(json!({"method":"disconnect","id":"s1"}))
-            .unwrap();
+        e.command(json!({"method":"disconnect","id":"s1"})).unwrap();
         assert_eq!(e.calls("stop").len(), 1);
     }
 
@@ -1802,14 +2383,14 @@ mod tests {
     fn retry_stops_the_predecessor_first_and_the_port_guard_persists_while_unreachable() {
         let mut e = env();
         e.mc("s1");
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         e.push(
             "s1",
             1,
             "join_end",
             json!({"hasTunnel":true,"failed":false,"status":{"state":"unreachable"}}),
         );
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.connection("s1")["state"], "unreachable");
         // An unreachable resource still holds its local port.
         let error = e
@@ -1818,7 +2399,7 @@ mod tests {
         assert_eq!(error, "disconnect before changing the local port");
         assert_eq!(e.app.server("s1").unwrap()["localPort"], 0);
         // Retrying stops generation 1 before generation 2 binds.
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         assert_eq!(e.lifecycle(), ["join:s1:1", "stop:s1:1", "join:s1:2"]);
         assert_eq!(e.app.resources["s1"], 2);
     }
@@ -1855,6 +2436,7 @@ mod tests {
         let mut e = env();
         e.mc("s1");
         e.break_config_file();
+        e.command(json!({"method":"updates"})).unwrap();
         let before = e.app.cfg.clone();
         assert!(e
             .command(json!({"method":"updateServer","id":"s1","name":"after","description":"","localPort":0}))
@@ -1884,10 +2466,8 @@ mod tests {
             .is_err());
         assert!(e.app.server("s1").is_ok());
         // The failed removal did not leave the entry closed: it can still join.
-        e.app.join("s1").unwrap();
-        e.app
-            .command(json!({"method":"disconnect","id":"s1"}))
-            .unwrap();
+        e.join("s1").unwrap();
+        e.command(json!({"method":"disconnect","id":"s1"})).unwrap();
 
         let dir = e.dir.path().join("config.json");
         fs::remove_dir(&dir).unwrap();
@@ -1908,14 +2488,14 @@ mod tests {
             "server not found"
         );
         // A removed id cannot be re-joined while closed: its lifecycle is closed.
-        assert_eq!(e.app.join("s2").unwrap_err(), "server not found");
+        assert_eq!(e.join("s2").unwrap_err(), "server not found");
     }
 
     #[test]
     fn check_probes_the_server_and_releases_the_probe_when_it_ends() {
         let mut e = env();
         e.mc("s1");
-        let started = e.app.check("s1").unwrap();
+        let started = e.check("s1").unwrap();
         assert_eq!(started["state"], "checking");
         assert_eq!(e.lifecycle(), ["check:s1:1"]);
         let request = e.calls("check").remove(0);
@@ -1926,7 +2506,7 @@ mod tests {
         assert_eq!(request["allowLocalRelay"], false);
         assert_eq!(e.app.resources["s1"], 1);
         // A duplicate request while probing does not start a second probe.
-        assert_eq!(e.app.check("s1").unwrap()["state"], "checking");
+        assert_eq!(e.check("s1").unwrap()["state"], "checking");
         assert_eq!(e.calls("check").len(), 1);
 
         e.push(
@@ -1935,7 +2515,7 @@ mod tests {
             "check_end",
             json!({"outcome":"online","gameReachable":"yes","latencyMs":12.5,"path":"direct"}),
         );
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         let view = e.check_view("s1");
         assert_eq!(view["state"], "online");
         assert_eq!(view["latencyMs"], 12.5);
@@ -1947,23 +2527,23 @@ mod tests {
     fn check_outcomes_error_and_cancelled() {
         let mut e = env();
         e.mc("s1");
-        e.app.check("s1").unwrap();
+        e.check("s1").unwrap();
         e.push("s1", 1, "check_end", json!({"outcome":"error"}));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         let view = e.check_view("s1");
         assert_eq!(view["state"], "unreachable");
         assert!(view["message"].as_str().unwrap().starts_with("No response"));
         // A cancelled probe restores the previous result.
-        e.app.check("s1").unwrap();
+        e.check("s1").unwrap();
         e.push("s1", 2, "check_end", json!({"outcome":"cancelled"}));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.check_view("s1")["state"], "unreachable");
     }
 
     #[test]
     fn check_reports_unknown_servers_and_unreadable_addresses_without_probing() {
         let mut e = env();
-        assert_eq!(e.app.check("nope").unwrap()["state"], "unknown");
+        assert_eq!(e.check("nope").unwrap()["state"], "unknown");
         e.app
             .mutate(
                 "add",
@@ -1972,9 +2552,9 @@ mod tests {
                        "addr":"not-sealed","addedAt":"2026-01-01T00:00:00Z"}),
             )
             .unwrap();
-        let result = e.app.check("s1").unwrap();
-        assert_eq!(result["state"], "unreachable");
-        assert_eq!(result["message"], "Cannot read the saved address");
+        let result = e.check("s1").unwrap();
+        assert_eq!(result["state"], "failed");
+        assert!(text(&result, "message").contains("saved address"));
         assert!(e.calls("check").is_empty());
         assert!(e.app.resources.is_empty());
     }
@@ -1986,16 +2566,16 @@ mod tests {
         let mut e = env();
         e.mc("s1");
         e.connect("s1", 25565);
-        let result = e.app.check("s1").unwrap();
+        let result = e.check("s1").unwrap();
         assert_eq!(result["state"], "online");
         assert_eq!(result["message"], "Game server answered");
         assert!(e.calls("check").is_empty());
 
         let mut e = env();
         e.mc("s1");
-        e.app.check("s1").unwrap();
+        e.check("s1").unwrap();
         // Joining while probing cancels the probe (stop of its generation) first.
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         assert_eq!(e.lifecycle(), ["check:s1:1", "stop:s1:1", "join:s1:2"]);
         // The cancelled probe's late result is inert.
         let before = e.app.states["s1"].clone();
@@ -2005,7 +2585,7 @@ mod tests {
             "check_end",
             json!({"outcome":"online","gameReachable":"yes","latencyMs":1.0,"path":"direct"}),
         );
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.app.states["s1"], before);
     }
 
@@ -2015,11 +2595,11 @@ mod tests {
         e.mc("s1");
         e.mc("s2");
         e.command(json!({"method":"checkAll"})).unwrap();
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.lifecycle(), ["check:s1:1"]);
         // While s1 is still checking, nothing else starts.
-        e.app.pump().unwrap();
-        e.app.pump().unwrap();
+        e.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.lifecycle(), ["check:s1:1"]);
         e.push(
             "s1",
@@ -2027,7 +2607,7 @@ mod tests {
             "check_end",
             json!({"outcome":"online","gameReachable":"yes","latencyMs":1.0,"path":"direct"}),
         );
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.lifecycle(), ["check:s1:1", "stop:s1:1", "check:s2:1"]);
     }
 
@@ -2036,19 +2616,19 @@ mod tests {
         let mut e = env();
         e.mc("s1");
         e.app.startup = None;
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert!(e.calls("check").is_empty());
         e.app
             .presence
             .set_enabled(true, Instant::now() - Duration::from_secs(135));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         let first = e.app.resources["s1"];
         assert_eq!(e.app.presence.active.as_ref().unwrap().1, first);
         e.push("s1", first, "check_end", json!({"outcome":"error"}));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert!(e.app.presence.take_notice(Instant::now()).is_none());
 
-        e.app.check("s1").unwrap();
+        e.check("s1").unwrap();
         let second = e.app.resources["s1"];
         e.push(
             "s1",
@@ -2056,7 +2636,7 @@ mod tests {
             "check_end",
             json!({"outcome":"online","gameReachable":"yes"}),
         );
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(
             e.app.presence.take_notice(Instant::now()).as_deref(),
             Some("s1")
@@ -2068,13 +2648,13 @@ mod tests {
         e.app
             .presence
             .set_enabled(true, Instant::now() - Duration::from_secs(135));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         let pending = e.app.resources["s1"];
         e.command(json!({"method":"updateSettings","settings":disabled}))
             .unwrap();
         assert!(!e.app.resources.contains_key("s1"));
         e.push("s1", pending, "check_end", json!({"outcome":"error"}));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.check_view("s1")["state"], "online");
         assert!(e.app.presence.take_notice(Instant::now()).is_none());
     }
@@ -2085,11 +2665,14 @@ mod tests {
         e.add("factorio", "factorio", "udp", 34197);
         let app = &mut e.app;
         app.presence.set_enabled(true, Instant::now());
-        app.observe_presence("factorio", &json!({"state":"unreachable"}), false);
-        app.observe_presence("factorio", &json!({"state":"unknown"}), true);
+        assert_eq!(
+            app.is_online("factorio", &json!({"state":"unknown"}), true),
+            None
+        );
+        app.presence.observe("factorio", false, Instant::now());
         assert!(app.presence.take_notice(Instant::now()).is_none());
 
-        app.observe_presence("factorio", &json!({"state":"online"}), true);
+        app.presence.observe("factorio", true, Instant::now());
         assert_eq!(
             app.presence.take_notice(Instant::now()).as_deref(),
             Some("factorio")
@@ -2100,13 +2683,13 @@ mod tests {
     fn startup_checks_begin_once_the_deadline_passes() {
         let mut e = env();
         e.mc("s1");
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert!(
             e.calls("check").is_empty(),
             "the startup delay has not elapsed"
         );
         e.app.startup = Some(Instant::now());
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert_eq!(e.lifecycle(), ["check:s1:1"]);
         assert!(e.app.startup.is_none());
     }
@@ -2114,13 +2697,13 @@ mod tests {
     #[test]
     fn demo_servers_simulate_a_connection_without_touching_the_network() {
         let mut e = env();
-        assert_eq!(e.app.join("demo-mc").unwrap_err(), "demo mode is off");
+        assert_eq!(e.join("demo-mc").unwrap_err(), "demo mode is off");
         let mut settings = e.app.cfg["settings"].clone();
         settings["demoMode"] = json!(true);
         e.app.mutate("settings", "", settings).unwrap();
-        assert_eq!(e.app.join("demo-nope").unwrap_err(), "server not found");
+        assert_eq!(e.join("demo-nope").unwrap_err(), "server not found");
 
-        e.app.join("demo-mc").unwrap();
+        e.join("demo-mc").unwrap();
         assert_eq!(e.app.timers["demo-mc"].2, 25565);
         assert!(e.calls("join").is_empty(), "demo must not reach the bridge");
         assert_eq!(e.connection("demo-mc")["state"], "connecting");
@@ -2131,15 +2714,14 @@ mod tests {
 
         // The simulated connection completes when its timer fires.
         e.app.timers.get_mut("demo-mc").unwrap().1 = Instant::now();
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert!(e.app.timers.is_empty());
         let view = e.connection("demo-mc");
         assert_eq!(view["state"], "connected");
         assert_eq!(view["localAddr"], "127.0.0.1:25565");
         assert_eq!(view["simulated"], true);
 
-        e.app
-            .command(json!({"method":"disconnect","id":"demo-mc"}))
+        e.command(json!({"method":"disconnect","id":"demo-mc"}))
             .unwrap();
         assert_eq!(e.connection("demo-mc")["state"], "disconnected");
     }
@@ -2150,12 +2732,11 @@ mod tests {
         let mut settings = e.app.cfg["settings"].clone();
         settings["demoMode"] = json!(true);
         e.app.mutate("settings", "", settings).unwrap();
-        e.app.join("demo-bedrock").unwrap();
+        e.join("demo-bedrock").unwrap();
         let first = e.app.timers["demo-bedrock"].0;
-        e.app
-            .command(json!({"method":"disconnect","id":"demo-bedrock"}))
+        e.command(json!({"method":"disconnect","id":"demo-bedrock"}))
             .unwrap();
-        e.app.join("demo-bedrock").unwrap();
+        e.join("demo-bedrock").unwrap();
         let second = e.app.timers["demo-bedrock"].0;
         assert_eq!(second, first + 1);
         // A timer for the old generation firing late changes nothing.
@@ -2176,12 +2757,14 @@ mod tests {
         e.mc("s1");
         e.mc("s2");
         e.connect("s1", 25565);
-        e.app.check("s2").unwrap();
+        e.check("s2").unwrap();
         e.app.checks.push("s2".into());
         e.app.startup = Some(Instant::now());
         e.app.shutdown().unwrap();
+        // The bridge closes everything at once, so nothing is stopped one by one.
         let tail: Vec<_> = e.lifecycle().into_iter().skip(2).collect();
-        assert_eq!(tail, ["stop:s1:1", "stop:s2:1", "shutdown"]);
+        assert_eq!(tail, ["shutdown"]);
+        assert_eq!(e.calls("host_stop_all").len(), 1);
         assert!(e.app.timers.is_empty());
         assert!(e.app.checks.is_empty());
         assert!(e.app.startup.is_none());
@@ -2190,9 +2773,7 @@ mod tests {
     #[test]
     fn shutdown_reports_failures_but_still_shuts_the_bridge_down() {
         let mut e = env();
-        e.mc("s1");
-        e.connect("s1", 25565);
-        e.fail("stop", "stop failed");
+        e.fail("host_stop_all", "stop failed");
         assert_eq!(e.app.shutdown().unwrap_err(), "stop failed");
         assert_eq!(e.lifecycle().last().unwrap(), "shutdown");
         let mut e = env();
@@ -2312,13 +2893,13 @@ mod tests {
         e.app.startup = None;
         assert!(!e.app.busy());
         e.mc("s1");
-        e.app.check("s1").unwrap();
+        e.check("s1").unwrap();
         assert!(e.app.busy());
         let generation = e.app.resources["s1"];
         e.push("s1", generation, "check_end", json!({"outcome":"error"}));
-        e.app.pump().unwrap();
+        e.pump().unwrap();
         assert!(!e.app.busy());
-        e.app.join("s1").unwrap();
+        e.join("s1").unwrap();
         assert!(e.app.busy());
         let generation = e.app.resources["s1"];
         e.push(
@@ -2327,10 +2908,9 @@ mod tests {
             "join_end",
             json!({"hasTunnel":true,"failed":false,"status":connected(25565)}),
         );
-        e.app.pump().unwrap();
-        assert!(!e.app.busy(), "a steady connection needs no fast polling");
+        e.pump().unwrap();
         e.app.cfg["settings"]["verboseLogging"] = json!(true);
-        assert!(e.app.busy());
+        assert!(!e.app.busy(), "a steady connection needs no fast polling");
     }
 
     #[test]
@@ -2361,28 +2941,716 @@ mod tests {
         e.mc("s1");
         e.mc("s2");
         e.connect("s1", 25565);
-        e.script.borrow_mut().stats =
-            json!({"s1":{"state":"reconnecting","localAddr":"127.0.0.1:25565","localPort":25565}});
+        e.script.borrow_mut().stats = json!({"s1":{"generation":1,"state":"reconnecting","localAddr":"127.0.0.1:25565","localPort":25565}});
         assert_eq!(e.connection("s1")["state"], "reconnecting");
         assert_eq!(e.connection("s2")["state"], "disconnected");
     }
 
     #[test]
-    fn pump_writes_bridge_log_lines_and_rotates_a_large_log() {
+    fn every_bridge_log_line_is_written_in_order_and_the_file_stays_bounded() {
         let mut e = env();
-        e.push("s1", 1, "log", json!("first line"));
-        e.app.pump().unwrap();
         let path = e.dir.path().join("gamelink.log");
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.trim_end().ends_with("first line"), "{text}");
-        fs::write(&path, vec![b'x'; (2 << 20) + 1]).unwrap();
-        e.push("s1", 1, "log", json!("after rotation"));
-        e.app.pump().unwrap();
+        let old = e.dir.path().join("gamelink.log.1");
+        let lines: Vec<_> = (0..50).map(|n| format!("line {n}")).collect();
+        e.push("s1", 1, "log", json!({"lines":lines,"dropped":0}));
+        e.pump().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), lines.join("\n") + "\n");
+        e.push("s1", 1, "log", json!({"lines":["last"],"dropped":12}));
+        e.pump().unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(
-            text.len() < 200 && text.contains("after rotation"),
+            text.ends_with(" 12 more lines were not recorded\n"),
             "{text}"
         );
+        for n in 0..3 {
+            fs::write(&path, vec![b'0' + n; LOG_LIMIT as usize + 1]).unwrap();
+            e.push(
+                "s1",
+                1,
+                "log",
+                json!({"lines":["after rotation"],"dropped":0}),
+            );
+            e.pump().unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "after rotation\n");
+            assert_eq!(fs::read(&old).unwrap()[0], b'0' + n);
+        }
+    }
+
+    #[test]
+    fn verbose_logging_applies_at_once_and_after_a_restart() {
+        let mut e = env();
+        assert!(e.calls("verbose").is_empty());
+        let mut settings = e.app.cfg["settings"].clone();
+        settings["verboseLogging"] = json!(true);
+        e.command(json!({"method":"updateSettings","settings":settings}))
+            .unwrap();
+        e.command(json!({"method":"updateSettings","settings":settings}))
+            .unwrap();
+        assert_eq!(e.calls("verbose").len(), 1);
+        e.app._profile = None;
+        e.app = App::load_in(e.dir.path().to_path_buf()).unwrap();
+        assert_eq!(e.calls("verbose")[1]["verbose"], true);
+        settings["verboseLogging"] = json!(false);
+        e.command(json!({"method":"updateSettings","settings":settings}))
+            .unwrap();
+        assert_eq!(e.calls("verbose")[2]["verbose"], false);
+    }
+
+    /// Plays one background check of a server, from offline to `outcome`.
+    fn notice_after(game: &str, proto: &str, outcome: Value) -> Option<String> {
+        let mut e = env();
+        e.app.startup = None;
+        e.add("s1", game, proto, 7000);
+        e.app.presence.set_enabled(true, Instant::now());
+        for event in [json!({"outcome":"error"}), outcome] {
+            e.check("s1").unwrap();
+            let generation = e.app.resources["s1"];
+            e.push("s1", generation, "check_end", event);
+            e.pump().unwrap();
+        }
+        e.app.take_notification(Instant::now())
+    }
+
+    #[test]
+    fn a_server_that_comes_back_is_announced_as_what_was_confirmed() {
+        let answered = |reachable: &str| json!({"outcome":"online","gameReachable":reachable});
+        let online = Some("Server s1 is online".to_owned());
+        let host = Some("The host of Server s1 is online".to_owned());
+        assert_eq!(
+            notice_after("minecraft-java", "tcp", answered("yes")),
+            online
+        );
+        // A Java server that hides its status, and games that cannot be asked.
+        assert_eq!(
+            notice_after("minecraft-java", "tcp", answered("unknown")),
+            host
+        );
+        assert_eq!(notice_after("custom", "tcp", answered("unknown")), host);
+        assert_eq!(notice_after("custom", "udp", answered("unknown")), host);
+        assert_eq!(notice_after("factorio", "udp", answered("unknown")), None);
+        assert_eq!(notice_after("custom", "tcp", answered("no")), None);
+        let offline = json!({"outcome":"network_error"});
+        assert_eq!(notice_after("minecraft-java", "tcp", offline), None);
+    }
+
+    /// "game" is connected directly. "same" shares its relay, "other" does not.
+    fn shared_relay() -> Env {
+        let mut e = env();
+        e.app.startup = None;
+        for (id, relay) in [
+            ("game", "one.example"),
+            ("same", "one.example"),
+            ("other", "two.example"),
+        ] {
+            let address = format!("address-{id}");
+            e.script
+                .borrow_mut()
+                .relays
+                .insert(address.clone(), json!([relay]));
+            e.mc(id);
+            let last = e.app.cfg["servers"].as_array_mut().unwrap().last_mut();
+            last.unwrap()["addr"] = json!(storage::seal(&address).unwrap());
+        }
+        e.connect("game", 25565);
+        e
+    }
+
+    fn game_path(e: &mut Env, path: &str) {
+        let mut status = connected(25565);
+        status["path"] = json!(path);
+        e.push("game", 1, "status", status);
+        e.pump().unwrap();
+    }
+
+    #[test]
+    fn background_checks_leave_the_relay_of_a_connected_game_alone() {
+        let mut e = shared_relay();
+        game_path(&mut e, "relay");
+
+        let skipped = e.command(json!({"method":"checkAll"})).unwrap();
+        assert!(skipped
+            .as_str()
+            .unwrap()
+            .starts_with("1 server was not checked"));
+        for _ in 0..5 {
+            e.pump().unwrap();
+        }
+        assert_eq!(e.lifecycle(), ["join:game:1", "check:other:1"]);
+        assert_eq!(e.check_view("same")["message"], "Not checked yet");
+        e.push("other", 1, "check_end", json!({"outcome":"error"}));
+        e.pump().unwrap();
+
+        // Notification checks skip it too, and draw no conclusion from that.
+        e.app
+            .presence
+            .set_enabled(true, Instant::now() - Duration::from_secs(135));
+        for _ in 0..3 {
+            e.app.presence.hurry();
+            e.pump().unwrap();
+        }
+        let checks: Vec<_> = e.calls("check").iter().map(|c| c["id"].clone()).collect();
+        assert_eq!(checks, ["other", "other"], "the round went past “same”");
+
+        // Asked for by hand, the answer says why nothing happened.
+        let result = e.command(json!({"method":"check","id":"same"})).unwrap();
+        let why = text(&result, "skipped");
+        assert!(
+            why.contains("“Server same”") && why.contains("“Server game”"),
+            "{why}"
+        );
+        assert_eq!(result["state"], "unknown");
+        // A direct connection does not depend on the relay.
+        game_path(&mut e, "direct");
+        let result = e.command(json!({"method":"check","id":"same"})).unwrap();
+        assert_eq!(result["state"], "checking");
+    }
+
+    #[test]
+    fn keep_trying_does_not_start_on_the_relay_of_a_connected_game() {
+        let mut e = shared_relay();
+        e.join("same").unwrap();
+        e.no_answer("same");
+        game_path(&mut e, "relay");
+        let joins = e.calls("join").len();
+        let retry = json!({"method":"keepTrying","id":"same"});
+        let error = e.command(retry.clone()).unwrap_err();
+        assert!(error.contains("same relay as “Server game”"), "{error}");
+        assert!(e.app.keep_trying.is_none());
+        assert_eq!(e.calls("join").len(), joins);
+        game_path(&mut e, "direct");
+        e.command(retry).unwrap();
+        assert_eq!(e.calls("join").len(), joins + 1);
+    }
+
+    #[test]
+    fn keep_trying_ends_when_a_connected_game_falls_back_to_the_same_relay() {
+        let mut e = shared_relay();
+        e.join("same").unwrap();
+        e.no_answer("same");
+        e.command(json!({"method":"keepTrying","id":"same"}))
+            .unwrap();
+        e.no_answer("same");
+        game_path(&mut e, "relay");
+        let joins = e.calls("join").len();
+        let next = e.app.keep_trying.as_ref().unwrap().next.unwrap();
+        e.app.try_again(next).unwrap();
+        assert_eq!(e.calls("join").len(), joins);
+        assert!(e.app.keep_trying.is_none());
+        assert!(text(&e.last_log(), "message").contains("same relay as “Server game”"));
+    }
+
+    #[test]
+    fn a_status_of_a_closing_connection_does_not_revive_the_card() {
+        let mut e = env();
+        e.mc("s1");
+        e.connect("s1", 25565);
+        let mut live = connected(25565);
+        live["generation"] = json!(1);
+        e.script.borrow_mut().stats = json!({"s1":live});
+        let request = |method: &str| {
+            serde_json::to_value(Request {
+                method: method.into(),
+                id: "s1".into(),
+                ..Request::default()
+            })
+            .unwrap()
+        };
+        let shown = |e: &mut Env| {
+            let servers = e.app.command(&request("servers"), None).unwrap();
+            servers[0]["connection"]["state"].clone()
+        };
+        e.app.command(&request("disconnect"), None).unwrap();
+        assert_eq!(e.app.stops.len(), 1, "the bridge has not stopped it yet");
+        assert_eq!(shown(&mut e), "disconnected");
+        // Nor does it pass for the next connection, which waits for the stop.
+        e.app.command(&request("join"), None).unwrap();
+        assert_eq!(shown(&mut e), "connecting");
+        e.app.command(&request("disconnect"), None).unwrap();
+        e.app.settle();
+        e.script.borrow_mut().stats = json!({});
+        assert_eq!(shown(&mut e), "disconnected");
+    }
+
+    #[test]
+    fn the_profile_stays_locked_until_the_last_list_sync_has_ended() {
+        let e = env();
+        let (app, dir) = (e.app, e.dir.path().to_path_buf());
+        let shared = app.minecraft.shared();
+        let held = shared.hold();
+        std::thread::scope(|scope| {
+            let closing = scope.spawn(move || drop(app));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!closing.is_finished());
+            assert!(ProfileLock::acquire(&dir).is_err());
+            drop(held);
+            closing.join().unwrap();
+            assert!(ProfileLock::acquire(&dir).is_ok());
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_game_is_not_started_for_a_server_that_was_left_meanwhile() {
+        use std::os::unix::fs::PermissionsExt;
+        for left_by in ["disconnect", "removeServer", ""] {
+            let mut e = env();
+            e.mc("s1");
+            let (exe, started) = (e.dir.path().join("game"), e.dir.path().join("started"));
+            fs::write(&exe, "#!/bin/sh\ntouch \"$(dirname \"$0\")/started\"\n").unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+            e.app
+                .minecraft
+                .set_default_dir(e.dir.path().join("minecraft"));
+            e.app.cfg["settings"]["minecraftServerList"] = json!(true);
+            e.app.cfg["settings"]["gameExecutables"] = json!({"minecraft-java":exe});
+            e.connect("s1", 25565);
+            let request = serde_json::to_value(Request {
+                method: "launchGame".into(),
+                id: "s1".into(),
+                ..Request::default()
+            })
+            .unwrap();
+            let plan = e.app.command(&request, None).unwrap();
+            assert_eq!(plan["waitForList"], true);
+            if !left_by.is_empty() {
+                e.command(json!({"method":left_by,"id":"s1"})).unwrap();
+            }
+            let host = Mutex::new(Some(e.app));
+            let result = launch(&host, "s1", &plan);
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(result.is_ok(), left_by.is_empty(), "{left_by}");
+            assert_eq!(started.exists(), left_by.is_empty(), "{left_by}");
+        }
+    }
+
+    #[test]
+    fn keep_trying_waits_between_attempts_and_connects_once_approved() {
+        let mut e = env();
+        e.mc("s1");
+        let retry = json!({"method":"keepTrying","id":"s1"});
+        assert!(e.command(retry.clone()).is_err(), "nothing was tried yet");
+        e.join("s1").unwrap();
+        e.no_answer("s1");
+        let history = e.app.activity.len();
+        e.command(retry).unwrap();
+        let until = |e: &mut Env| {
+            e.command(json!({"method":"servers"})).unwrap()[0]["connection"]["keepTryingUntil"]
+                .clone()
+        };
+        assert!(until(&mut e).is_string());
+        assert_eq!(e.calls("join").len(), 2, "the first attempt starts at once");
+        // Pressing the button twice changes nothing.
+        let first = until(&mut e);
+        e.command(json!({"method":"keepTrying","id":"s1"})).unwrap();
+        assert_eq!(until(&mut e), first);
+        assert_eq!(e.calls("join").len(), 2);
+        for attempts in 2..5 {
+            let ended = Instant::now();
+            e.no_answer("s1");
+            let next = e.app.keep_trying.as_ref().unwrap().next.unwrap();
+            assert!(next >= ended + RETRY_PAUSE);
+            e.app.try_again(next - Duration::from_millis(1)).unwrap();
+            assert_eq!(e.calls("join").len(), attempts);
+            e.app.try_again(next).unwrap();
+            assert_eq!(e.calls("join").len(), attempts + 1);
+        }
+        assert_eq!(e.app.activity.len(), history, "attempts fill no history");
+        let generation = e.app.resources["s1"];
+        e.push(
+            "s1",
+            generation,
+            "join_end",
+            json!({"hasTunnel":true,"failed":false,"status":connected(25565)}),
+        );
+        e.pump().unwrap();
+        assert_eq!(e.connection("s1")["state"], "connected");
+        assert_eq!(until(&mut e), Value::Null);
+        assert_eq!(e.last_log()["kind"], "connect");
+    }
+
+    #[test]
+    fn keep_trying_ends_by_itself_and_when_the_player_moves_on() {
+        let start = || {
+            let mut e = env();
+            e.app.startup = None;
+            e.mc("s1");
+            e.mc("s2");
+            e.join("s1").unwrap();
+            e.no_answer("s1");
+            e.command(json!({"method":"keepTrying","id":"s1"})).unwrap();
+            e
+        };
+        let mut e = start();
+        e.no_answer("s1");
+        for method in [
+            "updates",
+            "servers",
+            "overview",
+            "activity",
+            "hostedGames",
+            "settings",
+        ] {
+            e.command(json!({"method":method})).unwrap();
+        }
+        assert!(e.app.keep_trying.is_some(), "looking around is fine");
+        e.app.try_again(Instant::now() + RETRY_LIMIT).unwrap();
+        assert!(e.app.keep_trying.is_none());
+        assert!(text(&e.last_log(), "message").starts_with("Stopped trying"));
+        assert_eq!(e.connection("s1")["state"], "unreachable");
+
+        for (method, id) in [
+            ("join", "s2"),
+            ("disconnect", "s1"),
+            ("removeServer", "s1"),
+            ("check", "s2"),
+        ] {
+            let mut e = start();
+            e.command(json!({"method":method,"id":id})).unwrap();
+            assert!(e.app.keep_trying.is_none(), "{method}");
+        }
+        // An answer other than silence needs the player.
+        let mut e = start();
+        let generation = e.app.resources["s1"];
+        let busy = json!({"failed":true,"error":"local port is in use"});
+        e.push("s1", generation, "join_end", busy);
+        e.pump().unwrap();
+        assert!(e.app.keep_trying.is_none());
+        assert_eq!(e.connection("s1")["state"], "error");
+    }
+
+    #[test]
+    fn importing_a_saved_server_again_updates_it_in_place() {
+        let mut e = env();
+        let script = e.script.clone();
+        let key = |address: &str, key: &str| {
+            script.borrow_mut().keys.insert(address.into(), key.into());
+        };
+        key("tcFirst", "nodekey:world");
+        key("tcMoved", "nodekey:world");
+        key("tcRotated", "nodekey:rotated");
+        let import = |e: &mut Env, invite: &Value, replace: &str| {
+            e.command(
+                json!({"method":"importInvite","text":invite,"localPort":0,"replace":replace}),
+            )
+        };
+        let preview = |e: &mut Env, invite: &Value| {
+            e.command(json!({"method":"previewInvite","text":invite}))
+                .unwrap()
+        };
+        let first = e.invite("World", 25565, "tcFirst");
+        assert_eq!(preview(&mut e, &first)["saved"], Value::Null);
+        let added = import(&mut e, &first, "").unwrap();
+        assert_eq!(added["updated"], false);
+        let id = text(&added, "id").to_owned();
+        e.command(json!({"method":"updateServer","id":id,"name":"My world","description":"mine","localPort":30000}))
+            .unwrap();
+
+        // The same invitation, and one for the same server on another port.
+        for (address, port) in [("tcFirst", 25565), ("tcMoved", 25570)] {
+            let invite = e.invite("Renamed by the host", port, address);
+            assert_eq!(preview(&mut e, &invite)["saved"]["name"], "My world");
+            let updated = import(&mut e, &invite, "").unwrap();
+            assert_eq!(updated["updated"], true);
+            for (field, value) in [
+                ("id", json!(id)),
+                ("name", json!("My world")),
+                ("description", json!("mine")),
+                ("localPort", json!(30000)),
+                ("stablePort", json!(30000)),
+                ("port", json!(port)),
+            ] {
+                assert_eq!(updated[field], value, "{field}");
+            }
+            assert_eq!(e.app.address(&id).unwrap(), address);
+        }
+        assert_eq!(rows(&e.app.cfg["servers"]).len(), 1);
+
+        // While connected, only a change that keeps the connection is accepted.
+        e.connect(&id, 30000);
+        let same = e.invite("World", 25570, "tcMoved");
+        import(&mut e, &same, "").unwrap();
+        assert_eq!(e.connection(&id)["state"], "connected");
+        let before = e.app.cfg.clone();
+        let error = import(&mut e, &first, "").unwrap_err();
+        assert!(error.contains("Disconnect from it first"), "{error}");
+        let rotated = e.invite("my WORLD ", 25570, "tcRotated");
+        assert!(import(&mut e, &rotated, &id).is_err());
+        assert_eq!(e.app.cfg, before);
+        e.command(json!({"method":"disconnect","id":id})).unwrap();
+
+        // A rotated invitation has a new key. Its name is only a hint.
+        let seen = preview(&mut e, &rotated);
+        assert_eq!(seen["saved"], Value::Null);
+        assert_eq!(seen["similar"][0]["id"], json!(id));
+        let other = e.invite("Another world", 25570, "tcRotated");
+        assert_eq!(preview(&mut e, &other)["similar"], json!([]));
+        assert!(import(&mut e, &other, &id).is_err(), "not what was offered");
+        let copy = import(&mut e, &rotated, "").unwrap();
+        assert_ne!(copy["id"], json!(id), "never replaced without being asked");
+        e.command(json!({"method":"removeServer","id":copy["id"]}))
+            .unwrap();
+        e.join(&id).unwrap();
+        e.no_answer(&id);
+        let replaced = import(&mut e, &rotated, &id).unwrap();
+        assert_eq!(replaced["id"], json!(id));
+        assert_eq!(replaced["name"], "My world");
+        assert_eq!(replaced["connection"]["state"], "disconnected");
+        assert_eq!(e.app.address(&id).unwrap(), "tcRotated");
+        assert_eq!(rows(&e.app.cfg["servers"]).len(), 1);
+    }
+
+    #[test]
+    fn a_waiting_device_reaches_the_overview_and_a_notification() {
+        let mut e = env();
+        let region = json!({"RegionID":1,"Nodes":[{}]});
+        let created = e
+            .app
+            .command(
+                &json!({"method":"createHostedGame","game":"minecraft-java","name":"Cabin","port":1}),
+                Some(&region),
+            )
+            .unwrap();
+        assert_eq!(created["checkPort"], 1);
+        let id = text(&created, "id").to_owned();
+        let mut settings = e.app.cfg["settings"].clone();
+        settings["joinRequestNotifications"] = json!(true);
+        e.command(json!({"method":"updateSettings","settings":settings}))
+            .unwrap();
+        // Saving settings syncs the Minecraft lists, which also announces itself.
+        e.app.minecraft.shared().wait();
+        assert_eq!(
+            e.command(json!({"method":"overview"})).unwrap()["joinRequests"],
+            0
+        );
+        e.command(json!({"method":"updates"})).unwrap();
+
+        let knock = |e: &mut Env, devices: &[char]| {
+            let now = chrono::Utc::now();
+            let requests: Vec<_> = devices
+                .iter()
+                .map(|d| json!({"publicKey":format!("nodekey:{}", d.to_string().repeat(64)),"firstSeen":now,"lastSeen":now,"attempts":1}))
+                .collect();
+            e.script.borrow_mut().peers = json!({(&id):{"connected":{},"requests":requests}});
+            e.app.hosting.poll_now();
+            // The worker asks for updates even while the window is hidden.
+            e.command(json!({"method":"updates"})).unwrap()
+        };
+        assert_eq!(knock(&mut e, &['a']).as_u64().unwrap() & 1, 1);
+        assert_eq!(
+            e.command(json!({"method":"overview"})).unwrap()["joinRequests"],
+            1
+        );
+        assert_eq!(knock(&mut e, &['a']), 0, "the same device changes nothing");
+        let now = Instant::now();
+        assert_eq!(
+            e.app.take_notification(now).unwrap(),
+            "Someone wants to join “Cabin”. Open People to review."
+        );
+        knock(&mut e, &['b', 'c']);
+        assert_eq!(e.app.take_notification(now), None);
+        assert_eq!(
+            e.app
+                .take_notification(now + Duration::from_secs(600))
+                .unwrap(),
+            "3 devices want to join “Cabin”. Open People to review."
+        );
+    }
+
+    #[test]
+    fn a_closed_port_is_a_warning_and_never_an_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let created = json!({"id":"game","checkPort":port});
+        assert_eq!(with_port_warning(created.clone()), json!({"id":"game"}));
+        drop(listener);
+        let warned = with_port_warning(created);
+        assert_eq!(warned["id"], "game");
+        assert!(text(&warned, "warning")
+            .starts_with(&format!("Nothing is answering on port {port} yet.")));
+        // UDP games are not asked.
+        assert_eq!(
+            with_port_warning(json!({"id":"game"})),
+            json!({"id":"game"})
+        );
+    }
+
+    /// The field names of a response, for the frontend's stand-in to match.
+    fn field_names(value: &Value, path: &str, names: &mut std::collections::BTreeSet<String>) {
+        match value {
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    let path = format!("{path}.{name}");
+                    // Keyed by game, so not a fixed set of names.
+                    if !matches!(name.as_str(), "gameExecutables" | "gameLaunchArgs") {
+                        field_names(value, &path, names);
+                    }
+                    names.insert(path);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    field_names(item, path, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The frontend compares its mock backend with this file. After changing a
+    /// response, run this test once with UPDATE_BACKEND_FIELDS=1.
+    #[test]
+    fn responses_have_the_fields_that_the_frontend_expects() {
+        let mut e = env();
+        let region = json!({"RegionID":1,"Nodes":[{}]});
+        let host =
+            json!({"method":"createHostedGame","game":"minecraft-java","name":"Cabin","port":1});
+        let game = e.app.command(&host, Some(&region)).unwrap();
+        for (device, method) in [('a', "approveHostedDevice"), ('b', "")] {
+            let key = format!("nodekey:{}", device.to_string().repeat(64));
+            if method.is_empty() {
+                let now = chrono::Utc::now();
+                let request = json!({"publicKey":key,"firstSeen":now,"lastSeen":now,"attempts":1});
+                e.script.borrow_mut().peers =
+                    json!({(text(&game, "id")):{"connected":{},"requests":[request]}});
+                e.app.hosting.poll_now();
+            } else {
+                e.command(
+                    json!({"method":method,"id":game["id"],"publicKey":key,"label":"Friend"}),
+                )
+                .unwrap();
+            }
+        }
+        let invite = e.invite("World", 25565, "tcFirst");
+        e.script.borrow_mut().keys = BTreeMap::from([
+            ("tcFirst".into(), "nodekey:first".into()),
+            ("tcSecond".into(), "nodekey:second".into()),
+        ]);
+        e.command(json!({"method":"importInvite","text":invite}))
+            .unwrap();
+        let rotated = pure::dispatch(
+            "invite.encode",
+            json!({"name":"World","game":"minecraft-java","proto":"tcp","port":25565,"addr":"tcSecond","note":"hi"}),
+        )
+        .unwrap();
+        let mut all = json!({});
+        for (name, request) in [
+            ("servers", json!({"method":"servers"})),
+            ("overview", json!({"method":"overview"})),
+            ("settings", json!({"method":"settings"})),
+            ("hostedGames", json!({"method":"hostedGames"})),
+            (
+                "previewInvite",
+                json!({"method":"previewInvite","text":rotated}),
+            ),
+        ] {
+            let mut names = std::collections::BTreeSet::new();
+            field_names(&e.command(request).unwrap(), name, &mut names);
+            all[name] = json!(names);
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../desktop/frontend/src/test/backend-fields.json");
+        let mut current = serde_json::to_string_pretty(&all).unwrap();
+        current.push('\n');
+        if std::env::var_os("UPDATE_BACKEND_FIELDS").is_some() {
+            fs::write(&path, &current).unwrap();
+        }
+        let expected = fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        assert_eq!(current, expected);
+    }
+
+    /// Runs `slow` on another thread and checks that the app answers meanwhile.
+    fn answers_during(host: &Host, slow: impl FnOnce(&Host) + Send) {
+        let script = script();
+        let _bridge = fake(&script);
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| slow(host));
+            std::thread::sleep(Duration::from_millis(200));
+            let started = Instant::now();
+            call_in(host, json!({"method":"settings"})).unwrap();
+            assert!(started.elapsed() < Duration::from_millis(200));
+            assert!(!running.is_finished(), "this test needs a slow command");
+            running.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_slow_disconnect_holds_up_only_the_same_server() {
+        let mut e = env();
+        e.mc("s1");
+        e.connect("s1", 25565);
+        let host = Mutex::new(Some(e.app));
+        let order = std::sync::Arc::new(Mutex::new(vec![]));
+        let log = order.clone();
+        answers_during(&host, |host| {
+            let calls = log.clone();
+            let _bridge = bridge::fake::install(move |request| {
+                let method = text(request, "method").to_owned();
+                if method == "stop" {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+                if matches!(method.as_str(), "stop" | "join") {
+                    calls.lock().unwrap().push(method);
+                }
+                Ok(json!([]))
+            });
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // Join again while the old connection is still closing.
+                    std::thread::sleep(Duration::from_millis(500));
+                    let script = script();
+                    let _bridge = fake(&script);
+                    call_in(host, json!({"method":"join","id":"s1"})).unwrap();
+                    assert!(script.borrow().calls.iter().all(|c| c["method"] != "join"));
+                    let state = host.lock().unwrap().as_ref().unwrap().states["s1"].clone();
+                    assert_eq!(state["phase"], "connecting");
+                });
+                call_in(host, json!({"method":"disconnect","id":"s1"})).unwrap();
+            });
+        });
+        assert_eq!(*order.lock().unwrap(), ["stop", "join"]);
+        assert!(host.lock().unwrap().as_ref().unwrap().closing.is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_connection_that_waits_for_an_old_one_starts_nothing() {
+        let mut e = env();
+        e.mc("s1");
+        e.connect("s1", 25565);
+        let request = |method: &str| {
+            serde_json::to_value(Request {
+                method: method.into(),
+                id: "s1".into(),
+                ..Request::default()
+            })
+            .unwrap()
+        };
+        e.app.command(&request("disconnect"), None).unwrap();
+        e.app.command(&request("join"), None).unwrap();
+        e.app.command(&request("disconnect"), None).unwrap();
+        e.app.settle();
+        assert_eq!(e.lifecycle(), ["join:s1:1", "stop:s1:1"]);
+        assert!(e.app.resources.is_empty() && e.app.waiting.is_empty());
+        e.join("s1").unwrap();
+        assert_eq!(e.lifecycle().last().unwrap(), "join:s1:3");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_game_that_is_slow_to_start_does_not_hold_up_the_app() {
+        let mut e = env();
+        e.add("s1", "factorio", "udp", 34197);
+        e.app.cfg["settings"]["gameExecutables"] = json!({"factorio":"/bin/true"});
+        e.connect("s1", 34197);
+        let host = Mutex::new(Some(e.app));
+        answers_during(&host, |host| {
+            LAUNCH_TAKES.set(Duration::from_secs(2));
+            let script = script();
+            let _bridge = fake(&script);
+            let result = call_in(host, json!({"method":"launchGame","id":"s1"})).unwrap();
+            assert_eq!(result["address"], "127.0.0.1:34197");
+        });
+        let app = host.into_inner().unwrap().unwrap();
+        assert!(text(app.activity.last().unwrap(), "message").starts_with("Launched true"));
     }
 
     #[test]
@@ -2736,10 +4004,8 @@ mod tests {
         let mut e = env();
         e.mc("s1");
         e.connect("s1", 25565);
-        e.app
-            .command(json!({"method":"disconnect","id":"s1"}))
-            .unwrap();
-        e.app.check("s1").unwrap();
+        e.command(json!({"method":"disconnect","id":"s1"})).unwrap();
+        e.check("s1").unwrap();
         assert_eq!(e.lifecycle(), ["join:s1:1", "stop:s1:1", "check:s1:2"]);
         assert_eq!(e.app.resources["s1"], 2);
     }

@@ -145,8 +145,16 @@ The Rust desktop host opens private storage, imports invitations, validates
 settings and executable paths, runs launch effects and projects server views,
 activity and diagnostics. It owns reducer state, check scheduling, demo timers,
 update notifications and shutdown. An application mutex serializes reducer
-transitions and effect registration. A synchronous public check releases that
-mutex while waiting, so disconnect and shutdown can cancel it.
+transitions and effect registration. Slow work happens without it: waiting for
+a check, closing a connection, starting a game and trying the port of a new
+hosted game. Minecraft server lists are synced on a separate thread, always
+from the latest settings, and quitting waits up to ten seconds for that.
+
+Every connection and check uses the one device key, and a relay sends replies
+for a key to whichever connection wrote last. Checks that GameLink starts by
+itself therefore skip servers that share the relay of a relayed game in
+progress. **Keep trying** repeats an unanswered attempt every 20 seconds for up
+to five minutes and ends with any other action.
 
 Go owns generation-indexed tunnels, bounded probes and their cancellation/
 closure barriers. Callback producers write into a coalesced mailbox, never call
@@ -155,9 +163,11 @@ Rust drains statuses before completions, every 100 ms while a connection or
 check is pending and otherwise once a second. It rejects stale generations,
 and explicitly releases each completed probe. A stop removes the generation's
 mailbox slot, cancels and joins an outstanding start, then closes its returned
-tunnel. Other commands continue meanwhile, but a replacement is refused until
-the stop has finished. Shutdown closes everything at once and waits for all of
-it. A stale stop cannot touch another generation. No application mutex is needed
+tunnel. Other commands continue while a connection closes, and a new attempt
+for the same server waits for it. Stopping a hosted game or revoking a device
+does hold up the desktop's other commands, because neither may report success
+before access has ended. Quitting closes everything at once and waits for all
+of it. A stale stop cannot touch another generation. No application mutex is needed
 by Go callbacks. Replacement starts occur only after the old resource closes.
 A 15-second frontend poll remains for counters and missed events. Frontend
 polling stops while the window is hidden; hosting and shared LAN worlds do not
@@ -172,6 +182,10 @@ the game itself for an answer: once a minute while all is well, not while a TCP
 session is open, and on every check while the game is down. Disconnecting waits
 up to a second for open connections to end on the host.
 Sample servers use only Rust timers and never open sockets.
+
+With verbose logging on, Go keeps up to 200 redacted lines per connection, check
+or hosted game between two drains and counts what it drops. Rust appends them to
+`gamelink.log`, which moves to `gamelink.log.1` at 2 MiB.
 
 The desktop host stores games in a private `hosting` directory under the app
 data directory. It uses the core agent config mutations and supervisor reducer

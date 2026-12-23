@@ -99,6 +99,16 @@ struct Observed {
     failure: Option<&'static str>,
 }
 
+/// Devices that wait for approval on any game.
+#[derive(Default)]
+pub struct JoinRequests {
+    pub count: usize,
+    /// The highest request ID. Later requests have higher ones.
+    pub newest: u64,
+    /// The game's name, if they are all for the same one.
+    pub game: Option<String>,
+}
+
 pub struct Hosting {
     dir: PathBuf,
     state: State,
@@ -119,6 +129,8 @@ pub struct Hosting {
     requests: Store,
     scopes: Scopes,
     running_identities: BTreeMap<String, String>,
+    /// When a friend last arrived at a game that did not answer.
+    dial_failures: BTreeMap<String, String>,
     issue: Option<String>,
 }
 
@@ -153,6 +165,7 @@ impl Hosting {
             requests,
             scopes: Scopes::new(),
             running_identities: BTreeMap::new(),
+            dial_failures: BTreeMap::new(),
             issue: None,
         }
     }
@@ -160,6 +173,24 @@ impl Hosting {
     /// Whether an approved friend can be playing on a game hosted here.
     pub fn serving(&self) -> bool {
         self.statuses.values().any(|s| s["state"] == "serving")
+    }
+
+    pub fn join_requests(&self) -> JoinRequests {
+        let waiting = self.requests.list(&self.scopes, chrono::Utc::now());
+        let first = waiting.first().map(|request| text(request, "game"));
+        let one_game = waiting.iter().all(|r| Some(text(r, "game")) == first);
+        JoinRequests {
+            count: waiting.len(),
+            newest: waiting
+                .iter()
+                .filter_map(|r| r["id"].as_u64())
+                .max()
+                .unwrap_or(0),
+            game: first
+                .filter(|_| one_game)
+                .and_then(|id| self.game(id).ok())
+                .map(|game| text(game, "name").to_owned()),
+        }
     }
 
     fn path(&self) -> PathBuf {
@@ -179,6 +210,11 @@ impl Hosting {
         if now >= self.next_poll {
             self.refresh();
         }
+    }
+
+    #[cfg(test)]
+    pub fn poll_now(&mut self) {
+        self.next_poll = Instant::now();
     }
 
     fn refresh(&mut self) {
@@ -541,6 +577,7 @@ impl Hosting {
                 bridge::call(json!({"method":"host_stop","id":id,"generation":generation}))?;
             self.record_connections(id, &peers["connected"]);
             self.running_identities.remove(id);
+            self.dial_failures.remove(id);
             self.state.record_stop(id, *generation);
             self.connections_saved = None;
             stopped = true;
@@ -549,8 +586,15 @@ impl Hosting {
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
-        let change = supervisor::reduce(std::mem::take(&mut self.state), Event::Shutdown)?;
-        let stopped = self.stop_generations(&change.effects);
+        self.state = State::default();
+        // Ending a busy game's sessions takes seconds, so end them all at once.
+        let stopped = bridge::call(json!({"method":"host_stop_all"}));
+        if let Ok(games) = &stopped {
+            for (id, peers) in games.as_object().into_iter().flatten() {
+                self.record_connections(id, &peers["connected"]);
+            }
+        }
+        self.running_identities.clear();
         self.connections_saved = None;
         self.save_connections();
         stopped.map(|_| ())
@@ -600,6 +644,9 @@ impl Hosting {
                 if let Some(peers) = peers.as_object() {
                     for (id, peer) in peers {
                         self.record_connections(id, &peer["connected"]);
+                        if let Some(failed) = peer["dialFailed"].as_str() {
+                            self.dial_failures.insert(id.clone(), failed.to_owned());
+                        }
                         if let Some(requests) = peer.get("requests") {
                             let batch = serde_json::from_value(requests.clone())
                                 .map_err(|_| "invalid desktop join request batch")?;
@@ -911,13 +958,18 @@ impl Hosting {
         if lan {
             game["origin"] = json!(LAN_ORIGIN);
         }
+        let protocol = text(&game, "protocol").to_owned();
         self.mutate("add", json!({"value":game,"keys":keys,"sealed":true}))?;
         if lan {
             self.lan_ports
                 .insert(id.as_str().ok_or("invalid hosted ID")?.into(), port);
             self.refresh();
         }
-        Ok(json!({"id":id}))
+        let mut result = json!({"id":id});
+        if !lan && protocol == "tcp" {
+            result["checkPort"] = json!(port);
+        }
+        Ok(result)
     }
 
     fn invitation(&mut self, game: &Value) -> Result<Value> {
@@ -979,7 +1031,9 @@ impl Hosting {
             };
             result.push(json!({
                 "serverFingerprint":fingerprint,"id":id,"name":game["name"],"game":game["type"],"port":port,"lan":is_lan(game),
-                "enabled":shared,"paused":paused,"state":status["state"],"detail":detail,"approved":approved,"pending":pending
+                "enabled":shared,"paused":paused,"state":status["state"],"detail":detail,"approved":approved,"pending":pending,
+                // An unanswered UDP packet proves nothing.
+                "dialFailed":self.dial_failures.get(id).filter(|_| shared && game["protocol"] == "tcp")
             }));
         }
         json!(result)
@@ -1649,7 +1703,7 @@ mod tests {
                     }
                     "host_start" if reject.get() => return Err("test start failure".into()),
                     "host_public_key" => json!("nodekey:hostedfullkey"),
-                    "host_peers" => connected.borrow().clone(),
+                    "host_peers" | "host_stop_all" => connected.borrow().clone(),
                     _ => Value::Null,
                 })
             });
@@ -1928,12 +1982,29 @@ mod tests {
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("00:00:05Z"));
+        // Quitting stops every game with one call, which has the final times.
         *h.peers.borrow_mut() = json!({(&h.id):{"connected":{(&h.device):"2026-01-01T00:00:10Z"}}});
-        h.hosting.refresh();
+        h.calls.borrow_mut().clear();
         h.hosting.shutdown().unwrap();
+        assert_eq!(*h.calls.borrow(), ["host_stop_all"]);
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("00:00:10Z"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_game_that_did_not_answer_a_friend_is_reported_until_it_restarts() {
+        let mut h = Hosted::new();
+        assert_eq!(h.hosting.view()[0]["dialFailed"], Value::Null);
+        let time = "2026-01-01T00:00:00Z";
+        *h.peers.borrow_mut() = json!({(&h.id):{"connected":{},"dialFailed":time}});
+        h.refresh();
+        assert_eq!(h.hosting.view()[0]["dialFailed"], time);
+        *h.peers.borrow_mut() = Value::Null;
+        let revoke = json!({"method":"revokeHostedDevice","id":h.id,"publicKey":h.device});
+        h.hosting.command(&revoke, None).unwrap();
+        assert_eq!(h.hosting.view()[0]["dialFailed"], Value::Null);
     }
 
     fn generated_public_key() -> String {

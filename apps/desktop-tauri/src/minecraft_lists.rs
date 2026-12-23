@@ -1,34 +1,192 @@
 //! Resolve the player's Minecraft directories and keep ownership across saves
 //! by Minecraft, including when the configured Prism folder changes.
 use gamelink_core::{minecraft, storage};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 type Ownership = BTreeMap<PathBuf, minecraft::Entries>;
 
+/// How long quitting or starting Minecraft waits for its list, which can be on
+/// a slow network drive.
+pub const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Keeps the lists up to date on a thread of its own, always from the newest
+/// settings, so that a slow Minecraft folder holds up nothing else.
+pub struct ListSync {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
 #[derive(Default)]
-pub struct MinecraftLists {
-    default_ready: bool,
-    prism_ready: bool,
-    pub error: String,
+pub struct Shared {
+    state: Mutex<Queue>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    next: Option<Value>,
+    working: bool,
+    closing: bool,
+    /// Something finished that the app has not looked at yet.
+    finished: bool,
+    /// What `lists` was made from. Null if a different sync is due.
+    synced: Value,
+    lists: MinecraftLists,
     /// Tests use this instead of the player's real default Minecraft folder.
     #[cfg(test)]
-    pub default_dir: Option<PathBuf>,
+    default_dir: Option<PathBuf>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until the lists match the last `refresh`, but not forever.
+    pub fn wait(&self) {
+        let deadline = Instant::now() + PATIENCE;
+        let mut queue = self.lock();
+        while queue.next.is_some() || queue.working {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            queue = self
+                .changed
+                .wait_timeout(queue, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Keeps a sync from finishing, like a folder that does not answer.
+    #[cfg(test)]
+    pub fn hold(&self) -> impl Sized + '_ {
+        self.lock()
+    }
+
+    fn run(&self, state_dir: &Path) {
+        loop {
+            let mut queue = self.lock();
+            while queue.next.is_none() && !queue.closing {
+                queue = self
+                    .changed
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            let Some(cfg) = queue.next.take() else {
+                return;
+            };
+            queue.working = true;
+            #[cfg(not(test))]
+            let default = default_minecraft_dir();
+            #[cfg(test)]
+            let default = queue.default_dir.clone();
+            drop(queue);
+
+            let mut lists = MinecraftLists::default();
+            lists.refresh_from(state_dir, &cfg, default);
+
+            let mut queue = self.lock();
+            queue.working = false;
+            if queue.next.is_none() {
+                queue.lists = lists;
+                queue.synced = cfg;
+                queue.finished = true;
+            }
+            drop(queue);
+            self.changed.notify_all();
+            crate::host::wake_worker();
+        }
+    }
+}
+
+impl ListSync {
+    pub fn new(state_dir: PathBuf) -> Self {
+        let shared = Arc::new(Shared::default());
+        let worker = shared.clone();
+        Self {
+            shared,
+            thread: Some(std::thread::spawn(move || worker.run(&state_dir))),
+        }
+    }
+
+    /// Asks for a sync. A list that has to change is not ready until then.
+    pub fn refresh(&self, cfg: &Value) {
+        let servers: Vec<_> = cfg["servers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| json!({"id":s["id"],"name":s["name"],"game":s["game"],"stablePort":s["stablePort"]}))
+            .collect();
+        let settings = &cfg["settings"];
+        let wanted = json!({"servers":servers,"settings":{
+            "minecraftServerList":settings["minecraftServerList"],"prismInstancesDir":settings["prismInstancesDir"]
+        }});
+        let mut queue = self.shared.lock();
+        if queue.synced != wanted {
+            queue.synced = Value::Null;
+            queue.lists.default_ready = false;
+            queue.lists.prism_ready = false;
+        }
+        queue.next = Some(wanted);
+        drop(queue);
+        self.shared.changed.notify_all();
+    }
+
+    pub fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
+    pub fn listed(&self, launcher: &str) -> bool {
+        self.shared.lock().lists.listed(launcher)
+    }
+
+    pub fn error(&self) -> String {
+        self.shared.lock().lists.error.clone()
+    }
+
+    /// Whether a sync has finished since the last time this was asked.
+    pub fn take_finished(&self) -> bool {
+        std::mem::take(&mut self.shared.lock().finished)
+    }
+
+    #[cfg(test)]
+    pub fn set_default_dir(&self, dir: PathBuf) {
+        self.shared.lock().default_dir = Some(dir);
+    }
+}
+
+impl Drop for ListSync {
+    /// Finishes the last sync first, so that no change is lost.
+    fn drop(&mut self) {
+        self.shared.lock().closing = true;
+        self.shared.changed.notify_all();
+        self.shared.wait();
+        let queue = self.shared.lock();
+        let idle = queue.next.is_none() && !queue.working;
+        drop(queue);
+        if let Some(thread) = self.thread.take().filter(|_| idle) {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct MinecraftLists {
+    default_ready: bool,
+    prism_ready: bool,
+    error: String,
 }
 
 impl MinecraftLists {
-    pub fn refresh(&mut self, state_dir: &Path, cfg: &Value) {
-        #[cfg(not(test))]
-        let default = default_minecraft_dir();
-        #[cfg(test)]
-        let default = self.default_dir.clone();
-        self.refresh_from(state_dir, cfg, default);
-    }
-
     fn refresh_from(&mut self, state_dir: &Path, cfg: &Value, default: Option<PathBuf>) {
         self.error.clear();
         self.default_ready = false;
@@ -38,7 +196,7 @@ impl MinecraftLists {
         }
     }
 
-    pub fn listed(&self, launcher: &str) -> bool {
+    fn listed(&self, launcher: &str) -> bool {
         let prism = Path::new(launcher)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -205,7 +363,35 @@ fn prism_dirs(root: &Path) -> std::io::Result<BTreeSet<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn syncs_run_apart_from_the_app_in_order_and_finish_before_it_closes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default = tmp.path().join(".minecraft");
+        let cfg = |name: &str| {
+            json!({"settings":{"minecraftServerList":true},"servers":[
+                {"id":"012345abcdef","name":name,"game":"minecraft-java","stablePort":20000,"addr":"secret"}
+            ]})
+        };
+        let sync = ListSync::new(tmp.path().join("GameLink"));
+        sync.set_default_dir(default.clone());
+        let shared = sync.shared();
+        sync.refresh(&cfg("World 0"));
+        shared.wait();
+        assert!(sync.listed("") && sync.take_finished());
+        assert!(!sync.take_finished());
+        sync.refresh(&cfg("World 0"));
+        assert!(sync.listed(""), "an unchanged entry stays usable meanwhile");
+
+        for n in 1..=20 {
+            sync.refresh(&cfg(&format!("World {n}")));
+        }
+        assert!(sync.error().is_empty());
+        drop(sync);
+        let saved = fs::read(default.join("servers.dat")).unwrap();
+        assert!(saved.windows(8).any(|w| w == b"World 20"));
+        assert!(!saved.windows(8).any(|w| w == b"World 19"));
+    }
 
     #[test]
     fn finds_only_existing_game_dirs_in_prism_instances() {

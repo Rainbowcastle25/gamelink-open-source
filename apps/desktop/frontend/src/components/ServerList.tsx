@@ -28,6 +28,7 @@ export function useServerList() {
       tunnel: undefined,
       legacyAgent: false,
       detail: `Hosted on this PC · Port ${game.port} · ${game.enabled ? game.state === "serving" ? "Tunnel active" : game.detail : "Sharing paused"}`,
+      requests: game.pending.length,
       copy: game.enabled || game.lan ? () => store.backend.copyHostedInvitation(game.id) : undefined,
     })),
     ...(linked.games ?? []).flatMap((game) => {
@@ -38,6 +39,7 @@ export function useServerList() {
         tunnel: game.proto && game.port !== undefined ? { proto: game.proto, port: game.port } : undefined,
         legacyAgent: game.legacyAgent,
         detail: `Hosted on your linked node${game.port ? ` · Port ${game.port}` : ""} · ${game.disabled ? "Disabled" : game.detail || game.state}`,
+        requests: game.pending?.length ?? 0,
         copy: serverFingerprint && !game.legacyAgent && game.canCopyInvitation ? () => store.backend.copyLinkedInvitation(game.id, serverFingerprint) : undefined,
       }];
     }),
@@ -133,7 +135,7 @@ export function ServerList({ list, manage }: {
             <GameThumb game={game.game} src={gameIcons[game.game]} />
             <div className="min-w-0 flex-1">
               <h3 className="text-[15px] font-semibold [overflow-wrap:anywhere]">{game.name}</h3>
-              <HostedCardDetails name={game.name} detail={game.detail} copy={game.copy} legacyAgent={game.legacyAgent} />
+              <HostedCardDetails name={game.name} detail={game.detail} requests={game.requests} copy={game.copy} legacyAgent={game.legacyAgent} />
             </div>
           </article>
         </li>
@@ -148,7 +150,7 @@ export function ServerList({ list, manage }: {
               gameIcon={gameIcons[s.game]}
               busy={busy[s.id]}
               hosted={(game || stale) && <>
-                {game && <HostedCardDetails name={s.name} detail={game.detail} copy={game.copy} legacyAgent={game.legacyAgent} />}
+                {game && <HostedCardDetails name={s.name} detail={game.detail} requests={game.requests} copy={game.copy} legacyAgent={game.legacyAgent} />}
                 {stale && <p className="text-[13px] text-warn">Saved connection settings are out of date. Add this game again from Host admin.</p>}
               </>}
               onJoin={() => void store.join(s.id)}
@@ -156,7 +158,9 @@ export function ServerList({ list, manage }: {
               onDisconnect={() => void store.disconnect(s.id)}
               onCheck={() => void store.check(s.id)}
               onLaunch={() => void store.launch(s.id)}
+              onKeepTrying={() => void store.keepTrying(s.id)}
               onOpenRequests={() => go("people")}
+              onImport={() => go("servers", { openImport: true })}
               manage={
                 manage && {
                   onEdit: () => manage.onEdit(s),

@@ -131,4 +131,32 @@ describe("HostScreen", () => {
     await user.click(await screen.findByRole("button", { name: "Refresh games" }));
     expect((await screen.findByRole("alert")).textContent).toBe(reason);
   });
+
+  it("asks before a game with a new key replaces a saved server of the same name", async () => {
+    const backend = createMockBackend({ delayMs: 0, seed: false });
+    await backend.configureHost("https://host.example", "test-token");
+    const before = await backend.refreshHost();
+    const old = await backend.importHostGame(before.games[0].id, before.games[0].serverFingerprint ?? "");
+    const rotated = { ...before, games: [{ ...before.games[0], serverFingerprint: "e".repeat(64) }] };
+    const refresh = vi.spyOn(backend, "refreshHost").mockResolvedValue(before);
+    const add = vi.spyOn(backend, "importHostGame");
+    renderApp(<HostScreen />, { backend });
+    const load = async () => {
+      await waitFor(() => expect(screen.getByRole("button", { name: "Refresh games" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Refresh games" }));
+      return (await screen.findAllByRole("button", { name: "Add to GameLink" }))[0];
+    };
+    fireEvent.click(await load());
+    expect(await screen.findByText("Friends Minecraft is in your servers, and its address is up to date.")).toBeInTheDocument();
+
+    refresh.mockResolvedValue(rotated);
+    add.mockResolvedValue({ ...old, updated: true });
+    await load();
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Add to GameLink" })).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Add to GameLink" }));
+    const dialog = screen.getByRole("dialog", { name: "Add Friends Minecraft" });
+    expect(add).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Replace Friends Minecraft/ }));
+    await waitFor(() => expect(add).toHaveBeenLastCalledWith(before.games[0].id, "e".repeat(64), old.id));
+  });
 });

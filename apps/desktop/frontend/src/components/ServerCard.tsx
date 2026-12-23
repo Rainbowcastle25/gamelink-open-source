@@ -1,10 +1,11 @@
-import { ChevronDown, CircleAlert, CircleCheck, CircleHelp, FileText, LoaderCircle, Pencil, Play, RefreshCw, Trash2, Unplug } from "lucide-react";
+import { ChevronDown, CircleAlert, CircleCheck, CircleHelp, FileInput, FileText, LoaderCircle, Pencil, Play, RefreshCw, Trash2, Unplug, X } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
-import { cn, formatDate, shortMiddle } from "../lib/format";
+import { cn, formatDate, formatDateTime, shortMiddle } from "../lib/format";
 import { protoLabel } from "../lib/games";
-import { hasPanel, serverStatus, type StatusInfo } from "../lib/status";
+import { hasPanel, isExpired, serverStatus, type StatusInfo } from "../lib/status";
 import type { BusyKind } from "../lib/store";
 import type { ServerView } from "../lib/types";
+import { useNow } from "../lib/useNow";
 import { Button } from "./Button";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { GameThumb } from "./GameThumb";
@@ -26,7 +27,9 @@ interface Props {
   onDisconnect: () => void;
   onCheck: () => void;
   onLaunch: () => void;
+  onKeepTrying: () => void;
   onOpenRequests: () => void;
+  onImport: () => void;
   /** When given, the card gets a details area with Check / Diagnostics / Edit / Remove. */
   manage?: ManageActions;
 }
@@ -63,22 +66,24 @@ function Detail({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-export function ServerCard({ server, gameIcon, busy, hosted, onJoin, onPlay, onDisconnect, onCheck, onLaunch, onOpenRequests, manage }: Props) {
+export function ServerCard({ server, gameIcon, busy, hosted, onJoin, onPlay, onDisconnect, onCheck, onLaunch, onKeepTrying, onOpenRequests, onImport, manage }: Props) {
   const [open, setOpen] = useState(false);
   const detailsId = useId();
-  const status = serverStatus(server, busy);
+  const now = useNow();
+  const status = serverStatus(server, busy, now);
   const c = server.connection;
-  const showPanel = hasPanel(server, busy);
+  const showPanel = hasPanel(server, busy, now);
   const connecting = c.state === "connecting" || (busy === "joining" && c.state === "disconnected");
 
   let action;
-  if (connecting) {
+  if (connecting || c.keepTryingUntil) {
     action = (
-      <Button variant="primary" loading disabled className="min-w-[116px]">
-        Connecting...
+      // This takes the place of Join, so the second half of a double click lands here.
+      <Button variant="secondary" onClick={(e) => { if (e.detail < 2) onDisconnect(); }} icon={<X className="size-4" aria-hidden />}>
+        {c.keepTryingUntil ? "Stop trying" : "Cancel"}
       </Button>
     );
-  } else if (c.state === "connected" || c.state === "reconnecting") {
+  } else if (c.state === "connected" || c.state === "reconnecting" || c.retrying) {
     action = (
       <Button variant="secondary" onClick={onDisconnect} icon={<Unplug className="size-4" aria-hidden />}>
         Disconnect
@@ -88,6 +93,12 @@ export function ServerCard({ server, gameIcon, busy, hosted, onJoin, onPlay, onD
     action = (
       <Button variant="secondary" onClick={onDisconnect}>
         Dismiss
+      </Button>
+    );
+  } else if (!server.demo && isExpired(server, now)) {
+    action = (
+      <Button variant="primary" onClick={onImport} icon={<FileInput className="size-4" aria-hidden />}>
+        Import invitation
       </Button>
     );
   } else if (onPlay && server.hasExecutable && !server.demo) {
@@ -183,6 +194,7 @@ export function ServerCard({ server, gameIcon, busy, hosted, onJoin, onPlay, onD
             server={server}
             joining={busy === "joining"}
             onRetry={onJoin}
+            onKeepTrying={onKeepTrying}
             onLaunch={onLaunch}
             onOpenRequests={onOpenRequests}
           />
@@ -206,6 +218,7 @@ export function ServerCard({ server, gameIcon, busy, hosted, onJoin, onPlay, onD
               </code>
             </Detail>
             <Detail label="Added">{formatDate(server.addedAt)}</Detail>
+            {server.expiresAt && <Detail label="Invitation expires">{formatDateTime(server.expiresAt)}</Detail>}
           </dl>
           {!server.defaultRelay && (server.relayHosts?.length ?? 0) > 0 && (
             <p className="mt-3 text-[13px] text-warn">This server uses a custom relay, not the public Tailcat relays.</p>

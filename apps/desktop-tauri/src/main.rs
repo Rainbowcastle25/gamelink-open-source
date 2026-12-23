@@ -42,6 +42,7 @@ fn public_method(method: &str) -> bool {
             | "activity"
             | "clearActivity"
             | "join"
+            | "keepTrying"
             | "disconnect"
             | "removeServer"
             | "launchGame"
@@ -270,7 +271,7 @@ fn run_worker(handle: &tauri::AppHandle, active: &AtomicBool) {
                 let _ = handle.run_on_main_thread(move || windows_notice::remove(&app));
             }
         }
-        if let Some(message) = host::take_online_notification() {
+        if let Some(message) = host::take_notification() {
             #[cfg(not(windows))]
             let _ = handle.notification().builder().title(message).show();
             #[cfg(windows)]

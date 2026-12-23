@@ -12,7 +12,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 	"unsafe"
@@ -20,7 +19,6 @@ import (
 	"github.com/gamelink-project/gamelink/shim/gamehost"
 	"github.com/gamelink-project/gamelink/shim/hosthttp"
 	"github.com/gamelink-project/gamelink/shim/invite"
-	"github.com/gamelink-project/gamelink/shim/security"
 	"github.com/gamelink-project/gamelink/shim/transport"
 	"github.com/tailscale/tailcat"
 	"tailscale.com/types/key"
@@ -78,10 +76,12 @@ var owner struct {
 }
 var mailbox struct {
 	sync.Mutex
-	events map[resourceID]map[string]any
+	events   map[resourceID]map[string]any
+	logBytes int // held by all log buffers
 }
 
-// At most one latest status and one terminal result per owned generation.
+// At most one latest status and one terminal result per owned generation, plus
+// a bounded number of log lines (see log.go).
 // Stopping a resource removes its slot, and later events from it are dropped.
 func event(id resourceID, kind string, value any) {
 	mailbox.Lock()
@@ -127,6 +127,13 @@ func dispatch(input []byte) (any, error) {
 	if r.Method == "host_stop" {
 		return stopHost(resourceID{r.ID, r.Generation})
 	}
+	if r.Method == "host_stop_all" {
+		return stopAllHosts()
+	}
+	if r.Method == "verbose" {
+		verbose.Store(r.Verbose)
+		return nil, nil
+	}
 	owner.Lock()
 	defer owner.Unlock()
 	if r.Method == "init" {
@@ -137,6 +144,8 @@ func dispatch(input []byte) (any, error) {
 		owner.hosts = map[resourceID]*hostedResource{}
 		owner.lan = newLANDiscovery()
 		mailbox.events = map[resourceID]map[string]any{}
+		mailbox.logBytes = 0
+		verbose.Store(false)
 		transport.EnableKeepalive()
 		owner.initialized = true
 		return nil, nil
@@ -193,7 +202,7 @@ func dispatch(input []byte) (any, error) {
 			if host.closed != nil {
 				continue
 			}
-			snapshots[id.ID] = hostSnapshot{Connected: host.peers.Snapshot(), Requests: host.server.TakeRequests()}
+			snapshots[id.ID] = host.snapshot()
 		}
 		return snapshots, nil
 	case "lan_scan":
@@ -231,13 +240,17 @@ func dispatch(input []byte) (any, error) {
 		out := []map[string]any{}
 		for id, slot := range mailbox.events {
 			for kind, value := range slot {
+				if lines, ok := value.(*logBuffer); ok {
+					value = *lines
+				}
 				out = append(out, map[string]any{"id": id.ID, "generation": id.Generation, "kind": kind, "value": value})
 				delete(slot, kind)
 			}
 		}
+		mailbox.logBytes = 0
 		return out, nil
 	case "stats":
-		out := map[string]transport.Status{}
+		out := map[string]liveStatus{}
 		for id, res := range owner.resources {
 			if res.closed != nil {
 				continue
@@ -245,7 +258,7 @@ func dispatch(input []byte) (any, error) {
 			select {
 			case <-res.done:
 				if res.tun != nil {
-					out[id.ID] = res.tun.Status()
+					out[id.ID] = liveStatus{res.tun.Status(), id.Generation}
 				}
 			default:
 			}
@@ -268,21 +281,19 @@ func dispatch(input []byte) (any, error) {
 		mailbox.events[id] = map[string]any{}
 		mailbox.Unlock()
 		private := owner.private
+		opts := r.Options
+		opts.Identity = private
+		opts.Addr = tailcat.Addr(r.Address)
+		opts.AllowLocalRelay = r.AllowLocalRelay
+		raw, _ := private.MarshalText()
+		secrets := []string{string(raw), r.Address}
+		if ci, err := tailcat.ParseAddr(opts.Addr); err == nil {
+			psk, _ := ci.PresharedKey.MarshalText()
+			secrets = append(secrets, string(psk))
+		}
+		opts.Logf = verboseLog(id, secrets...)
 		if r.Method == "join" {
-			opts := r.Options
-			opts.Identity = private
-			opts.Addr = tailcat.Addr(r.Address)
-			opts.AllowLocalRelay = r.AllowLocalRelay
 			opts.OnStatus = func(s transport.Status) { event(id, "status", s) }
-			if r.Verbose {
-				raw, _ := private.MarshalText()
-				red := security.NewRedactor(string(raw), r.Address)
-				if ci, err := tailcat.ParseAddr(tailcat.Addr(r.Address)); err == nil {
-					psk, _ := ci.PresharedKey.MarshalText()
-					red.Add(string(psk))
-				}
-				opts.Logf = func(format string, args ...any) { event(id, "log", red.Redact(fmt.Sprintf(format, args...))) }
-			}
 			go func() {
 				defer close(res.done)
 				tun, err := transport.Join(ctx, opts)
@@ -290,6 +301,8 @@ func dispatch(input []byte) (any, error) {
 				result := map[string]any{"hasTunnel": tun != nil, "failed": err != nil, "cancelled": errors.Is(err, context.Canceled), "noResponse": errors.Is(err, transport.ErrNoResponse)}
 				if err != nil {
 					result["error"] = err.Error()
+					// Join gives up on the lookup itself only when it takes too long.
+					result["networkError"] = relayNotFound(err) || err == context.DeadlineExceeded
 				}
 				if tun != nil {
 					result["status"] = tun.Status()
@@ -301,14 +314,16 @@ func dispatch(input []byte) (any, error) {
 				defer close(res.done)
 				timeout, stop := context.WithTimeout(ctx, 20*time.Second)
 				defer stop()
-				opts := r.Options
-				opts.Addr, opts.Identity, opts.AllowLocalRelay = tailcat.Addr(r.Address), private, r.AllowLocalRelay
-				latency, path, reachable, err := transport.CheckEndpoint(timeout, opts)
-				result := map[string]any{"outcome": "online", "latencyMs": float64(latency) / float64(time.Millisecond), "path": string(path), "gameReachable": reachable}
-				if errors.Is(err, context.Canceled) {
-					result["outcome"] = "cancelled"
-				} else if err != nil {
-					result["outcome"] = "error"
+				var latency time.Duration
+				var path transport.Path
+				var reachable string
+				err := lookUpRelay(timeout, opts)
+				if err == nil {
+					latency, path, reachable, err = transport.CheckEndpoint(timeout, opts)
+				}
+				result := map[string]any{"outcome": checkOutcome(err), "latencyMs": float64(latency) / float64(time.Millisecond), "path": string(path), "gameReachable": reachable}
+				if result["outcome"] == "failed" {
+					result["error"] = err.Error()
 				}
 				event(id, "check_end", result)
 			}()
@@ -316,6 +331,56 @@ func dispatch(input []byte) (any, error) {
 		return nil, nil
 	default:
 		return nil, errors.New("unknown desktop operation")
+	}
+}
+
+// liveStatus says which connection a status belongs to. One that is closing
+// still has a status, and must not pass for its successor's.
+type liveStatus struct {
+	transport.Status
+	Generation uint64 `json:"generation"`
+}
+
+// relayLookupTimeout leaves a check enough time to ask the server afterwards.
+var relayLookupTimeout = 10 * time.Second
+
+var errRelayLookupTimeout = errors.New("looking up the relay host took too long")
+
+// lookUpRelay finds out whether this PC can look up the relay's name, before a
+// check asks the server. The check's own lookup shares its time limit with the
+// question to the server, so its timeout does not say which of them was silent.
+func lookUpRelay(ctx context.Context, opts transport.TunnelOptions) error {
+	limited, cancel := context.WithTimeout(ctx, relayLookupTimeout)
+	defer cancel()
+	_, err := transport.PinRelayAddress(limited, opts.Addr, opts.AllowLocalRelay)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errRelayLookupTimeout
+	}
+	return err
+}
+
+// relayNotFound reports whether the relay's name could not be looked up. That
+// happens before anything is sent, so it says nothing about the server. Usually
+// this PC has no internet connection.
+func relayNotFound(err error) bool {
+	return err != nil && (errors.Is(err, errRelayLookupTimeout) || err.Error() == "could not resolve relay host")
+}
+
+// checkOutcome keeps "the server did not answer" apart from failures that never
+// got as far as asking it. lookUpRelay reports its own timeout, so a plain one
+// means that the relay was found and the server stayed silent.
+func checkOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "online"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, transport.ErrNoResponse), errors.Is(err, context.DeadlineExceeded):
+		return "error"
+	case relayNotFound(err):
+		return "network_error"
+	default:
+		return "failed"
 	}
 }
 

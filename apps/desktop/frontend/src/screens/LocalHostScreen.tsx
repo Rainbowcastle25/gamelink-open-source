@@ -3,14 +3,20 @@ import { Button } from "../components/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Field, inputCls } from "../components/Field";
 import { Header } from "../components/Header";
+import { JoinRequestNotice } from "../components/JoinRequestNotice";
 import { LanWorlds } from "../components/LanWorlds";
+import { formatTime } from "../lib/format";
 import { GAME_OPTIONS } from "../lib/games";
 import { useNav } from "../lib/nav";
 import { useStore } from "../lib/store";
 import type { DesktopGameType, HostedGame, LanWorld } from "../lib/types";
 import { hostingError, useHostedGames } from "../lib/useHostedGames";
+import { useNow } from "../lib/useNow";
 
 const supported = GAME_OPTIONS.filter((game) => game.id !== "custom");
+
+/** How long a friend's failed attempt stays on the game's row. */
+const RECENT_MS = 10 * 60_000;
 
 export function LocalHostScreen() {
   const { backend } = useStore();
@@ -22,6 +28,8 @@ export function LocalHostScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [warning, setWarning] = useState("");
+  const now = useNow();
   const [createdId, setCreatedId] = useState("");
   const [removing, setRemoving] = useState<HostedGame>();
 
@@ -40,11 +48,14 @@ export function LocalHostScreen() {
   }
 
   function create(world?: LanWorld) {
+    // Stays until then: copying the invitation does not start the game.
+    setWarning("");
     return act(async () => {
       const result = world
         ? await backend.shareLanWorld(world)
         : await backend.createHostedGame({ name: name.trim(), game, port: Number(port) });
       setCreatedId(result.id);
+      setWarning(result.warning ?? "");
       setNotice(`Sharing configured for ${world?.name ?? name.trim()}. Approve devices in People.`);
       if (!world) setName("");
     });
@@ -92,13 +103,14 @@ export function LocalHostScreen() {
           </form>
         </section>
 
-        {(error || hosted.error) && <p role="alert" className="text-sm text-danger">{error || hosted.error}</p>}
+        {((!removing && error) || hosted.error) && <p role="alert" className="text-sm text-danger">{(!removing && error) || hosted.error}</p>}
         {notice && (
           <div className="flex flex-wrap items-center gap-3 rounded-lg border border-teal/25 bg-teal/8 p-3 text-sm text-accent">
             <p role="status">{notice}</p>
             {createdId && <Button size="sm" disabled={busy} onClick={() => void copy(createdId)}>Copy invitation</Button>}
           </div>
         )}
+        {warning && <p role="alert" className="rounded-lg border border-warn/25 bg-warn/8 px-3.5 py-2.5 text-[13px] text-[#f6d38a]">{warning}</p>}
         <section className="rounded-xl border border-line bg-surface p-5" aria-labelledby="hosted-games">
           <div className="flex items-center justify-between gap-3">
             <h2 id="hosted-games" className="font-semibold">Your hosted games</h2>
@@ -119,17 +131,26 @@ export function LocalHostScreen() {
                         {entry.enabled ? "Stop sharing" : "Start sharing"}
                       </Button>
                     )}
-                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => setRemoving(entry)}>Remove</Button>
+                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setError(""); setRemoving(entry); }}>Remove</Button>
                   </div>
+                  {entry.dialFailed && now - Date.parse(entry.dialFailed) < RECENT_MS && (
+                    <p className="w-full text-[13px] text-warn">
+                      At {formatTime(entry.dialFailed)}, a friend’s GameLink reached this PC, but no game answered on port {entry.port}. For friends to play, start the game server, or check that this is its port.
+                    </p>
+                  )}
+                  <JoinRequestNotice count={entry.pending.length} game={entry.name} />
                 </li>
               ))}
             </ul>
           ))}
         </section>
       </div>
-      {removing && <ConfirmDialog title="Remove hosted game" message={`Remove ${removing.name}? This ends active sessions and invalidates the invitation.`} confirmLabel="Remove game" onClose={() => setRemoving(undefined)} onConfirm={() => act(async () => {
+      {removing && <ConfirmDialog title="Remove hosted game" message={`Remove ${removing.name}? This ends active sessions and invalidates the invitation.`} confirmLabel="Remove game" error={error} onClose={() => { setError(""); setRemoving(undefined); }} onConfirm={() => act(async () => {
         await backend.removeHostedGame(removing.id);
-        if (createdId === removing.id) setCreatedId("");
+        if (createdId === removing.id) {
+          setCreatedId("");
+          setWarning("");
+        }
         setRemoving(undefined);
       })} />}
     </>
