@@ -387,7 +387,7 @@ fn read(path: &str, client: bool) -> Result<Value, String> {
                 ))
             }
         }
-        Err(e) => Err(format!("read {path}: {e}")),
+        Err(e) => Err(format!("could not read {path}: {e}")),
     }
 }
 fn array(v: &mut Value) -> &mut Vec<Value> {

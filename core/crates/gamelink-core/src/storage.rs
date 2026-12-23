@@ -3,6 +3,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{fs, io::Write, path::Path};
 
+/// Part of the error for an identity protected by another PC or account.
+pub const IDENTITY_LOCKED: &str = "cannot be unlocked";
+
 // File reads are bounded before allocation as well as at the C ABI boundary.
 pub fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -187,7 +190,7 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(json!({"missing":true}))
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(format!("could not read {}: {e}", path.display())),
             };
             let f: Value = serde_json::from_slice(&data).map_err(|_| {
                 format!("identity file {} is corrupt: invalid JSON", path.display())
@@ -211,7 +214,7 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                     f["version"].as_i64().unwrap_or(0)
                 ));
             }
-            let raw = unseal(f["private_key"].as_str().unwrap_or("")).map_err(|e| format!("identity file {} cannot be unlocked (was it created by another Windows user?): {e}", path.display()))?;
+            let raw = unseal(f["private_key"].as_str().unwrap_or("")).map_err(|e| format!("identity file {} {IDENTITY_LOCKED} (was it created by another Windows user?): {e}", path.display()))?;
             Ok(json!({"privateKey":raw,"created":f["created"],"missing":false}))
         }
         "storage.identity_save" => {

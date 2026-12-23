@@ -157,6 +157,11 @@ impl Hosting {
         }
     }
 
+    /// Whether an approved friend can be playing on a game hosted here.
+    pub fn serving(&self) -> bool {
+        self.statuses.values().any(|s| s["state"] == "serving")
+    }
+
     fn path(&self) -> PathBuf {
         self.dir.join("agent.json")
     }
