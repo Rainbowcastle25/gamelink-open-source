@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -20,6 +21,8 @@ import (
 type HostConfig struct {
 	ServerIP, BindIP                             netip.Addr
 	DiscoveryPort, MediaPortFirst, MediaPortLast uint16
+	// Event, if set, receives messages for the host's log.
+	Event func(kind, message string)
 }
 type Host struct {
 	cfg      HostConfig
@@ -389,6 +392,7 @@ func (p *hostPeer) discovery() {
 		}
 	}()
 	buf := make([]byte, 65536)
+	reported := false
 	for {
 		n, src, err := p.disc.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -403,11 +407,15 @@ func (p *hostPeer) discovery() {
 		}
 		switch v := pk.(type) {
 		case *discovery.ResponsePacket:
-			if len(v.ApplicationData) > 4096 {
+			if len(v.ApplicationData) == 0 || len(v.ApplicationData) > 4096 {
 				continue
 			}
 			var d discovery.ServerData
 			if d.UnmarshalBinary(v.ApplicationData) != nil {
+				if !reported && p.h.cfg.Event != nil {
+					reported = true
+					p.h.cfg.Event("warning", fmt.Sprintf("the Bedrock server announces its world in a format this version of GameLink cannot read (version %d), so consoles cannot find it; check for a GameLink update", v.ApplicationData[0]))
+				}
 				continue
 			}
 			p.mu.Lock()

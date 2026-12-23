@@ -145,9 +145,11 @@ func dispatch(data []byte) (any, error) {
 		if err != nil {
 			return nil, errors.New("invalid destination")
 		}
+		red := security.NewRedactor(r.Keys.PrivateKey, r.Keys.PresharedKey)
+		event := func(kind, message string) { record(red, "[%s] %s: %s", r.ID, kind, message) }
 		var host *consolebridge.Host
 		if b := r.Game.ConsoleBridge; b != nil && len(approved) != 0 {
-			host, err = consolebridge.NewHost(consolebridge.HostConfig{ServerIP: netip.MustParseAddr(b.ServerIP), BindIP: netip.MustParseAddr(b.BindIP), DiscoveryPort: b.DiscoveryPort, MediaPortFirst: b.MediaPortFirst, MediaPortLast: b.MediaPortLast})
+			host, err = consolebridge.NewHost(consolebridge.HostConfig{ServerIP: netip.MustParseAddr(b.ServerIP), BindIP: netip.MustParseAddr(b.BindIP), DiscoveryPort: b.DiscoveryPort, MediaPortFirst: b.MediaPortFirst, MediaPortLast: b.MediaPortLast, Event: event})
 			if err != nil {
 				return nil, err
 			}
@@ -159,8 +161,7 @@ func dispatch(data []byte) (any, error) {
 		if host != nil {
 			opts.ConsoleBridge = host
 		}
-		red := security.NewRedactor(r.Keys.PrivateKey, r.Keys.PresharedKey)
-		opts.Event = func(kind, message string) { record(red, "[%s] %s: %s", r.ID, kind, message) }
+		opts.Event = event
 		if r.Verbose {
 			opts.Logf = func(format string, args ...any) { record(red, "tailcat: "+format, args...) }
 		}

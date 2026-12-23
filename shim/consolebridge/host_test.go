@@ -266,6 +266,32 @@ func TestHostKeepsPhoneWhileServerSendsMedia(t *testing.T) {
 	}
 }
 
+func TestHostReportsUnreadableAdvertisementOnce(t *testing.T) {
+	h, upstream := testHost(t)
+	h.askEvery = 10 * time.Millisecond
+	events := make(chan string, 8)
+	h.cfg.Event = func(kind, message string) { events <- kind + ": " + message }
+	phone, _ := connectPhone(t, h, "fd00::123")
+	future := advertisement(t)
+	future[0] = 8
+	for range 3 {
+		answerAs(t, upstream, future)
+	}
+	// The first message the phone gets is for the advertisement it can read.
+	readable := advertisement(t)
+	answerAs(t, upstream, readable)
+	m, err := ReadControl(phone)
+	if err != nil || m.Type != "advertisement" || m.Data != base64.StdEncoding.EncodeToString(readable) {
+		t.Fatalf("advertisement: %+v %v", m, err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("%d events, want 1", len(events))
+	}
+	if e := <-events; !strings.HasPrefix(e, "warning: ") || !strings.Contains(e, "version 8") {
+		t.Fatal(e)
+	}
+}
+
 func waitUntil(t *testing.T, what string, ok func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(time.Millisecond) {

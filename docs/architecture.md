@@ -96,7 +96,8 @@ each. These bridge limits do not change the legacy UDP 1232-byte drop behavior.
 The host asks the server for its advertisement every 30 seconds. After about
 two minutes without an answer or any game media it closes the phone's
 connection. The phone reconnects and stops offering the world to consoles until
-the server answers again. A new control connection
+the server answers again. If the server answers in a format this version cannot
+read, the host logs one warning per phone connection. A new control connection
 from the same phone replaces its old one.
 
 The Android app requires explicit user action and LAN consent to start a
