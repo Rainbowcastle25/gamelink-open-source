@@ -20,7 +20,7 @@ use std::{
         Arc,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) fn private_file(path: &Path, max: usize) -> Result<Vec<u8>> {
@@ -172,9 +172,12 @@ pub fn start(dir: &Path, path: &Path, address: SocketAddr) -> Result<Admin> {
                 break;
             }
             if let Ok(mut stream) = connection {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                let response = read_request(&mut stream).and_then(|request| state.handle(request));
+                let request = read_request(Timed {
+                    stream: &stream,
+                    deadline: Instant::now() + REQUEST_TIME,
+                });
+                let response = request.and_then(|request| state.handle(request));
                 let (code, value) =
                     response.unwrap_or_else(|(code, message)| (code, json!({"error":message})));
                 let _ = respond(&mut stream, code, &value);
@@ -202,7 +205,24 @@ struct Request {
     origin: bool,
     body: Vec<u8>,
 }
-fn read_request(stream: &mut TcpStream) -> ApiResult<Request> {
+/// Limits a whole request, so a client that trickles bytes cannot hold the
+/// single worker, and with it the agent's shutdown.
+const REQUEST_TIME: Duration = Duration::from_secs(5);
+struct Timed<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+fn read_request(stream: impl Read) -> ApiResult<Request> {
     let invalid = || (400, "Invalid host request".to_owned());
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
@@ -656,6 +676,60 @@ mod tests {
             .0,
             404
         );
+    }
+    #[test]
+    fn a_trickling_client_cannot_block_the_api_or_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = "x".repeat(40);
+        let cfg = dir.path().join("host.json");
+        storage::write_atomic(&dir.path().join("app.token"), b"test-panel-token").unwrap();
+        storage::write_atomic(&dir.path().join("admin.token"), admin.as_bytes()).unwrap();
+        storage::write_atomic(
+            &cfg,
+            br#"{"applicationTokenFile":"app.token","adminTokenFile":"admin.token"}"#,
+        )
+        .unwrap();
+        let api = start(dir.path(), &cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = api.address;
+        let trickle = |started: std::sync::mpsc::Sender<()>| {
+            std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(address).unwrap();
+                stream.write_all(b"GET ").unwrap();
+                started.send(()).unwrap();
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let (started, wait) = std::sync::mpsc::channel();
+        let first = trickle(started.clone());
+        wait.recv().unwrap();
+        let begun = Instant::now();
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(7)))
+            .unwrap();
+        // An unknown path shows the request was read and authenticated.
+        write!(
+            stream,
+            "GET /nothing HTTP/1.1\r\nAuthorization: Bearer {admin}\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
+        assert!(begun.elapsed() < Duration::from_secs(7));
+
+        let second = trickle(started);
+        wait.recv().unwrap();
+        let begun = Instant::now();
+        drop(api);
+        assert!(begun.elapsed() < Duration::from_secs(7));
+        first.join().unwrap();
+        second.join().unwrap();
     }
     #[test]
     fn load_errors_name_the_setting_and_never_the_token() {
