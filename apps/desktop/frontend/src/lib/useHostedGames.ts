@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Backend } from "./backend";
+import { sameData } from "./format";
 import type { HostGame, HostedGame } from "./types";
+import { useVisible } from "./useVisible";
 
 export const LEGACY_AGENT_UPDATE = "Update the GameLink agent on this node to manage access from the desktop app.";
 
@@ -24,6 +26,9 @@ type GameList<T> = { games: T[]; refreshing?: boolean };
 function useGameList<T>(load: () => Promise<GameList<T>>, pollMs?: number) {
   const [list, setList] = useState<GameList<T>>();
   const [error, setError] = useState("");
+  const visible = useVisible();
+  // Only repeated requests rest while the window is hidden.
+  const active = visible || pollMs === undefined;
   const request = useRef(0);
   const invalidate = useCallback(() => { ++request.current; }, []);
 
@@ -32,7 +37,7 @@ function useGameList<T>(load: () => Promise<GameList<T>>, pollMs?: number) {
     try {
       const result = await load();
       if (current === request.current) {
-        setList(result);
+        setList((previous) => sameData(previous, result) ? previous : result);
         setError("");
       }
     } catch (e) {
@@ -44,6 +49,7 @@ function useGameList<T>(load: () => Promise<GameList<T>>, pollMs?: number) {
   }, [load]);
 
   useEffect(() => {
+    if (!active) return;
     let stopped = false;
     let timeout: number | undefined;
     async function poll() {
@@ -56,7 +62,7 @@ function useGameList<T>(load: () => Promise<GameList<T>>, pollMs?: number) {
       invalidate();
       window.clearTimeout(timeout);
     };
-  }, [invalidate, pollMs, refresh]);
+  }, [active, invalidate, pollMs, refresh]);
 
   useEffect(() => {
     if (pollMs !== undefined || !list?.refreshing) return;

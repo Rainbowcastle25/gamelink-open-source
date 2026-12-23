@@ -67,6 +67,21 @@ describe("Release notifications", () => {
     expect(screen.getByText("Restarting GameLink…")).toBeInTheDocument();
   });
 
+  it("says next to Update who a restart would disconnect", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    vi.spyOn(backend, "checkRelease").mockResolvedValue(update);
+    const overview = await backend.overview();
+    const current = vi.spyOn(backend, "overview").mockResolvedValue({ ...overview, closingWarning: null });
+    render(<App backend={backend} />);
+    await screen.findByRole("button", { name: "Update" });
+    expect(screen.queryByText(/Updating restarts GameLink/)).not.toBeInTheDocument();
+
+    const closingWarning = "Friends playing through this PC will be disconnected.";
+    current.mockResolvedValue({ ...overview, closingWarning });
+    act(() => backend.emit("servers"));
+    expect(await screen.findByText(`Updating restarts GameLink. ${closingWarning}`)).toBeInTheDocument();
+  });
+
   it("updates the linked server first and installs the app only after server success", async () => {
     const { backend, server, app, relaunch, user } = setupLinkedUpdate();
     let progress!: (phase: AgentUpdateProgress) => void;

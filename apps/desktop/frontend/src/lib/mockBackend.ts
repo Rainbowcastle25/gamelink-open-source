@@ -453,6 +453,9 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       publicKeyShort: MOCK_KEY.slice(0, 20) + "…",
       security: "Private keys stay on this device. Only devices approved by a server's owner can connect.",
       status: "idle",
+      closingWarning: hosted.some((game) => game.state === "serving")
+        ? "Friends playing through this PC will be disconnected."
+        : real.some((s) => s.connection.state === "connected") ? "Your game will be disconnected from the server." : null,
     };
     for (const s of real) {
       const st = s.connection.state;

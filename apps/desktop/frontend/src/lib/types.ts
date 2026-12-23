@@ -127,6 +127,11 @@ export interface Overview {
      * idle, connected, connecting, problem
      */
     "status": string;
+
+    /**
+     * Who would be disconnected if GameLink closed or restarted now
+     */
+    "closingWarning"?: string | null;
 }
 
 /**

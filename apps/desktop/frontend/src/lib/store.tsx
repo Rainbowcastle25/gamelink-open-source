@@ -1,8 +1,9 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { backend as defaultBackend, type Backend } from "./backend";
-import { errorMessage } from "./format";
+import { errorMessage, sameData } from "./format";
 import { toast } from "./toast";
 import type { ActivityEvent, HostConnection, IdentityView, Overview, Paths, ServerView, SettingsView, Version } from "./types";
+import { isVisible, onVisibilityChange } from "./useVisible";
 
 export type BusyKind = "joining" | "checking";
 
@@ -55,6 +56,8 @@ export class GameLinkStore {
   private active = false;
   private refreshing = false;
   private refreshAgain = false;
+  /** Servers changed while the window was hidden and nothing needed them. */
+  private staleServers = false;
   private iconLookup: { executables: string } | null = null;
   private iconExecutables: Record<string, string | undefined> = {};
   /** Servers the player pressed Play on: launch the game once they connect. */
@@ -95,9 +98,13 @@ export class GameLinkStore {
       else if (topic === "activity") void this.refreshActivity();
       else if (topic === "settings") void this.refreshSettings();
     });
+    const offVisible = onVisibilityChange(() => {
+      if (isVisible() && this.staleServers) void this.refreshServers();
+    });
     void this.loadAll();
     return () => {
       this.active = false;
+      offVisible();
       this.iconLookup = null;
       off();
       if (this.poll) clearInterval(this.poll);
@@ -144,6 +151,10 @@ export class GameLinkStore {
   }
 
   async refreshServers(): Promise<void> {
+    // A connected game reports every few seconds. Nobody sees that while the
+    // window is hidden, unless Play is waiting to start the game.
+    this.staleServers = !isVisible() && this.pendingPlay.size === 0;
+    if (this.staleServers) return;
     if (this.refreshing) {
       this.refreshAgain = true;
       return;
@@ -154,7 +165,10 @@ export class GameLinkStore {
         this.refreshAgain = false;
         const [servers, overview] = await Promise.all([this.backend.servers(), this.backend.overview()]);
         if (!this.active) return;
-        this.set({ servers, overview, loadError: null });
+        const { state } = this;
+        if (state.loadError || !sameData(state.servers, servers) || !sameData(state.overview, overview)) {
+          this.set({ servers, overview, loadError: null });
+        }
         this.firePendingPlays();
       } while (this.refreshAgain);
     } catch {
