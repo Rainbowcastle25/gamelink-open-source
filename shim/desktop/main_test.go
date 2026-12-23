@@ -1,12 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gamelink-project/gamelink/shim/gamehost"
+	"github.com/gamelink-project/gamelink/shim/transport"
+	"tailscale.com/tailcfg"
 )
 
 func TestOwnedNetworkBoundary(t *testing.T) {
@@ -159,4 +166,119 @@ func waitClosing(t *testing.T, closing func() bool) {
 		}
 	}
 	t.Fatal("the stop never began")
+}
+
+func TestLogLinesSurviveUntilTheyAreRead(t *testing.T) {
+	request(t, "init", nil)
+	defer request(t, "shutdown", nil)
+	id := resourceID{"server", 1}
+	mailbox.Lock()
+	mailbox.events[id] = map[string]any{}
+	mailbox.Unlock()
+	read := func() (out logBuffer) {
+		t.Helper()
+		events, err := request(t, "events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range events.([]map[string]any) {
+			out = event["value"].(logBuffer)
+		}
+		return out
+	}
+	logf := verboseLog(id, "SYNTHETIC_SECRET")
+	logf("not recorded while the setting is off")
+	if got := read(); len(got.Lines) != 0 {
+		t.Fatal("logged without being asked to")
+	}
+	request(t, "verbose", map[string]any{"verbose": true})
+	for i := range 50 {
+		logf("line %d SYNTHETIC_SECRET\n", i)
+	}
+	got := read()
+	if len(got.Lines) != 50 || got.Dropped != 0 {
+		t.Fatalf("kept %d lines, dropped %d", len(got.Lines), got.Dropped)
+	}
+	for i, line := range got.Lines {
+		if !strings.HasSuffix(line, fmt.Sprintf("[server] line %d [redacted]", i)) {
+			t.Fatalf("line %d is %q", i, line)
+		}
+	}
+	for range maxLogLines + 7 {
+		logf("busy")
+	}
+	if got = read(); len(got.Lines) != maxLogLines || got.Dropped != 7 {
+		t.Fatalf("kept %d lines, dropped %d", len(got.Lines), got.Dropped)
+	}
+	if got = read(); len(got.Lines) != 0 || got.Dropped != 0 {
+		t.Fatal("lines were delivered twice")
+	}
+
+	// Everything together must fit one response, even when JSON escapes it all.
+	mailbox.Lock()
+	for i := range 32 {
+		mailbox.events[resourceID{"noisy", uint64(i)}] = map[string]any{}
+	}
+	mailbox.Unlock()
+	for i := range 32 {
+		for range maxLogLines {
+			logLine(resourceID{"noisy", uint64(i)}, "x"+strings.Repeat("\x01", 3*maxLogLine))
+		}
+	}
+	event(id, "join_end", map[string]any{"failed": false})
+	if out := response([]byte(`{"method":"events"}`)); !strings.Contains(string(out), "join_end") {
+		t.Fatalf("log lines displaced a result: %.80s", out)
+	}
+}
+
+func TestCheckOutcomes(t *testing.T) {
+	for want, err := range map[string]error{
+		"online":        nil,
+		"cancelled":     context.Canceled,
+		"error":         fmt.Errorf("asked: %w", transport.ErrNoResponse),
+		"network_error": errors.New("could not resolve relay host"),
+		"failed":        errors.New("relay host is private or invalid"),
+	} {
+		if got := checkOutcome(err); got != want {
+			t.Errorf("%v is %q, want %q", err, got, want)
+		}
+	}
+	if got := checkOutcome(context.DeadlineExceeded); got != "error" {
+		t.Errorf("a timeout is %q", got)
+	}
+}
+
+// The transport package has no error value for a failed lookup, so this guards
+// the text that relayNotFound relies on.
+func TestUnknownRelayNameIsANetworkError(t *testing.T) {
+	request(t, "init", nil)
+	defer request(t, "shutdown", nil)
+	generated := gamehost.Generate()
+	keys := gamehost.Keys{PrivateKey: generated["privateKey"], PresharedKey: generated["presharedKey"], Region: &tailcfg.DERPRegion{
+		RegionID: 1, RegionCode: "none", RegionName: "None", Nodes: []*tailcfg.DERPNode{{Name: "1a", RegionID: 1, HostName: "relay.invalid"}},
+	}}
+	addr, err := keys.Address(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, _ := request(t, "generate", nil)
+	request(t, "identity", map[string]any{"privateKey": device.(map[string]any)["privateKey"]})
+	for method, field := range map[string]string{"check": "outcome", "join": "networkError"} {
+		options := map[string]any{"Game": "custom", "Proto": "tcp", "TunnelPort": 7000}
+		if _, err := request(t, method, map[string]any{"id": method, "generation": 1, "address": addr, "options": options}); err != nil {
+			t.Fatal(err)
+		}
+		var got any
+		for deadline := time.Now().Add(30 * time.Second); got == nil && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			events, _ := request(t, "events", nil)
+			for _, event := range events.([]map[string]any) {
+				if event["kind"] == method+"_end" {
+					got = event["value"].(map[string]any)[field]
+				}
+			}
+		}
+		if got != "network_error" && got != true {
+			t.Errorf("%s reported %v", method, got)
+		}
+	}
 }

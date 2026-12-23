@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -378,15 +379,100 @@ func TestStoppingBusyGames(t *testing.T) {
 	}
 
 	started := time.Now()
-	if _, err := request(t, "shutdown", nil); err != nil {
+	out, err := request(t, "host_stop_all", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if took := time.Since(started); took > 6*time.Second {
-		t.Fatalf("shutdown of %d games took %v", len(names), took)
+		t.Fatalf("stopping %d games took %v", len(names), took)
+	}
+	last := out.(map[string]hostSnapshot)
+	if len(last) != len(names) || len(owner.hosts) != 0 {
+		t.Fatalf("stopped %d of %d games", len(last), len(names))
 	}
 	for _, name := range names[1:] {
 		if _, err := sessions[name].Read(make([]byte, 1)); err == nil {
-			t.Fatalf("game %s still had a player after shutdown", name)
+			t.Fatalf("game %s still had a player after it was stopped", name)
+		}
+		if last[name].Connected[player.Public().String()].IsZero() {
+			t.Fatalf("game %s lost its player's last connection time", name)
+		}
+	}
+	if err := start("b", 2, keys["b"]); err != nil {
+		t.Fatalf("no replacement after stopping everything: %v", err)
+	}
+}
+
+// The host's own row and log must say when friends arrive but the game is down.
+func TestGameThatDoesNotAnswerIsReported(t *testing.T) {
+	relay := integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1").Regions[1]
+	closed, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+	must := func(method string, fields map[string]any) any {
+		t.Helper()
+		out, err := request(t, method, fields)
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return out
+	}
+	must("init", nil)
+	defer request(t, "shutdown", nil)
+	must("verbose", map[string]any{"verbose": true})
+	device := must("generate", nil).(map[string]any)
+	must("identity", map[string]any{"privateKey": device["privateKey"]})
+	generated := must("host_generate", nil).(map[string]string)
+	keys := gamehost.Keys{PrivateKey: generated["privateKey"], PresharedKey: generated["presharedKey"], Region: relay}
+	addr, err := keys.Address(true)
+	if err != nil {
+		t.Fatal("failed to build relay address")
+	}
+	must("host_start", map[string]any{
+		"id": "game", "generation": 1, "keys": keys, "approved": []any{device["publicKey"]},
+		"game": hostedGame{Type: games.MinecraftJava, Protocol: games.TCP, TunnelPort: 25565, Dest: closed.Addr().String()},
+	})
+	peers := func() hostSnapshot { return must("host_peers", nil).(map[string]hostSnapshot)["game"] }
+	if peers().DialFailed != nil {
+		t.Fatal("reported a failure before anyone connected")
+	}
+	must("check", map[string]any{
+		"id": "saved", "generation": 1, "address": addr, "allowLocalRelay": true,
+		"options": map[string]any{"Game": "minecraft-java", "Proto": "tcp", "TunnelPort": 25565},
+	})
+	var lines []string
+	var result map[string]any
+	for deadline := time.Now().Add(20 * time.Second); result == nil && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		for _, event := range must("events", nil).([]map[string]any) {
+			switch event["kind"] {
+			case "log":
+				lines = append(lines, event["value"].(logBuffer).Lines...)
+			case "check_end":
+				result = event["value"].(map[string]any)
+			}
+		}
+	}
+	if result["outcome"] != "online" || result["gameReachable"] != "no" {
+		t.Fatalf("check of a stopped game: %v", result)
+	}
+	failed := peers().DialFailed
+	if failed == nil || time.Since(*failed) > time.Minute {
+		t.Fatalf("no dial failure reported: %v", failed)
+	}
+	if again := peers().DialFailed; again == nil || !again.Equal(*failed) {
+		t.Fatal("an old failure was reported as a new one")
+	}
+	text := strings.Join(lines, "\n")
+	for _, want := range []string{"[saved] ", "[host/game] ", "cannot reach the game server"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the log has no %q", want)
+		}
+	}
+	for _, secret := range []string{addr, keys.PrivateKey, keys.PresharedKey, device["privateKey"].(string)} {
+		if strings.Contains(text, secret) {
+			t.Fatal("the log contains a secret")
 		}
 	}
 }

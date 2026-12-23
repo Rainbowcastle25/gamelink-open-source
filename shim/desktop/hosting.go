@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/gamelink-project/gamelink/shim/gamehost"
@@ -22,13 +24,33 @@ type hostedGame struct {
 type hostedResource struct {
 	server *transport.GameServer
 	peers  *transport.PeerActivity
+	// Failed connections to the game itself, and when the last was noticed.
+	dialFailures int64
+	dialFailed   time.Time
 	stopping
 }
 
 type hostSnapshot struct {
-	Connected map[string]time.Time    `json:"connected"`
-	Requests  []transport.JoinRequest `json:"requests,omitempty"`
+	Connected  map[string]time.Time    `json:"connected"`
+	Requests   []transport.JoinRequest `json:"requests,omitempty"`
+	DialFailed *time.Time              `json:"dialFailed,omitempty"`
 }
+
+// snapshot reports what happened since the last one. The caller holds the owner
+// lock and asks about once a second.
+func (h *hostedResource) snapshot() hostSnapshot {
+	out := hostSnapshot{Connected: h.peers.Snapshot(), Requests: h.server.TakeRequests()}
+	if failures := h.server.Stats().DialFailures; failures != h.dialFailures {
+		h.dialFailures, h.dialFailed = failures, time.Now().UTC()
+	}
+	if failed := h.dialFailed; !failed.IsZero() {
+		out.DialFailed = &failed
+	}
+	return out
+}
+
+// hostLogID keeps a hosted game's log apart from a saved server's.
+func hostLogID(id resourceID) resourceID { return resourceID{"host/" + id.ID, id.Generation} }
 
 func resolveHostRelay() (any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -70,13 +92,21 @@ func startHost(id resourceID, game hostedGame, keys gamehost.Keys, approved []st
 		world := lanWorld{Name: *game.LANName, Port: dest.Port()}
 		allowTCPDial = func() bool { return discovery.live(world) }
 	}
+	address, _ := keys.Address(true) // also returned if its relay is not allowed
+	logID := hostLogID(id)
+	logf := verboseLog(logID, keys.PrivateKey, keys.PresharedKey, address)
+	mailbox.Lock()
+	mailbox.events[logID] = map[string]any{}
+	mailbox.Unlock()
 	activity := transport.NewPeerActivity()
 	server, err := transport.StartGameServer(transport.ServerOptions{
 		ID: id.ID, Game: game.Type, Protocol: game.Protocol, TunnelPort: game.TunnelPort,
 		Dest: dest, Private: private, PSK: psk, Region: keys.Region, Approved: peers, Peers: activity,
 		CollectRequests: true, ExpiresAt: keys.ExpiresAt, AllowTCPDial: allowTCPDial,
+		Logf: logf, Event: func(kind, msg string) { logf("%s: %s", kind, msg) },
 	})
 	if err != nil {
+		forgetLog(logID)
 		return err
 	}
 	owner.hosts[id] = &hostedResource{server: server, peers: activity}
@@ -119,8 +149,39 @@ func stopHost(id resourceID) (any, error) {
 	finish()
 	owner.Lock()
 	defer owner.Unlock()
+	removeHost(id, host)
+	return hostSnapshot{Connected: host.peers.Snapshot()}, nil
+}
+
+func removeHost(id resourceID, host *hostedResource) {
 	if owner.hosts[id] == host {
 		delete(owner.hosts, id)
+		forgetLog(hostLogID(id))
 	}
-	return hostSnapshot{Connected: host.peers.Snapshot()}, nil
+}
+
+// stopAllHosts returns once the sessions of every game have ended. A busy game
+// needs seconds for that, so they all close at once.
+func stopAllHosts() (any, error) {
+	owner.Lock()
+	if !owner.initialized {
+		owner.Unlock()
+		return nil, errNotInitialized
+	}
+	hosts := maps.Clone(owner.hosts)
+	var closing sync.WaitGroup
+	for _, host := range hosts {
+		closing.Go(host.begin(host.server.Close))
+	}
+	owner.Unlock()
+
+	closing.Wait()
+	owner.Lock()
+	defer owner.Unlock()
+	stopped := make(map[string]hostSnapshot, len(hosts))
+	for id, host := range hosts {
+		removeHost(id, host)
+		stopped[id.ID] = hostSnapshot{Connected: host.peers.Snapshot()}
+	}
+	return stopped, nil
 }
