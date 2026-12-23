@@ -233,7 +233,9 @@ default `.minecraft/servers.dat`. For Prism, enter the full path to Prism's
 `instances` folder to sync its existing instances too. GameLink backs up an
 existing list to `servers.dat.gamelink-backup` before modifying it and skips
 files it cannot read. Turning the setting off or deleting a server removes
-the corresponding GameLink entries.
+the corresponding GameLink entries. Rename a server in GameLink, not in
+Minecraft: a renamed entry counts as your own, so GameLink adds a new one and
+leaves yours alone.
 
 Click **Join** or **Play** in GameLink, then select **Our Minecraft (GameLink)**
 under **Multiplayer**. If the stable port was busy, GameLink updates the entry
