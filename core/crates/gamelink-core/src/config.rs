@@ -607,7 +607,7 @@ fn sync_managed(dir: &Path, cfg: &mut Value, input: &Value) -> Result<Value, Str
             }
             if !adopt {
                 return Err(format!(
-                    "game {id:?} is registered under a different Panel URL or node ID. If this is the same Panel, run `gamelink-agent host refresh --adopt-origin` once on the server; it keeps invitations and approvals"
+                    "game {id:?} is registered under a different Panel URL or node ID. If this is the same Panel, run `gamelink-agent host refresh --config <host.json> --adopt-origin` once on the server; it keeps invitations and approvals"
                 ));
             }
             adopted_from.insert(current);
