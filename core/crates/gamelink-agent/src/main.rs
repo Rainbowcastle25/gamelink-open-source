@@ -302,7 +302,11 @@ impl Cli {
                 if get("config").is_empty() {
                     return Err("--config is required".into());
                 }
-                let result = host_admin::refresh(&self.dir, std::path::Path::new(get("config")))?;
+                let result = host_admin::refresh(
+                    &self.dir,
+                    std::path::Path::new(get("config")),
+                    flag("adopt-origin"),
+                )?;
                 if flag("json") {
                     println!("{result}");
                     return Ok(0);
@@ -317,6 +321,17 @@ impl Cli {
                         s(status, "gameId"),
                         s(status, "name"),
                         s(status, "state")
+                    );
+                }
+                let left: Vec<_> = rows(&result["leftBehind"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if !left.is_empty() {
+                    println!(
+                        "{}: {}\nStop sharing each one that is gone with: gamelink-agent games remove <id>",
+                        host_admin::LEFT_BEHIND,
+                        left.join(", ")
                     );
                 }
             }
@@ -343,13 +358,22 @@ impl Cli {
                     } else {
                         get("host-listen")
                     };
-                    let admin = host_admin::start(
-                        &self.dir,
-                        std::path::Path::new(get("host-config")),
-                        address,
-                    )?;
-                    log("host administration enabled on loopback; Panel discovery runs only on Refresh");
-                    Some(admin)
+                    let address = host_admin::listen_address(address)?;
+                    let config = std::path::Path::new(get("host-config"));
+                    match host_admin::start(&self.dir, config, address) {
+                        Ok(admin) => {
+                            log("host administration enabled on loopback; Panel discovery runs only on Refresh");
+                            Some(admin)
+                        }
+                        // Friends do not need it, so keep their games running.
+                        Err(error) => {
+                            log(&format!(
+                                "host administration is off, but games keep running. Fix this and restart the agent: {}",
+                                redact(&error, &[])
+                            ));
+                            None
+                        }
+                    }
                 };
                 runtime::serve(&self.dir, &stopping, flag("verbose"))?;
                 log("shut down cleanly");
@@ -485,7 +509,20 @@ fn status_json(cfg: &Value, runtime: &Value) -> Value {
     }).collect();
     json!({"agent":{"running":running,"pid":if running {runtime["pid"].clone()}else{Value::Null},"startedAt":if running {runtime["started"].clone()}else{Value::Null}},"games":games})
 }
+#[cfg(test)]
+thread_local! {
+    static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+/// Fails closed: text that cannot be checked is not shown.
+fn redact(text: &str, secrets: &[&str]) -> String {
+    pure::dispatch("security.redact", json!({"text":text,"secrets":secrets}))
+        .ok()
+        .and_then(|text| text.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "[redacted]".into())
+}
 fn log(message: &str) {
+    #[cfg(test)]
+    LOGGED.with_borrow_mut(|lines| lines.push(message.to_owned()));
     eprintln!(
         "{} {message}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
@@ -512,6 +549,36 @@ fn print_table(table: Vec<Vec<String>>) {
         }
         println!();
     }
+}
+/// The user who must be able to read the configuration, if root is about to
+/// replace files that belong to them. The service could not read root's copy,
+/// and an unreadable configuration stops every game.
+fn root_would_lock_out(euid: u32, owner: Option<u32>) -> Option<u32> {
+    owner.filter(|owner| euid == 0 && *owner != 0)
+}
+fn check_owner(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata(dir.join("agent.json"))
+        .or_else(|_| std::fs::metadata(dir))
+        .ok()
+        .map(|meta| meta.uid());
+    // SAFETY: geteuid has no arguments or memory requirements.
+    let Some(uid) = root_would_lock_out(unsafe { libc::geteuid() }, owner) else {
+        return Ok(());
+    };
+    // SAFETY: no other thread runs yet, and the name is copied at once.
+    let user = unsafe {
+        libc::getpwuid(uid)
+            .as_ref()
+            .map(|entry| std::ffi::CStr::from_ptr(entry.pw_name))
+    }
+    .and_then(|name| name.to_str().ok())
+    .map_or_else(|| format!("'#{uid}'"), str::to_owned);
+    Err(format!(
+        "{} belongs to another user, and changing it as root would stop every game. Run the same command as that user: sudo -u {user} gamelink-agent --dir {} ...",
+        dir.display(),
+        dir.display()
+    ))
 }
 fn main() {
     std::process::exit(run());
@@ -634,6 +701,26 @@ fn run() -> i32 {
         Ok(m) => m,
         Err(code) => return code,
     };
+    let dir = PathBuf::from(dir);
+    if matches!(
+        cmd.as_str(),
+        "init"
+            | "games add"
+            | "games remove"
+            | "devices approve"
+            | "devices revoke"
+            | "requests approve"
+            | "requests dismiss"
+            | "invite"
+            | "invite rotate"
+            | "host refresh"
+            | "update check"
+    ) {
+        if let Err(error) = check_owner(&dir) {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    }
     let _cli_lock = if matches!(
         cmd.as_str(),
         "serve" | "update stage" | "update install-staged" | "update install-apt"
@@ -659,11 +746,7 @@ fn run() -> i32 {
             }
         }
     };
-    match (Cli {
-        dir: PathBuf::from(dir),
-    })
-    .execute(&cmd, &m)
-    {
+    match (Cli { dir }).execute(&cmd, &m) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");
@@ -800,7 +883,7 @@ fn specs(cmd: &str) -> Vec<(&'static str, &'static str, bool)> {
  "requests dismiss"=>vec![("game","only this game",false)],
  "invite" | "invite rotate"=>vec![("game","game id (required)",false),("name","name shown in the friend's GameLink (default: the game's name)",false),("note","optional short note shown on import",false),("allow-local-relay","allow a relay on a private IP (for LAN-only test setups)",true),("expires","rotate to a new game identity that stops serving after this duration, e.g. 24h",false)],
  "serve"=>vec![("verbose","include Tailcat's own (redacted) network log output",true),("host-config","enable loopback host administration using this private settings file",false),("host-listen","loopback host administration address (default 127.0.0.1:8467)",false)],
- "host refresh"=>vec![("config","private Pterodactyl host settings file (required)",false),("json","print machine-readable JSON",true)],
+ "host refresh"=>vec![("config","private Pterodactyl host settings file (required)",false),("adopt-origin","keep registered games after changing panelUrl or nodeId for the same Panel",true),("json","print machine-readable JSON",true)],
  "host detect"=>vec![("panel-url","Panel URL (required)",false),("token-file","private Application token file (required)",false),("node-id","select a node ID",false),("out","create private host settings (must not exist)",false),("json","print machine-readable JSON",true)],
  "host check"=>vec![("config","private Pterodactyl host settings file (required)",false),("listen","literal loopback admin address (default 127.0.0.1:8467)",false),("json","print machine-readable JSON",true)], _=>vec![] }
 }
@@ -870,6 +953,16 @@ mod cli_tests {
         assert_eq!(result["games"][0]["disabled"], true);
         assert_eq!(result["games"][0]["state"], "inactive");
         assert_eq!(result["games"][0]["detail"], "no approved devices");
+    }
+
+    #[test]
+    fn root_may_only_change_its_own_configuration() {
+        assert_eq!(root_would_lock_out(0, Some(998)), Some(998));
+        assert_eq!(root_would_lock_out(0, Some(0)), None);
+        assert_eq!(root_would_lock_out(0, None), None);
+        assert_eq!(root_would_lock_out(998, Some(998)), None);
+        // Other users are stopped by the 0700 directory.
+        assert_eq!(root_would_lock_out(1000, Some(998)), None);
     }
 
     #[test]

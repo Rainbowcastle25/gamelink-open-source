@@ -222,7 +222,9 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
     unmaintained upstream (RUSTSEC-2026-0543). It has no known vulnerability,
     and `deny.toml` records it as an exception to the weekly audit.
 14. **Agent status heartbeat.** `gamelink-agent status` reports "running" for up
-    to 20 seconds after a hard kill because it reads a heartbeat file.
+    to 20 seconds after a hard kill because it reads a heartbeat file. If that
+    file cannot be written, for example on a full disk, games keep running but
+    `status` reports "not running"; the agent's log gives the reason.
 15. **Pending requests.** Each game keeps at most 32 pending keys for 24 hours
     from their first appearance. New keys are rate-limited, but anyone who
     knows the game's server public key can still fill the list with fresh keys

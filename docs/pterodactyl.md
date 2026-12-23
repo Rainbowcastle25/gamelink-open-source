@@ -111,12 +111,39 @@ gamelink-agent --dir /var/lib/gamelink-agent/config serve \
 For an existing systemd unit, add `--host-config` to its `ExecStart` when you
 deploy. This does not require another daemon. The API binds only to
 `127.0.0.1:8467`; `--host-listen` can select another literal loopback address.
+If the settings, a token file or the port cannot be used, the agent logs the
+reason and keeps serving games without this interface. Fix the problem and
+restart the agent to turn it on.
 It never discovers on startup. A CLI refresh is also available:
 
 ```sh
 gamelink-agent --dir /var/lib/gamelink-agent/config host refresh \
   --config /var/lib/gamelink-agent/host.json
 ```
+
+### Moving the Panel to a new address
+
+Games belong to the Panel address and node ID they were registered from. If you
+change `panelUrl` or `nodeId` for the same Panel, Refresh stops and asks you to
+confirm the move. Run this once on the server:
+
+```sh
+gamelink-agent --dir /var/lib/gamelink-agent/config host refresh \
+  --config /var/lib/gamelink-agent/host.json --adopt-origin
+```
+
+It moves the games that the new address lists, along with disabled games from
+the old address, and keeps their identities, invitations and approvals. The
+desktop cannot confirm a move.
+
+Refresh never changes enabled games from another Panel address or node that the
+current one does not list, because one agent may serve two Panels. If the new
+address has no server in common with the old one, for example after a rebuild
+that gave every server a new ID, Refresh does not ask about a move either. Those
+games stay shared at their old destination, which may by now belong to another
+server. Every successful Refresh reports them: the command prints their IDs, `--json` lists
+them in `leftBehind`, and the agent's log and the **Host** screen show them.
+Remove each one that is gone with `games remove <id>`.
 
 Run diagnostics before or after starting the agent:
 
@@ -169,8 +196,20 @@ read-only. It keeps its saved Panel settings when you connect a GameLink
 agent to manage games or access.
 
 Suspended, missing, and newly unmapped servers are disabled on the next
-successful Refresh, retaining their keys for later recovery. Failures preserve
-the previous configuration and last good status timestamp. Changes made in
+successful Refresh, retaining their keys for later recovery. A server that
+comes back keeps its invitations and approvals. Up to 32 games can be enabled
+at once; disabled ones do not count. For servers that are no longer in the
+Panel or no longer mapped, the agent keeps the 64 most recently disabled
+identities for each Panel address and node, with no time limit. A Refresh that
+goes past 64 permanently deletes the longest-disabled ones, with their keys
+and approvals, and logs their IDs. It never deletes a game that is enabled,
+suspended in the Panel, added by hand, or registered from another Panel or
+node.
+
+Failures preserve the previous configuration and last good status timestamp.
+The agent logs the reason, and `POST /v1/host/refresh` returns it with HTTP 502
+as `{"error":"Refresh failed: <reason>. Previous registrations were kept."}`.
+Changes made in
 Pterodactyl between refreshes are intentionally not synchronized. To revoke
 access immediately between refreshes, use the existing local device-revocation
 commands or stop the agent. Rotating the host admin token requires restarting

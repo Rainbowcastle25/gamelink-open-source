@@ -6,8 +6,8 @@ checkout. Never regenerate expected behavior against the Rust-backed adapters.
 
 The addresses, keys and secret strings are synthetic test inputs, generated only
 for this file and never used to authenticate any real service. No private node
-key is retained. Fixtures cover display Unicode, error quoting, IP parsing,
+key is retained. Fixtures cover error quoting, IP parsing,
 relay policy, invitation encoding/decoding, game metadata, public-key formats,
 and redaction. Rust's pure module tests and Go's public adapter tests both read
-this exact JSON. The checked-in Go Unicode tables preserve Go 1.26's Unicode
-17.0.0 display semantics independently of Rust's Unicode version.
+this exact JSON. The display-name cases were removed when the Rust rules stopped
+copying Go's `unicode.IsPrint`; `pure.rs` now tests them directly.

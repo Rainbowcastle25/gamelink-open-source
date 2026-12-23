@@ -944,12 +944,27 @@ fn installer_lock(paths: &Paths) -> Result<File> {
     Ok(run)
 }
 
+/// Why the running program may not install a manual update.
+enum HelperError {
+    /// The wrong program was started, so a staged request is still good.
+    NotHelper(String),
+    /// The installed agent was replaced without relinking the helper. The path
+    /// unit would start the same helper again, so the request cannot succeed.
+    Outdated(String),
+}
+
+impl From<String> for HelperError {
+    fn from(reason: String) -> Self {
+        Self::NotHelper(reason)
+    }
+}
+
 fn install<S, V>(
     paths: &Paths,
     staged_owner: u32,
     installed_version: &str,
     service: &Service<S, V>,
-    verify_helper: impl FnOnce() -> Result<()>,
+    verify_helper: impl FnOnce() -> std::result::Result<(), HelperError>,
     checkpoint: impl Fn(Checkpoint),
 ) -> Result<()>
 where
@@ -958,13 +973,19 @@ where
 {
     let staging_lock = paths.update_dir()?;
     let _run = installer_lock(paths)?;
-    verify_helper()?;
+    let helper = match verify_helper() {
+        Ok(()) => Ok(()),
+        Err(HelperError::Outdated(reason)) => Err(reason),
+        Err(HelperError::NotHelper(reason)) => return Err(reason),
+    };
 
     if let Some(transaction) = paths.transaction(PENDING)? {
+        helper?;
         return service.recover(paths, staged_owner, transaction, &checkpoint);
     }
     paths.staging_dir(staged_owner)?;
     if !present(&paths.marker())? {
+        helper?;
         return Err("no staged agent update request".into());
     }
     if present(&paths.backup())? {
@@ -984,6 +1005,9 @@ where
         // Claim first so a busy staging process or malformed request cannot
         // leave the unprivileged trigger in place.
         claim_request(paths, staged_owner)?;
+        // Refuse only now: a request left in place would restart the path unit
+        // until systemd gives up on it, and nobody would see the reason.
+        helper?;
         read_file(&paths.update.join(CLAIMED_REQUEST), 0, staged_owner)
             .map_err(|error| format!("invalid staged update request: {error}"))?;
         // The path unit can wake before the staging process releases its lock.
@@ -1137,7 +1161,7 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
     (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
-fn verify_running_helper(paths: &Paths) -> Result<()> {
+fn verify_running_helper(paths: &Paths) -> std::result::Result<(), HelperError> {
     let parent = fs::symlink_metadata(paths.bin_dir()).map_err(|error| error.to_string())?;
     let helper = fs::symlink_metadata(paths.helper()).map_err(|error| error.to_string())?;
     let running = fs::metadata("/proc/self/exe").map_err(|error| error.to_string())?;
@@ -1149,13 +1173,19 @@ fn verify_running_helper(paths: &Paths) -> Result<()> {
         || helper.mode() & 0o7777 != 0o755
         || !same_file(&helper, &running)
     {
-        return Err("install-staged must run from the root-owned update helper".into());
+        return Err(HelperError::NotHelper(
+            "install-staged must run from the root-owned update helper".into(),
+        ));
     }
     if !present(&paths.update.join(PENDING))? {
         let installed =
             fs::symlink_metadata(&paths.installed).map_err(|error| error.to_string())?;
         if !same_file(&helper, &installed) {
-            return Err("relink the update helper to the current installed agent".into());
+            return Err(HelperError::Outdated(format!(
+                "the update helper does not match the installed agent; on the server, run: sudo ln -f {} {}",
+                paths.installed.display(),
+                paths.helper().display()
+            )));
         }
     }
     Ok(())

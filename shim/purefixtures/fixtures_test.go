@@ -46,8 +46,6 @@ func TestOriginalGoFixtures(t *testing.T) {
 				err = security.ValidateSlug(s("text"))
 			case "security.hostname":
 				err = security.ValidateHostname(s("text"))
-			case "security.display":
-				err = security.ValidateDisplayText(s("field"), s("text"), n("maxRunes"), b("required"))
 			case "security.destination":
 				p, e := security.ParseDestination(s("text"))
 				value = p.String()

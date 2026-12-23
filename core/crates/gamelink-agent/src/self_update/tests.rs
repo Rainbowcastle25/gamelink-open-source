@@ -276,6 +276,93 @@ fn publishing_a_request_requires_a_staging_directory_sync() {
 }
 
 #[test]
+fn starting_the_installer_from_the_wrong_program_keeps_the_request() {
+    // Beside the test program, so that it can be hard-linked as the helper.
+    let program = std::env::current_exe().unwrap();
+    let dir = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
+    let paths = sandbox(dir.path());
+    fs::copy(&program, paths.helper()).unwrap();
+    for path in [paths.bin_dir(), paths.helper().as_path()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    publish_request(&paths).unwrap();
+    let run = || {
+        install(
+            &paths,
+            effective_uid(),
+            VERSION,
+            &no_service(),
+            || verify_running_helper(&paths),
+            |_| {},
+        )
+        .unwrap_err()
+    };
+    // This test program is not the helper file, even with the same contents.
+    assert!(run().contains("must run from the root-owned update helper"));
+    assert!(paths.marker().exists());
+    assert!(paths.transaction(PENDING).unwrap().is_none());
+    assert!(paths.transaction(INSTALL_STATUS).unwrap().is_none());
+
+    // Started as the helper, but the installed agent is a different file.
+    fs::remove_file(paths.helper()).unwrap();
+    fs::hard_link(&program, paths.helper()).unwrap();
+    fs::set_permissions(paths.helper(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(run().contains("sudo ln -f"));
+    assert_retired(&paths);
+}
+
+#[test]
+fn a_refused_helper_fails_the_attempt_and_retires_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox(dir.path());
+    let owner = effective_uid();
+    let stage = Stage::acquire(paths.clone(), now_seconds()).unwrap();
+    let attempt_id = stage.attempt_id().to_owned();
+    publish_request(&paths).unwrap();
+    drop(stage);
+    let refuse = || {
+        install(
+            &paths,
+            owner,
+            VERSION,
+            &no_service(),
+            || Err(HelperError::Outdated("relink the update helper".into())),
+            |_| {},
+        )
+        .unwrap_err()
+    };
+    assert_eq!(refuse(), "relink the update helper");
+    // Nothing is left for the path unit to start the helper with again.
+    assert_retired(&paths);
+    let status = paths.status(owner);
+    assert_eq!(status.state, Phase::Failed);
+    assert_eq!(status.reason.as_deref(), Some("relink the update helper"));
+    assert_eq!(status.attempt_id.as_deref(), Some(attempt_id.as_str()));
+    assert_eq!(fs::read(&paths.installed).unwrap(), OLD);
+    // Without a request there is no attempt to record.
+    assert_eq!(refuse(), "relink the update helper");
+    assert_eq!(paths.status(owner).attempt_id, Some(attempt_id));
+
+    // An interrupted installation still needs the trusted helper to recover.
+    let mut transaction = Transaction {
+        phase: InstallPhase::Swapped,
+        attempt: 2,
+        attempt_id: None,
+        updated_at: 0,
+        version: None,
+        reason: None,
+    };
+    transaction
+        .save(&paths, InstallPhase::Swapped, &|_| {})
+        .unwrap();
+    refuse();
+    assert_eq!(
+        paths.transaction(PENDING).unwrap().unwrap().phase,
+        InstallPhase::Swapped
+    );
+}
+
+#[test]
 fn an_unrecorded_backup_never_triggers_a_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let paths = sandbox(dir.path());

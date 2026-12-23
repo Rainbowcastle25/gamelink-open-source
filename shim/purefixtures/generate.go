@@ -16,7 +16,6 @@ import (
 	"os"
 	"strings"
 	"tailscale.com/tailcfg"
-	"unicode"
 )
 
 type fixture struct {
@@ -50,11 +49,6 @@ func main() {
 	}
 	for _, s := range []string{"derp.example.com", "", "a b", "-bad.com", "a.", "127.0.0.1", strings.Repeat("a", 64), strings.Repeat("a", 65), "x\n", "é"} {
 		add("security.hostname", map[string]any{"text": s}, nil, security.ValidateHostname(s))
-	}
-	for _, s := range []string{"", "  ", "ok name", "tab\there", "x\u202ey", strings.Repeat("é", 11), "\u00a0hi\u0085", "a\u00a0b", "a\u200bb", "😀", "a\u2069b", "\ufeff", "\u034f", "\ue000", "\u0378"} {
-		for _, required := range []bool{false, true} {
-			add("security.display", map[string]any{"field": "name", "text": s, "maxRunes": 10, "required": required}, nil, security.ValidateDisplayText("name", s, 10, required))
-		}
 	}
 	for _, s := range []string{"", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:99999", "example.com:80", "0.0.0.0:80", "[::]:80", "224.0.0.1:80", "127.0.0.1:abc", "127.0.0.1:80x", " localhost:+80 ", "[::ffff:127.0.0.1]:80", "[fe80::1%eth0]:80", "[127.0.0.1]:80", "127.0.0.1:00080", ":80", "[::1]x:80", "[::1]:80:90", "127.0.0.1:+9223372036854775808", "[::1%]:80", "127.0.0.1:+", "[::1]:-80", "[fe80::1%zone space]:80"} {
 		v, e := security.ParseDestination(s)
@@ -137,29 +131,5 @@ func main() {
 	b, _ := json.MarshalIndent(cases, "", "  ")
 	if e := os.WriteFile("core/fixtures/pure.json", b, 0644); e != nil {
 		panic(e)
-	}
-	f, e := os.Create("core/crates/gamelink-core/src/go_unicode.rs")
-	if e != nil {
-		panic(e)
-	}
-	defer f.Close()
-	fmt.Fprintf(f, "// Generated from Go unicode %s by internal/purefixtures/generate.go.\n// Preserve the original Go validator's Unicode semantics.\n", unicode.Version)
-	for _, t := range []struct {
-		name string
-		fn   func(rune) bool
-	}{{"PRINT", unicode.IsPrint}, {"SPACE", unicode.IsSpace}, {"CONTROL", unicode.IsControl}} {
-		fmt.Fprintf(f, "pub const %s: &[(u32,u32)] = &[\n", t.name)
-		start := -1
-		for r := 0; r <= unicode.MaxRune+1; r++ {
-			yes := r <= unicode.MaxRune && t.fn(rune(r))
-			if yes && start < 0 {
-				start = r
-			}
-			if !yes && start >= 0 {
-				fmt.Fprintf(f, "(%d,%d),\n", start, r-1)
-				start = -1
-			}
-		}
-		fmt.Fprintln(f, "];")
 	}
 }

@@ -430,6 +430,77 @@ fn frozen_go_admin_output() {
     }
 }
 
+struct Child(std::process::Child);
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn games_are_served_without_a_usable_host_administration_api() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    ok(dir.path(), &["init"]);
+    let host = dir.path().join("host.json");
+    let private = |name: &str, data: &str| {
+        gamelink_core::storage::write_atomic(&dir.path().join(name), data.as_bytes()).unwrap()
+    };
+    private("admin.token", &"x".repeat(40));
+    private("app.token", "test-panel-token");
+    let settings = |client: &str| {
+        json!({"adminTokenFile":"admin.token","applicationTokenFile":"app.token","clientTokenFile":client})
+            .to_string()
+    };
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    for (client, reason) in [("missing.token", "clientTokenFile"), ("", "--host-listen")] {
+        private("host.json", &settings(client));
+        let log = dir.path().join("log");
+        let mut child = Child(
+            Command::new(env!("CARGO_BIN_EXE_gamelink-agent"))
+                .arg("--dir")
+                .arg(dir.path())
+                .args(["serve", "--host-listen", &address, "--host-config"])
+                .arg(&host)
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dir.path().join("runtime.json").is_file() {
+            assert!(Instant::now() < deadline, "serve did not initialize");
+            assert!(child.0.try_wait().unwrap().is_none(), "serve exited early");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log.contains("host administration is off") && log.contains(reason),
+            "{log}"
+        );
+        drop(child);
+        std::fs::remove_file(dir.path().join("runtime.json")).unwrap();
+    }
+    // An address that is not loopback is a mistake in the command itself.
+    let out = run(
+        dir.path(),
+        &[
+            "serve",
+            "--host-config",
+            host.to_str().unwrap(),
+            "--host-listen",
+            "0.0.0.0:8467",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(!dir.path().join("runtime.json").exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn serve_shutdown_when_signal_lands_on_a_runtime_thread() {
@@ -439,13 +510,6 @@ fn serve_shutdown_when_signal_lands_on_a_runtime_thread() {
     };
     let dir = tempfile::tempdir().unwrap();
     ok(dir.path(), &["init"]);
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let mut child = Child(
         Command::new(env!("CARGO_BIN_EXE_gamelink-agent"))
             .arg("--dir")

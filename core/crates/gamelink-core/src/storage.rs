@@ -30,7 +30,26 @@ pub fn ensure_dir(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("create directory {}: {e}", path.display()))
 }
 
+/// Replaces a file that must survive a power cut, such as a revocation.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    replace(path, data, true)
+}
+/// Replaces a file that means nothing after a restart, without waiting for the
+/// disk. Readers still never see a partial file.
+pub fn write_volatile(path: &Path, data: &[u8]) -> Result<(), String> {
+    replace(path, data, false)
+}
+
+// The new content is already in place, and callers treat an error as "nothing
+// was saved", so a filesystem that cannot sync a directory is not an error.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    #[cfg(test)]
+    tests::SYNCED_DIRS.with_borrow_mut(|dirs| dirs.push(dir.to_owned()));
+    let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
+}
+
+fn replace(path: &Path, data: &[u8], durable: bool) -> Result<(), String> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -49,11 +68,18 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     tmp.write_all(data)
         .map_err(|e| format!("write temp file: {e}"))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("sync temp file: {e}"))?;
+    if durable {
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("sync temp file: {e}"))?;
+    }
     tmp.persist(path)
         .map_err(|e| format!("replace {}: {}", path.display(), e.error))?;
+    // Without this a power cut can bring the previous file back.
+    #[cfg(unix)]
+    if durable {
+        sync_dir(dir);
+    }
     Ok(())
 }
 
@@ -204,6 +230,26 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    thread_local! {
+        pub(super) static SYNCED_DIRS: std::cell::RefCell<Vec<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_durable_writes_sync_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        write_volatile(&path, b"status").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"status");
+        assert!(SYNCED_DIRS.take().is_empty());
+        write_atomic(&path, b"config").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"config");
+        assert_eq!(SYNCED_DIRS.take(), [dir.path()]);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     fn call(method: &str, input: Value) -> Result<Value, String> {
         dispatch(method, input)

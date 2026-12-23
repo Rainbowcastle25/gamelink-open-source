@@ -1,8 +1,8 @@
 //! Opt-in administration inside the existing node agent. Panel requests are
 //! exclusively user-triggered; the socket sleeps in accept between requests.
 use crate::{
-    bridge, config, invitations, json, now, pterodactyl, pure, requests, rows, s, self_update, Cli,
-    Result, VERSION,
+    bridge, config, invitations, json, now, pterodactyl, pure, redact, requests, rows, s,
+    self_update, Cli, Result, VERSION,
 };
 use gamelink_core::{
     requests::{server_fingerprint, Scope},
@@ -20,12 +20,13 @@ use std::{
         Arc,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) fn private_file(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let file = fs::File::open(path)
-        .map_err(|_| "could not open private host configuration or credential file")?;
+    let file = fs::File::open(path).map_err(|e| {
+        format!("could not open private host configuration or credential file: {e}")
+    })?;
     let meta = file
         .metadata()
         .map_err(|_| "could not inspect private host file")?;
@@ -52,9 +53,10 @@ pub(crate) fn private_file(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 pub(crate) fn load(path: &Path) -> Result<(Value, String)> {
-    let mut cfg: Value = serde_json::from_slice(&private_file(path, 65536)?)
-        .map_err(|_| "invalid host configuration JSON")?;
-    let read_token = |name: &str| -> Result<String> {
+    let settings = private_file(path, 65536).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut cfg: Value =
+        serde_json::from_slice(&settings).map_err(|_| "invalid host configuration JSON")?;
+    let token_file = |name: &str| -> Result<String> {
         if name.is_empty() {
             return Err("missing host credential file".into());
         }
@@ -72,15 +74,19 @@ pub(crate) fn load(path: &Path) -> Result<(Value, String)> {
         }
         Ok(token.to_owned())
     };
-    let admin = read_token(s(&cfg, "adminTokenFile"))?;
+    // Name the setting to fix, never the contents of a file.
+    let read_token = |cfg: &Value, setting: &str| {
+        token_file(s(cfg, setting)).map_err(|e| format!("{setting}: {e}"))
+    };
+    let admin = read_token(&cfg, "adminTokenFile")?;
     if admin.len() < 32 {
         return Err("host admin token must have at least 32 characters".into());
     }
-    cfg["applicationToken"] = json!(read_token(s(&cfg, "applicationTokenFile"))?);
+    cfg["applicationToken"] = json!(read_token(&cfg, "applicationTokenFile")?);
     cfg["clientToken"] = if s(&cfg, "clientTokenFile").is_empty() {
         json!("")
     } else {
-        json!(read_token(s(&cfg, "clientTokenFile"))?)
+        json!(read_token(&cfg, "clientTokenFile")?)
     };
     if admin == s(&cfg, "applicationToken") || admin == s(&cfg, "clientToken") {
         return Err("host admin token must differ from Panel credentials".into());
@@ -88,7 +94,7 @@ pub(crate) fn load(path: &Path) -> Result<(Value, String)> {
     Ok((cfg, admin))
 }
 
-pub fn refresh(dir: &Path, path: &Path) -> Result<Value> {
+pub fn refresh(dir: &Path, path: &Path, adopt_origin: bool) -> Result<Value> {
     let (settings, _) = load(path)?;
     let cfg = config::dispatch("config.agent_load", json!({"path":dir.join("agent.json")}))?;
     let mut region = Value::Null;
@@ -115,6 +121,7 @@ pub fn refresh(dir: &Path, path: &Path) -> Result<Value> {
         &bridge::call,
         &|| bridge::call(json!({"method":"generate"})),
         &region,
+        adopt_origin,
     )
 }
 
@@ -132,16 +139,19 @@ impl Drop for Admin {
         }
     }
 }
-pub fn start(dir: &Path, path: &Path, address: &str) -> Result<Admin> {
+pub fn listen_address(address: &str) -> Result<SocketAddr> {
     let address: SocketAddr = address
         .parse()
         .map_err(|_| "host administration requires a literal loopback address")?;
     if !address.ip().is_loopback() {
         return Err("host administration must bind to loopback; use an authenticated local forwarding session for remote access".into());
     }
+    Ok(address)
+}
+pub fn start(dir: &Path, path: &Path, address: SocketAddr) -> Result<Admin> {
     let (_, token) = load(path)?;
-    let listener =
-        TcpListener::bind(address).map_err(|_| "could not bind host administration port")?;
+    let listener = TcpListener::bind(address)
+        .map_err(|e| format!("could not listen on {address} (--host-listen): {e}"))?;
     let address = listener
         .local_addr()
         .map_err(|_| "could not inspect host listener")?;
@@ -162,9 +172,12 @@ pub fn start(dir: &Path, path: &Path, address: &str) -> Result<Admin> {
                 break;
             }
             if let Ok(mut stream) = connection {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                let response = read_request(&mut stream).and_then(|request| state.handle(request));
+                let request = read_request(Timed {
+                    stream: &stream,
+                    deadline: Instant::now() + REQUEST_TIME,
+                });
+                let response = request.and_then(|request| state.handle(request));
                 let (code, value) =
                     response.unwrap_or_else(|(code, message)| (code, json!({"error":message})));
                 let _ = respond(&mut stream, code, &value);
@@ -192,7 +205,24 @@ struct Request {
     origin: bool,
     body: Vec<u8>,
 }
-fn read_request(stream: &mut TcpStream) -> ApiResult<Request> {
+/// Limits a whole request, so a client that trickles bytes cannot hold the
+/// single worker, and with it the agent's shutdown.
+const REQUEST_TIME: Duration = Duration::from_secs(5);
+struct Timed<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+fn read_request(stream: impl Read) -> ApiResult<Request> {
     let invalid = || (400, "Invalid host request".to_owned());
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
@@ -278,6 +308,8 @@ fn game_fingerprint(keys: &Value) -> Result<String> {
     ))
 }
 
+pub const LEFT_BEHIND: &str =
+    "Still shared, but registered from another Panel URL or node ID, so this Refresh did not check them";
 const UNKNOWN_GAME: &str = "unknown or disabled managed game";
 const CHANGED_GAME: &str = "the selected game identity has changed";
 const NOT_PENDING: &str = "request is no longer pending for that device and game";
@@ -349,9 +381,9 @@ impl Host {
                 return request_update(&request.body, self_update::queue)
             }
             ("POST", "/v1/host/refresh") => {
-                let result=refresh(&self.dir,&self.path).map_err(|_|(502,"Refresh failed; check host settings and Panel connectivity. Previous registrations were retained.".into()))?;
-                self.statuses = result["statuses"].clone();
-                self.checked_at = now();
+                let result = refresh(&self.dir, &self.path, false)
+                    .map_err(|error| (502, self.refresh_error(&error)))?;
+                self.refreshed(&result);
             }
             (
                 "POST",
@@ -394,6 +426,30 @@ impl Host {
         self.snapshot()
             .map(|value| (200, value))
             .map_err(|_| (500, "Could not read host registrations".into()))
+    }
+    fn refreshed(&mut self, result: &Value) {
+        self.statuses = result["statuses"].clone();
+        self.checked_at = now();
+        let left = rows(&result["leftBehind"]);
+        if left.is_empty() {
+            return;
+        }
+        crate::log(&format!("{LEFT_BEHIND}: {}", json!(left)));
+        // The Host screen shows this next to the game.
+        if let Some(statuses) = self.statuses.as_array_mut() {
+            statuses.extend(left.iter().map(|id| {
+                json!({"gameId":id,"state":"unknown",
+                    "detail":"Registered from another Panel URL or node ID; not checked by Refresh"})
+            }));
+        }
+    }
+    // The causes are already free of URLs and credentials; redact them anyway,
+    // because this text reaches the journal and the desktop.
+    fn refresh_error(&self, error: &str) -> String {
+        let cause = redact(error, &[&self.token]);
+        crate::log(&format!("Refresh failed: {cause}"));
+        let cause: String = cause.chars().take(500).collect();
+        format!("Refresh failed: {cause}. Previous registrations were kept.")
     }
     fn cli(&self) -> Cli {
         Cli {
@@ -567,8 +623,42 @@ mod tests {
             .handle(request("POST", "/v1/host/refresh", &token))
             .unwrap_err();
         assert_eq!(error.0, 502);
+        assert!(error.1.starts_with("Refresh failed: "), "{}", error.1);
+        assert!(
+            error.1.contains("missing-host.json: could not open"),
+            "{}",
+            error.1
+        );
         assert!(!error.1.contains(&token));
+        let echoed = host.refresh_error(&format!("bad token {token}"));
+        assert!(!echoed.contains(&token), "{echoed}");
         assert_eq!(host.checked_at, "");
+    }
+    #[test]
+    fn games_left_at_another_panel_address_are_logged_and_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        storage::write_atomic(
+            &dir.path().join("agent.json"),
+            json!({"version":1,"games":[{"id":"old","name":"Old","origin":"old-panel"}]})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut host = Host {
+            dir: dir.path().to_owned(),
+            path: dir.path().join("host.json"),
+            token: String::new(),
+            checked_at: String::new(),
+            statuses: json!([]),
+        };
+        crate::LOGGED.take();
+        host.refreshed(&json!({"statuses":[],"leftBehind":["old"]}));
+        let logged = crate::LOGGED.take();
+        assert!(logged[0].starts_with(LEFT_BEHIND) && logged[0].contains("old"));
+        let detail = host.snapshot().unwrap()["games"][0]["detail"].clone();
+        assert!(detail.as_str().unwrap().contains("another Panel URL"));
+        host.refreshed(&json!({"statuses":[],"leftBehind":[]}));
+        assert!(crate::LOGGED.take().is_empty());
     }
     #[test]
     fn update_requires_bearer_and_rejects_browser_origins_and_extra_parameters() {
@@ -631,6 +721,95 @@ mod tests {
         );
     }
     #[test]
+    fn a_trickling_client_cannot_block_the_api_or_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = "x".repeat(40);
+        let cfg = dir.path().join("host.json");
+        storage::write_atomic(&dir.path().join("app.token"), b"test-panel-token").unwrap();
+        storage::write_atomic(&dir.path().join("admin.token"), admin.as_bytes()).unwrap();
+        storage::write_atomic(
+            &cfg,
+            br#"{"applicationTokenFile":"app.token","adminTokenFile":"admin.token"}"#,
+        )
+        .unwrap();
+        let api = start(dir.path(), &cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = api.address;
+        let trickle = |started: std::sync::mpsc::Sender<()>| {
+            std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(address).unwrap();
+                stream.write_all(b"GET ").unwrap();
+                started.send(()).unwrap();
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let (started, wait) = std::sync::mpsc::channel();
+        let first = trickle(started.clone());
+        wait.recv().unwrap();
+        let begun = Instant::now();
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(7)))
+            .unwrap();
+        // An unknown path shows the request was read and authenticated.
+        write!(
+            stream,
+            "GET /nothing HTTP/1.1\r\nAuthorization: Bearer {admin}\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
+        assert!(begun.elapsed() < Duration::from_secs(7));
+
+        let second = trickle(started);
+        wait.recv().unwrap();
+        let begun = Instant::now();
+        drop(api);
+        assert!(begun.elapsed() < Duration::from_secs(7));
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+    #[test]
+    fn load_errors_name_the_setting_and_never_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("host.json");
+        let admin = "x".repeat(40);
+        storage::write_atomic(&dir.path().join("app.token"), b"test-panel-token").unwrap();
+        storage::write_atomic(&dir.path().join("admin.token"), admin.as_bytes()).unwrap();
+        storage::write_atomic(&dir.path().join("bad.token"), b"two words").unwrap();
+        for (settings, setting) in [
+            (
+                json!({"applicationTokenFile":"app.token"}),
+                "adminTokenFile: ",
+            ),
+            (
+                json!({"adminTokenFile":"admin.token"}),
+                "applicationTokenFile: ",
+            ),
+            (
+                json!({"adminTokenFile":"admin.token","applicationTokenFile":"app.token","clientTokenFile":"gone"}),
+                "clientTokenFile: ",
+            ),
+            (
+                json!({"adminTokenFile":"admin.token","applicationTokenFile":"bad.token"}),
+                "applicationTokenFile: ",
+            ),
+        ] {
+            storage::write_atomic(&cfg, settings.to_string().as_bytes()).unwrap();
+            let error = load(&cfg).unwrap_err();
+            assert!(error.starts_with(setting), "{error}");
+            assert!(
+                !error.contains("two words") && !error.contains(&admin),
+                "{error}"
+            );
+        }
+    }
+    #[test]
     fn configuration_files_are_private_and_admin_binds_loopback() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("host.json");
@@ -648,7 +827,7 @@ mod tests {
             "localhost:8467",
             "[::]:8467",
         ] {
-            assert!(start(dir.path(), &cfg, address).is_err());
+            assert!(listen_address(address).is_err());
         }
         #[cfg(unix)]
         {
