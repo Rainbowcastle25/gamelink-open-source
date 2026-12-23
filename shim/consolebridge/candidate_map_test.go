@@ -28,7 +28,7 @@ func TestMapCandidatesTrickleAndMultiInterface(t *testing.T) {
 }
 
 func TestReassemblyExpiresWithoutFurtherTraffic(t *testing.T) {
-	parts, _ := Fragment(1, 1, make([]byte, 4000))
+	parts := fragments(1, 1, make([]byte, 4000))
 	r := new(Reassembler)
 	now := time.Now()
 	_, _, _ = r.Add(parts[0], now)

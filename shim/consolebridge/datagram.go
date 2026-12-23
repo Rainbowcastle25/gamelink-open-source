@@ -4,6 +4,7 @@ package consolebridge
 import (
 	"encoding/binary"
 	"errors"
+	"iter"
 	"sync"
 	"time"
 )
@@ -14,37 +15,38 @@ const (
 	headerSize       = 24
 	fragmentSize     = MaxPacket - headerSize
 	maxAssemblies    = 64
-	assemblyLifetime = 5 * time.Second
+	assemblyLifetime = time.Second // later fragments of live media are useless
 )
 
 var ErrInvalidFragment = errors.New("invalid console bridge datagram fragment")
 
-// Fragment divides a datagram into bounded Tailcat packets. IDs must be
-// unique within a session for at least the reassembly lifetime.
-func Fragment(session, sequence uint64, data []byte) ([][]byte, error) {
-	if session == 0 || sequence == 0 || len(data) == 0 || len(data) > MaxDatagram {
-		return nil, ErrInvalidFragment
-	}
-	count := (len(data) + fragmentSize - 1) / fragmentSize
-	out := make([][]byte, 0, count)
-	for i := 0; i < count; i++ {
-		start := i * fragmentSize
-		end := start + fragmentSize
-		if end > len(data) {
-			end = len(data)
+// packetCount returns how many Tailcat packets carry size bytes.
+func packetCount(size int) int { return (size + fragmentSize - 1) / fragmentSize }
+
+// Fragment divides a datagram into bounded Tailcat packets, or none if it
+// cannot be sent. Each packet is built in buf and valid until the next one.
+// IDs must be unique within a session for at least the reassembly lifetime.
+func Fragment(buf *[MaxPacket]byte, session, sequence uint64, data []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		if session == 0 || sequence == 0 || len(data) == 0 || len(data) > MaxDatagram {
+			return
 		}
-		p := make([]byte, headerSize+end-start)
-		copy(p[:2], "GB")
-		p[2] = 1
-		p[3] = byte(i)
-		p[4] = byte(count)
-		binary.BigEndian.PutUint16(p[6:8], uint16(len(data)))
-		binary.BigEndian.PutUint64(p[8:16], session)
-		binary.BigEndian.PutUint64(p[16:24], sequence)
-		copy(p[headerSize:], data[start:end])
-		out = append(out, p)
+		copy(buf[:2], "GB")
+		buf[2] = 1
+		buf[4] = byte(packetCount(len(data)))
+		buf[5] = 0
+		binary.BigEndian.PutUint16(buf[6:8], uint16(len(data)))
+		binary.BigEndian.PutUint64(buf[8:16], session)
+		binary.BigEndian.PutUint64(buf[16:24], sequence)
+		for i := byte(0); len(data) > 0; i++ {
+			buf[3] = i
+			n := copy(buf[headerSize:], data)
+			data = data[n:]
+			if !yield(buf[:headerSize+n]) {
+				return
+			}
+		}
 	}
-	return out, nil
 }
 
 type assemblyKey struct{ session, sequence uint64 }
@@ -84,14 +86,16 @@ func (r *Reassembler) DropSession(session uint64) {
 }
 
 // Add accepts one packet. A nil payload with no error means more fragments
-// are needed. Malformed, conflicting, or excess fragments are rejected.
+// are needed. Malformed or conflicting fragments are rejected. A datagram that
+// fits in one packet is returned as part of p, without a copy. When too many
+// are incomplete, the oldest makes room.
 func (r *Reassembler) Add(p []byte, now time.Time) (uint64, []byte, error) {
 	if len(p) < headerSize || len(p) > MaxPacket || string(p[:2]) != "GB" || p[2] != 1 || p[5] != 0 {
 		return 0, nil, ErrInvalidFragment
 	}
 	idx, count, size := int(p[3]), int(p[4]), int(binary.BigEndian.Uint16(p[6:8]))
 	session, seq := binary.BigEndian.Uint64(p[8:16]), binary.BigEndian.Uint64(p[16:24])
-	if session == 0 || seq == 0 || size == 0 || size > MaxDatagram || count != (size+fragmentSize-1)/fragmentSize || idx >= count {
+	if session == 0 || seq == 0 || size == 0 || size > MaxDatagram || count != packetCount(size) || idx >= count {
 		return 0, nil, ErrInvalidFragment
 	}
 	want := fragmentSize
@@ -100,6 +104,9 @@ func (r *Reassembler) Add(p []byte, now time.Time) (uint64, []byte, error) {
 	}
 	if len(p)-headerSize != want {
 		return 0, nil, ErrInvalidFragment
+	}
+	if count == 1 {
+		return session, p[headerSize:], nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -115,7 +122,7 @@ func (r *Reassembler) Add(p []byte, now time.Time) (uint64, []byte, error) {
 	a := r.pending[k]
 	if a == nil {
 		if len(r.pending) >= maxAssemblies {
-			return 0, nil, ErrInvalidFragment
+			r.dropOldest()
 		}
 		a = &assembly{created: now, size: size, count: count, parts: make([][]byte, count)}
 		r.pending[k] = a
@@ -135,4 +142,16 @@ func (r *Reassembler) Add(p []byte, now time.Time) (uint64, []byte, error) {
 	}
 	delete(r.pending, k)
 	return session, out, nil
+}
+
+// dropOldest is called with the lock held.
+func (r *Reassembler) dropOldest() {
+	var oldest assemblyKey
+	var created time.Time
+	for k, a := range r.pending {
+		if created.IsZero() || a.created.Before(created) {
+			oldest, created = k, a.created
+		}
+	}
+	delete(r.pending, oldest)
 }
