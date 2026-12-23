@@ -148,9 +148,15 @@ and explicitly releases each completed probe. A stop cancels and joins an
 outstanding start, closes its returned tunnel, then removes its mailbox slot;
 a stale stop cannot touch another generation. No application mutex is needed
 by Go callbacks. Replacement starts occur only after the old resource closes.
-A 15-second frontend poll remains for counters and missed events. The legacy
+A 15-second frontend poll remains for counters and missed events. The
 five-second tunnel health check and reconnect behavior remain in the Go
-network runtime. Sample servers use only Rust timers and never open sockets.
+network runtime. Every game session lives inside one Tailcat client. After two
+missed checks the runtime gives that client up to 30 seconds to recover while a
+session is open, so a short network drop does not end the game. If it stays
+silent, or nothing is open, the runtime closes it and connects a new one. Two
+clients never run with the same device key for one tunnel. Disconnecting waits
+up to a second for open connections to end on the host.
+Sample servers use only Rust timers and never open sockets.
 
 The desktop host stores games in a private `hosting` directory under the app
 data directory. It uses the core agent config mutations and supervisor reducer

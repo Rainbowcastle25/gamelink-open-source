@@ -178,6 +178,13 @@ func (c *Client) Close() {
 	c.mu.Unlock()
 	c.wg.Wait()
 }
+
+// Active returns the number of open signaling and media streams.
+func (c *Client) Active() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.streams)
+}
 func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case c.slots <- struct{}{}:

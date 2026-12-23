@@ -10,12 +10,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/tailscale/tailcat"
+	"tailscale.com/envknob"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 )
@@ -69,6 +71,22 @@ func orDiscard(l logger.Logf) logger.Logf {
 		return discardLogf
 	}
 	return l
+}
+
+// EnableKeepalive makes a host notice within about two minutes that the device
+// behind a quiet connection went to sleep or crashed. Netstack's default is
+// over two hours, during which the game keeps a ghost player. While data is
+// waiting to be acknowledged, TCP's retransmission limit applies instead. Call
+// it once, before starting a server.
+func EnableKeepalive() {
+	for name, value := range map[string]string{
+		"TS_NETSTACK_KEEPALIVE_IDLE":     "30s",
+		"TS_NETSTACK_KEEPALIVE_INTERVAL": "10s",
+	} {
+		if os.Getenv(name) == "" {
+			envknob.Setenv(name, value)
+		}
+	}
 }
 
 // connSet tracks live connections so they can all be torn down at once.

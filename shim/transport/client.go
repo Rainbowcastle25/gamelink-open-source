@@ -107,6 +107,11 @@ type TunnelOptions struct {
 const (
 	maxLocalConns = 256
 	maxUDPFlows   = 64
+
+	// reviveTimeout is how long an interrupted tunnel with a game in progress
+	// waits for its network before starting over. Games such as Minecraft give
+	// up after about 30 seconds of silence.
+	reviveTimeout = 30 * time.Second
 )
 
 // Tunnel forwards loopback game traffic through Tailcat. Bedrock additionally
@@ -216,9 +221,7 @@ func Join(parent context.Context, opts TunnelOptions) (*Tunnel, error) {
 		cancel()
 		return nil, err
 	}
-	t.mu.Lock()
-	t.cl = cl
-	t.mu.Unlock()
+	t.adopt(cl)
 	t.applyMeasurement(m)
 	t.setStatus(func(s *Status) {
 		s.State = StateConnected
@@ -252,12 +255,8 @@ func (t *Tunnel) Stop() {
 		t.closeSockets()
 		t.conns.closeAll()
 		t.closeFlows()
-		t.mu.Lock()
-		cl := t.cl
-		t.cl = nil
-		t.mu.Unlock()
-		if cl != nil {
-			_ = cl.Close()
+		if cl := t.releaseClient(); cl != nil {
+			CloseClient(cl)
 		}
 		done := make(chan struct{})
 		go func() { t.wg.Wait(); close(done) }()
@@ -299,6 +298,38 @@ func (t *Tunnel) client() *tailcat.Client {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.cl
+}
+
+// adopt makes cl the tunnel's client, or reports false if the tunnel has been
+// stopped and the caller must close it. Stop cancels before it takes the
+// client, so exactly one of them closes it.
+func (t *Tunnel) adopt(cl *tailcat.Client) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ctx.Err() != nil {
+		return false
+	}
+	t.cl = cl
+	return true
+}
+
+// releaseClient takes the client away from the tunnel. The caller closes it.
+func (t *Tunnel) releaseClient() *tailcat.Client {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cl := t.cl
+	t.cl = nil
+	return cl
+}
+
+// CloseClient closes a client that has connected to its server. The whole TCP
+// stack lives inside the client, so it first waits briefly for the ends of its
+// connections to reach the host. Otherwise the host would keep those sessions.
+func CloseClient(cl *tailcat.Client) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	_ = cl.DrainTCP(ctx)
+	cancel()
+	closeWithin(tailcatCloseTimeout, cl)
 }
 
 func (t *Tunnel) kickHealth() {
@@ -537,7 +568,11 @@ func (t *Tunnel) healthLoop() {
 			fails = 0
 			var m measurement
 			applyPing(&m, res)
-			m.gameReachable, _ = probeEndpoint(t.ctx, cl, t.opts, &t.factorio)
+			var probeErr error
+			m.gameReachable, probeErr = probeEndpoint(t.ctx, cl, t.opts, &t.factorio)
+			if probeErr == nil && t.opts.dialsGamePort() {
+				t.dialFails.Store(0) // the tunnel carries new connections again
+			}
 			t.setStatus(func(s *Status) {
 				s.Path, s.Relay = m.path, m.relay
 				s.LatencyKnown, s.LatencyMS = true, float64(m.latency)/float64(time.Millisecond)
@@ -557,7 +592,76 @@ func (t *Tunnel) healthLoop() {
 	}
 }
 
+// inUse reports whether a game has a session that a new client would end.
+func (t *Tunnel) inUse() bool {
+	return t.conns.len() > 0 || t.flowCount() > 0 || (t.bedrock != nil && t.bedrock.Active() > 0)
+}
+
+// revive waits for the current client to work again after an interruption.
+// Every game session lives in that client. A network that comes back within
+// this time resumes them, so replacing the client early would end the game.
+func (t *Tunnel) revive(cl *tailcat.Client) bool {
+	received := t.bytesDown.Load()
+	ctx, cancel := context.WithTimeout(t.ctx, reviveTimeout)
+	defer cancel()
+	for ctx.Err() == nil && t.inUse() {
+		// Ping registers with a host that restarted. A client that was ever
+		// connected does not wait for the answer, so DiscoPing looks for one.
+		pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+		_, _ = cl.Ping(pctx)
+		_, err := cl.DiscoPing(pctx)
+		pcancel()
+		if err == nil {
+			return t.carriesTraffic(ctx, cl, received)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return false
+}
+
+// carriesTraffic proves that data crosses the encrypted tunnel, which a ping
+// does not. The host's side of the encryption is lost when it restarts.
+func (t *Tunnel) carriesTraffic(ctx context.Context, cl *tailcat.Client, received int64) bool {
+	if t.opts.dialsGamePort() {
+		_, err := probeEndpoint(ctx, cl, t.opts, &t.factorio)
+		return err == nil
+	}
+	// UDP has no universal probe, so wait for the game's own replies.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for t.bytesDown.Load() == received {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+		}
+	}
+	return true
+}
+
 func (t *Tunnel) reconnect() {
+	t.setStatus(func(s *Status) {
+		s.State = StateReconnecting
+		s.Message = "Connection interrupted. Reconnecting…"
+		s.LatencyKnown = false
+	})
+	if cl := t.client(); cl != nil && t.revive(cl) {
+		t.dialFails.Store(0)
+		t.setStatus(func(s *Status) {
+			s.State = StateConnected
+			s.Message = connectedMessage(s.GameReachable)
+			s.Reconnects++
+		})
+		return
+	}
+	if t.ctx.Err() != nil {
+		return
+	}
 	t.factorio.close()
 	if !t.opts.AutoReconnect {
 		// Give the local port back now rather than when the user dismisses
@@ -567,40 +671,30 @@ func (t *Tunnel) reconnect() {
 		t.closeSockets()
 		t.conns.closeAll()
 		t.closeFlows()
-		t.mu.Lock()
-		cl := t.cl
-		t.cl = nil
-		t.mu.Unlock()
-		if cl != nil {
-			_ = cl.Close()
+		if cl := t.releaseClient(); cl != nil {
+			CloseClient(cl)
 		}
 		t.fail(StateError, "Connection lost")
 		return
 	}
-	t.setStatus(func(s *Status) {
-		s.State = StateReconnecting
-		s.Message = "Connection interrupted. Reconnecting…"
-		s.LatencyKnown = false
-	})
+	// Close the old client first. Two clients with one device key compete for
+	// the same replies from the relay.
+	if cl := t.releaseClient(); cl != nil {
+		closeWithin(tailcatCloseTimeout, cl)
+	}
 	backoff := time.Second
 	for attempt := 1; ; attempt++ {
 		cctx, cancel := context.WithTimeout(t.ctx, t.opts.ConnectTimeout)
 		cl, m, err := t.connectClient(cctx, true)
 		cancel()
+		if err == nil && !t.adopt(cl) {
+			CloseClient(cl)
+			return
+		}
 		if t.ctx.Err() != nil {
-			if cl != nil {
-				_ = cl.Close()
-			}
 			return
 		}
 		if err == nil {
-			t.mu.Lock()
-			old := t.cl
-			t.cl = cl
-			t.mu.Unlock()
-			if old != nil {
-				go old.Close()
-			}
 			t.dialFails.Store(0)
 			t.applyMeasurement(m)
 			t.setStatus(func(s *Status) {
@@ -655,6 +749,11 @@ func connectedMessage(reachable string) string {
 	}
 }
 
+// dialsGamePort reports whether the game port accepts TCP through the tunnel.
+func (opts TunnelOptions) dialsGamePort() bool {
+	return opts.Game == games.MinecraftBedrock || opts.Proto == games.TCP
+}
+
 func (opts TunnelOptions) probesFactorio() bool {
 	return opts.Game == games.Factorio && opts.Proto == games.UDP
 }
@@ -671,7 +770,7 @@ func probeEndpoint(ctx context.Context, cl *tailcat.Client, opts TunnelOptions, 
 		// loss, an unsupported reply format, or an unavailable tunnel flow.
 		return "unknown", nil
 	}
-	if opts.Game != games.MinecraftBedrock && opts.Proto != games.TCP {
+	if !opts.dialsGamePort() {
 		return "unknown", nil
 	}
 	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -699,13 +798,14 @@ func CheckEndpoint(ctx context.Context, opts TunnelOptions) (time.Duration, Path
 		return 0, PathUnknown, "unknown", err
 	}
 	cl := &tailcat.Client{Server: pinned, Key: opts.Identity, Logf: orDiscard(opts.Logf)}
-	defer cl.Close()
 	if _, err := cl.Ping(ctx); err != nil {
+		_ = cl.Close()
 		if ctx.Err() != nil {
 			return 0, PathUnknown, "unknown", ctx.Err()
 		}
 		return 0, PathUnknown, "unknown", ErrNoResponse
 	}
+	defer CloseClient(cl)
 	m := measure(ctx, cl)
 	var factorio factorioProbe
 	defer factorio.close()

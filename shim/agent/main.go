@@ -99,6 +99,7 @@ func dispatch(data []byte) (any, error) {
 		if owner.initialized {
 			return nil, errors.New("agent is already initialized")
 		}
+		transport.EnableKeepalive()
 		owner.initialized = true
 		owner.running = map[resourceID]*transport.GameServer{}
 		return nil, nil

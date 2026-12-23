@@ -98,6 +98,7 @@ func dispatch(input []byte) (any, error) {
 		owner.hosts = map[resourceID]hostedResource{}
 		owner.lan = newLANDiscovery()
 		mailbox.events = map[resourceID]map[string]any{}
+		transport.EnableKeepalive()
 		owner.initialized = true
 		return nil, nil
 	}

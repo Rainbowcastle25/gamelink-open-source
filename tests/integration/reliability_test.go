@@ -5,12 +5,14 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tailscale/tailcat"
+	"tailscale.com/envknob"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 
@@ -94,4 +96,126 @@ func TestCloseReturnsAfterManyRecentConnections(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("closing the game server hung")
 	}
+}
+
+// eofGame accepts connections and reports when each one ends.
+func eofGame(t *testing.T) (netip.AddrPort, <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	ended := make(chan struct{}, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				n, _ := io.Copy(c, c)
+				c.Close()
+				if n > 0 { // ignore health checks
+					ended <- struct{}{}
+				}
+			}()
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).AddrPort(), ended
+}
+
+// Disconnecting must end the player's session on the host, not just locally.
+func TestDisconnectEndsTheSessionOnTheHost(t *testing.T) {
+	dest, ended := eofGame(t)
+	identity := key.NewNode()
+	host, _ := startGame(t, startRelay(t), games.Custom, games.TCP, 7000, dest, identity.Public())
+	for i := range 5 {
+		tun, err := transport.Join(context.Background(), desktopOpts(host.Addr(), games.TCP, 7000, identity, true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := net.Dial("tcp", tun.Status().LocalAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := echoOnce(c, "playing", 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		tun.Stop()
+		select {
+		case <-ended:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("round %d: the game still had the player 3s after disconnecting", i+1)
+		}
+	}
+	waitIdle(t, host, 3*time.Second)
+}
+
+// A check opens a connection too, and must not leave it behind on the host.
+func TestCheckLeavesNoSessionOnTheHost(t *testing.T) {
+	identity := key.NewNode()
+	host, _ := startGame(t, startRelay(t), games.Custom, games.TCP, 7000, tcpEcho(t), identity.Public())
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, _, _, err := transport.CheckEndpoint(ctx, desktopOpts(host.Addr(), games.TCP, 7000, identity, true)); err != nil {
+		t.Fatal(err)
+	}
+	if host.Stats().Accepted == 0 {
+		t.Fatal("the check never reached the game port")
+	}
+	waitIdle(t, host, 3*time.Second)
+}
+
+// A laptop that sleeps or crashes cannot say goodbye.
+func TestVanishedPlayerIsNoticed(t *testing.T) {
+	t.Setenv("TS_NETSTACK_KEEPALIVE_IDLE", "")
+	t.Setenv("TS_NETSTACK_KEEPALIVE_INTERVAL", "")
+	transport.EnableKeepalive()
+	if idle, interval := os.Getenv("TS_NETSTACK_KEEPALIVE_IDLE"), os.Getenv("TS_NETSTACK_KEEPALIVE_INTERVAL"); idle != "30s" || interval != "10s" {
+		t.Fatalf("keepalive = %q, %q", idle, interval)
+	}
+	// Shorter timers, so the test does not take two minutes.
+	envknob.Setenv("TS_NETSTACK_KEEPALIVE_IDLE", "1s")
+	envknob.Setenv("TS_NETSTACK_KEEPALIVE_INTERVAL", "500ms")
+	t.Cleanup(func() {
+		envknob.Setenv("TS_NETSTACK_KEEPALIVE_IDLE", "")
+		envknob.Setenv("TS_NETSTACK_KEEPALIVE_INTERVAL", "")
+	})
+	relayOnly(t)
+	dest, ended := eofGame(t)
+	identity := key.NewNode()
+	host, _ := startGame(t, startRelay(t), games.Custom, games.TCP, 7000, dest, identity.Public())
+	addr, link := throughLink(t, host.Addr())
+	tun, err := transport.Join(context.Background(), desktopOpts(addr, games.TCP, 7000, identity, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Stop()
+	c, err := net.Dial("tcp", tun.Status().LocalAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := echoOnce(c, "playing", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond) // let the last acknowledgment out
+	link.interrupt(true)
+	select {
+	case <-ended:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the game kept a player whose device disappeared")
+	}
+}
+
+func waitIdle(t *testing.T, host *transport.GameServer, limit time.Duration) {
+	t.Helper()
+	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if host.Stats().Active == 0 {
+			return
+		}
+	}
+	t.Fatalf("the host still holds %d sessions", host.Stats().Active)
 }
