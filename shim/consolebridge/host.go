@@ -23,6 +23,7 @@ type HostConfig struct {
 }
 type Host struct {
 	cfg      HostConfig
+	askEvery time.Duration // how often to ask for the advertisement
 	mu       sync.Mutex
 	peers    map[netip.Addr]*hostPeer
 	sessions int
@@ -35,6 +36,7 @@ type hostPeer struct {
 	disc          *net.UDPConn
 	id            uint64
 	remote        uint64
+	heard         time.Time // last valid advertisement or media from the server
 	mu            sync.Mutex
 	writeMu       sync.Mutex
 	flowWriteMu   sync.Mutex
@@ -90,7 +92,7 @@ func NewHost(c HostConfig) (*Host, error) {
 	if err != nil || !valid {
 		return nil, errors.New("invalid console bridge host configuration")
 	}
-	return &Host{cfg: c, peers: make(map[netip.Addr]*hostPeer)}, nil
+	return &Host{cfg: c, askEvery: 30 * time.Second, peers: make(map[netip.Addr]*hostPeer)}, nil
 }
 func validHostIP(a netip.Addr) bool {
 	var valid bool
@@ -362,7 +364,7 @@ func (p *hostPeer) discovery() {
 		_, _ = p.disc.WriteToUDPAddrPort(discovery.Marshal(&discovery.RequestPacket{}, p.id), p.upstream())
 	}
 	request()
-	tick := time.NewTicker(30 * time.Second)
+	tick := time.NewTicker(p.h.askEvery)
 	defer tick.Stop()
 	p.wg.Add(1)
 	go func() {
@@ -372,6 +374,16 @@ func (p *hostPeer) discovery() {
 			case <-p.done:
 				return
 			case <-tick.C:
+				p.mu.Lock()
+				// Checked before each request: two minutes by default.
+				gone := p.remote != 0 && time.Since(p.heard) > p.h.askEvery*10/3
+				p.mu.Unlock()
+				if gone {
+					// The phone reconnects at once, and offers no world to
+					// consoles until the server answers again.
+					p.close()
+					return
+				}
 				request()
 			}
 		}
@@ -408,6 +420,7 @@ func (p *hostPeer) discovery() {
 				return
 			}
 			p.remote = sender
+			p.heard = time.Now()
 			p.mu.Unlock()
 			if p.send(ControlMessage{Version: 1, Type: "advertisement", Data: base64.StdEncoding.EncodeToString(v.ApplicationData)}) != nil {
 				p.close()
@@ -565,6 +578,7 @@ func (s *hostSession) readMedia() {
 		s.selected = src
 		s.touched = time.Now()
 		s.active = true
+		p.heard = s.touched
 		flow := p.flow
 		p.mu.Unlock()
 		p.flowWriteMu.Lock()

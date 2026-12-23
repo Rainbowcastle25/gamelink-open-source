@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -185,6 +186,83 @@ func TestReturningPhoneReplacesItsOldConnection(t *testing.T) {
 	defer h.mu.Unlock()
 	if len(h.peers) != 8 || h.peers[netip.MustParseAddr("fd00::123")] == nil {
 		t.Fatalf("host kept %d phones, want 8", len(h.peers))
+	}
+}
+
+// A phone must not keep offering a world whose server has stopped.
+func TestHostDropsPhoneWhenServerStopsAnswering(t *testing.T) {
+	h, _ := testHost(t)
+	h.askEvery = 30 * time.Millisecond
+	// Nobody has answered this phone yet, so it has no world to withdraw.
+	_, waiting := connectPhone(t, h, "fd00::456")
+	select {
+	case <-waiting:
+		t.Fatal("dropped a phone that is still waiting for the server")
+	case <-time.After(5 * h.askEvery):
+	}
+
+	h, upstream := testHost(t)
+	h.askEvery = 30 * time.Millisecond
+	phone, done := connectPhone(t, h, "fd00::123")
+	answered := time.Now()
+	answerAs(t, upstream, advertisement(t))
+	if m, err := ReadControl(phone); err != nil || m.Type != "advertisement" {
+		t.Fatalf("advertisement: %+v %v", m, err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the phone still offers a stopped server")
+	}
+	if lasted := time.Since(answered); lasted < 3*h.askEvery {
+		t.Fatalf("dropped the phone after only %v", lasted)
+	}
+}
+
+// Game traffic proves that the server runs, even if it stops advertising.
+func TestHostKeepsPhoneWhileServerSendsMedia(t *testing.T) {
+	h, _ := testHost(t)
+	h.askEvery = 30 * time.Millisecond
+	_, done := connectPhone(t, h, "fd00::123")
+	h.mu.Lock()
+	p := h.peers[netip.MustParseAddr("fd00::123")]
+	h.mu.Unlock()
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow, phone := net.Pipe()
+	defer phone.Close()
+	go io.Copy(io.Discard, phone)
+	from := server.LocalAddr().(*net.UDPAddr).AddrPort()
+	s := &hostSession{peer: p, id: 1, socket: socket, targets: map[netip.AddrPort]bool{from: true}, touched: time.Now(), created: time.Now()}
+	p.mu.Lock()
+	p.remote, p.heard = 42, time.Now()
+	p.flow = packetConn{remoteConn{flow, &net.UDPAddr{}}}
+	p.sessions[1] = s
+	p.mu.Unlock()
+	h.mu.Lock()
+	h.sessions++
+	h.mu.Unlock()
+	p.wg.Add(1)
+	go func() { defer p.wg.Done(); s.readMedia() }()
+	for range 40 {
+		server.WriteToUDPAddrPort([]byte("game"), socket.LocalAddr().(*net.UDPAddr).AddrPort())
+		select {
+		case <-done:
+			t.Fatal("dropped a phone during play")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("kept the phone after the server stopped")
 	}
 }
 

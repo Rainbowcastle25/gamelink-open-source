@@ -89,9 +89,15 @@ created.
 Bridge limits are 8 phone peers, 32 sessions per phone, and 256 sessions total
 on the host. Control frames are limited to 128 KiB and control data/SDP to
 64 KiB. Reassembly allows 64 incomplete datagrams per peer for up to one
-second, and the oldest makes room for a new one. IPv4 UDP datagrams up to 65,507 bytes are split into at most 55
-Tailcat packets of 1,208 payload bytes each. These bridge limits do not change
-the legacy UDP 1232-byte drop behavior.
+second, and the oldest makes room for a new one. IPv4 UDP datagrams up to
+65,507 bytes are split into at most 55 Tailcat packets of 1,208 payload bytes
+each. These bridge limits do not change the legacy UDP 1232-byte drop behavior.
+
+The host asks the server for its advertisement every 30 seconds. After about
+two minutes without an answer or any game media it closes the phone's
+connection. The phone reconnects and stops offering the world to consoles until
+the server answers again. A new control connection
+from the same phone replaces its old one.
 
 The Android app requires explicit user action and LAN consent to start a
 `connectedDevice` foreground service with a persistent notification and Stop
