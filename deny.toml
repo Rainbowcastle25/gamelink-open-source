@@ -1,0 +1,6 @@
+# Used by .github/workflows/dependency-audit.yml for both Cargo workspaces.
+[advisories]
+ignore = [
+    # chrono is unmaintained, with no known vulnerability and no fixed version.
+    "RUSTSEC-2026-0543",
+]

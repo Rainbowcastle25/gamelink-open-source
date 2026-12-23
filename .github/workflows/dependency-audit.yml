@@ -1,0 +1,59 @@
+name: Dependency audit
+
+# New advisories appear without any commit here, so this runs on a schedule
+# instead of blocking pull requests. A failure means a dependency needs an update.
+on:
+  schedule:
+    - cron: '41 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.0
+      - run: cargo install cargo-deny --version =0.22.3 --locked
+      - run: cargo deny --manifest-path core/Cargo.toml --config deny.toml check advisories
+      - if: always()
+        run: cargo deny --manifest-path apps/desktop-tauri/Cargo.toml --config deny.toml check advisories
+
+  go:
+    name: Go vulnerabilities
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      # Reports only vulnerable code that GameLink's production build can reach.
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags "$(cat build-tags.txt)" ./...
+
+  npm:
+    name: npm advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.22.2
+      - run: npm --prefix apps/desktop/frontend audit --package-lock-only

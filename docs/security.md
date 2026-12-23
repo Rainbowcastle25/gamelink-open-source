@@ -218,9 +218,9 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
 13. **Dependency risk.** The Windows/Linux builds include Go packages; Android
     also includes pinned Rust/JNI and AndroidX/Kotlin libraries. The desktop
     ships a small React stack. Versions and license notices are in
-    [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). The development tool
-    chain (Vite etc.) has `npm audit` findings that affect only the dev server,
-    not the shipped app; this is tracked, not hidden.
+    [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). `chrono` is marked
+    unmaintained upstream (RUSTSEC-2026-0543). It has no known vulnerability;
+    replacing it is tracked, not hidden.
 14. **Agent status heartbeat.** `gamelink-agent status` reports "running" for up
     to 20 seconds after a hard kill because it reads a heartbeat file.
 15. **Pending requests.** Each game keeps at most 32 pending keys for 24 hours

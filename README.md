@@ -178,7 +178,7 @@ To stop someone: `gamelink-agent devices revoke --game our-minecraft --key nodek
 Requirements: Go 1.27+, Rust 1.100 with `llvm-tools`, Zig 0.15.1, Node 22+, and for the desktop app the
 GTK 3/WebKitGTK 4.1 on Linux, or MinGW-w64 gcc/binutils and the WebView2 runtime
 on Windows. See `scripts/build-desktop.sh` and the build guide.
-For Android builds, use Go 1.27.4, Rust 1.100, JDK 21, Android SDK 37,
+For Android builds, use Go 1.27.5, Rust 1.100, JDK 21, Android SDK 37,
 NDK 29.0.14206865, and the checked-in Gradle 9.9.1 wrapper; see
 [docs/building.md](docs/building.md).
 
