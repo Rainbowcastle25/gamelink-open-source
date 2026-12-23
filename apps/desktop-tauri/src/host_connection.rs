@@ -249,6 +249,7 @@ pub(crate) fn call_in(request: Value, dir: &Path) -> Result<Value> {
             &game_connection(dir)?,
             request["gameID"].as_str().unwrap_or(""),
             &request["serverFingerprint"],
+            &request["replace"],
         ),
         _ => Err("unknown host command".into()),
     }
@@ -939,7 +940,12 @@ fn invitation_text(result: &Value) -> Result<&str> {
         .ok_or_else(|| "host returned an invalid invitation".into())
 }
 
-fn import_game(saved: &SavedConnection, game_id: &str, fingerprint: &Value) -> Result<Value> {
+fn import_game(
+    saved: &SavedConnection,
+    game_id: &str,
+    fingerprint: &Value,
+    replace: &Value,
+) -> Result<Value> {
     if game_id.is_empty() || game_id.len() > 128 {
         return Err("select a game to import".into());
     }
@@ -956,7 +962,9 @@ fn import_game(saved: &SavedConnection, game_id: &str, fingerprint: &Value) -> R
     let invitation = invitation_text(&result)?;
     // Keep the invitation inside the Rust native host. Only the imported
     // ServerView crosses the UI boundary.
-    host::call(json!({"method":"importInvite","text":invitation,"localPort":0}))
+    host::call(json!({
+        "method":"importInvite","text":invitation,"localPort":0,"replace":replace.as_str().unwrap_or("")
+    }))
 }
 
 #[cfg(test)]
