@@ -198,7 +198,7 @@ export function PeopleScreen() {
         }>
           <div className="space-y-4">
             <Field label="Device public key" hint="Check the full key with your friend before approving.">
-              {({ id, describedBy }) => <input id={id} aria-describedby={describedBy} className={inputCls} value={publicKey} readOnly={Boolean(approval.request)} onChange={(e) => setPublicKey(e.target.value)} disabled={busy} autoComplete="off" spellCheck={false} />}
+              {({ id, describedBy }) => <textarea id={id} aria-describedby={describedBy} rows={2} className={`${inputCls} resize-none font-mono leading-relaxed break-all`} value={publicKey} readOnly={Boolean(approval.request)} onChange={(e) => setPublicKey(e.target.value.replace(/\s/g, ""))} disabled={busy} autoComplete="off" spellCheck={false} />}
             </Field>
             <Field label="Label (optional)">
               {({ id }) => <input id={id} className={inputCls} value={label} onChange={(e) => setLabel(e.target.value)} disabled={busy} maxLength={64} />}

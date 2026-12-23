@@ -135,7 +135,7 @@ export function LocalHostScreen() {
                   </div>
                   {entry.dialFailed && now - Date.parse(entry.dialFailed) < RECENT_MS && (
                     <p className="w-full text-[13px] text-warn">
-                      A friend could not reach the game at {formatTime(entry.dialFailed)}: nothing answered on port {entry.port}. Start the game server, or check that this is its port.
+                      At {formatTime(entry.dialFailed)}, a friend’s GameLink reached this PC, but no game answered on port {entry.port}. For friends to play, start the game server, or check that this is its port.
                     </p>
                   )}
                   <JoinRequestNotice count={entry.pending.length} game={entry.name} />

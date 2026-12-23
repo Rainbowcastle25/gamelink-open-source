@@ -193,7 +193,8 @@ attempt to reach it. Choose **Keep trying** to repeat the attempt every 20
 seconds for up to five minutes. Anything else you do in GameLink stops it. ✅
 
 Importing an invitation for a server you already have updates it and keeps its
-name and local port. If the host made a new invitation, GameLink asks whether to
+name and local port, but replaces its address. Do that only if the host sent you
+the invitation. If the host made a new invitation, GameLink asks whether to
 **Replace** the old entry or **Add as new**. Replace it only if the host told
 you about the new invitation.
 

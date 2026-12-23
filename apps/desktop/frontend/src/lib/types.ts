@@ -369,7 +369,7 @@ export interface HostedGame extends HostedGameForm {
   detail: string;
   approved: HostedDevice[];
   pending: PendingDevice[];
-  /** When an approved device last arrived and the game did not answer (TCP games). */
+  /** When a check or player from an approved device last found the game not answering (TCP games). */
   dialFailed?: string | null;
 }
 

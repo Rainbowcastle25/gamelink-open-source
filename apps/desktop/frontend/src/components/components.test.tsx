@@ -202,7 +202,7 @@ describe("ServerCard", () => {
 
   it("a lost connection says that it comes back by itself and does not mention approval", () => {
     renderApp(<ServerCard server={sv({ connection: { state: "unreachable", retrying: true } })} {...handlers} />);
-    expect(screen.getByRole("alert")).toHaveTextContent(/GameLink keeps trying and reconnects by itself/);
+    expect(screen.getByRole("alert")).toHaveTextContent(/First check your own internet connection.*GameLink keeps trying and reconnects by itself/);
     expect(screen.getByRole("alert")).not.toHaveTextContent(/approve/);
     expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();

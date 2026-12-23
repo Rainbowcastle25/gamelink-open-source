@@ -122,12 +122,12 @@ describe("Hosting problems the host can fix", () => {
     const hosted = vi.spyOn(backend, "hostedGames");
     hosted.mockResolvedValue([{ ...game, dialFailed: new Date(Date.now() - 60_000).toISOString() }]);
     const recent = renderApp(<LocalHostScreen />, { backend });
-    expect(await screen.findByText(/A friend could not reach the game at .* nothing answered on port 34197/)).toBeInTheDocument();
+    expect(await screen.findByText(/a friend’s GameLink reached this PC, but no game answered on port 34197/)).toBeInTheDocument();
     recent.unmount();
     hosted.mockResolvedValue([{ ...game, dialFailed: new Date(Date.now() - 3_600_000).toISOString() }]);
     renderApp(<LocalHostScreen />, { backend });
     await screen.findByRole("heading", { name: game.name });
-    expect(screen.queryByText(/A friend could not reach/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no game answered/)).not.toBeInTheDocument();
   });
 
   it("shows why removing a game failed inside the dialog", async () => {
@@ -169,6 +169,8 @@ describe("Hosted game access", () => {
     const dialog = screen.getByRole("dialog", { name: "Approve a device for Demo: Factory" });
     const key = "nodekey:" + "b".repeat(64);
     expect(within(dialog).getByLabelText("Device public key")).toHaveValue(key);
+    // A single-line field would cut the key off, and the host has to compare all of it.
+    expect(within(dialog).getByLabelText("Device public key").tagName).toBe("TEXTAREA");
     expect(within(dialog).getByLabelText("Device public key")).toHaveAttribute("readonly");
     expect(approve).not.toHaveBeenCalled();
     await user.type(within(dialog).getByLabelText("Label (optional)"), "Demo: Morgan");

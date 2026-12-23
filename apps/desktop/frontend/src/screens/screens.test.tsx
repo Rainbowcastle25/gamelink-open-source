@@ -96,7 +96,8 @@ describe("Import invitation flow", () => {
     const { user } = renderApp(<ImportInviteModal onClose={onClose} />, { backend });
     await user.click(screen.getByLabelText("Invitation"));
     await user.paste("glink1.survival-invite-0001");
-    expect(await screen.findByText(/You already have this server as “My world”/)).toBeInTheDocument();
+    const question = await screen.findByText(/You already have this server as “My world”/);
+    expect(question).toHaveTextContent(/replaces its saved address.*Continue only if the host sent you this invitation/);
     expect(screen.queryByLabelText(/Local port/)).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Update server" }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());

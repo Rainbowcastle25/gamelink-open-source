@@ -164,8 +164,12 @@ export function ImportInviteModal({ onClose }: { onClose: () => void }) {
         )}
 
         {preview && !checking && saved && (
-          <p className="text-[13px] leading-relaxed text-muted" role="status">
-            You already have this server as “{saved.name}”. Updating it keeps that name and its local port.
+          <p className="flex items-start gap-2.5 rounded-lg border border-warn/30 bg-warn/8 px-3.5 py-3 text-[13px] leading-relaxed text-[#f6d38a]" role="status">
+            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
+            <span>
+              You already have this server as “{saved.name}”. Updating replaces its saved address, and keeps your name for it and its local port. Continue only if the host sent
+              you this invitation.
+            </span>
           </p>
         )}
         {preview && !checking && similar.length > 0 && <SimilarServers similar={similar} busy={submitting} onReplace={(id) => void submit(id)} />}

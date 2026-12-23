@@ -98,7 +98,7 @@ export function ConnectionPanel({ server, joining, onDisconnect, onRetry, onKeep
         variant="inline"
         tone="warn"
         title="Connection lost"
-        message="You were connected, but the server stopped answering. It may be restarting or offline, or the host removed your access. GameLink keeps trying and reconnects by itself."
+        message="First check your own internet connection. If it works, the server may be restarting or offline, or the host removed your access. GameLink keeps trying and reconnects by itself."
       />
     );
   }
