@@ -117,6 +117,7 @@ func (r *Runtime) run(ctx context.Context, inv invite.Invite, priv key.NodePriva
 	var delay time.Duration
 	wasReady := false
 	for ctx.Err() == nil {
+		started := time.Now()
 		if wasReady {
 			r.setStatus("reconnecting", "Reconnecting", "unknown")
 		}
@@ -138,7 +139,7 @@ func (r *Runtime) run(ctx context.Context, inv invite.Invite, priv key.NodePriva
 			// indistinguishable. Keep that ambiguity in the user-facing status.
 			r.setStatus("unreachable", "Server is unavailable or this device is not approved", "unknown")
 		}
-		delay = retryDelay(delay, ready)
+		delay = retryDelay(delay, ready, time.Since(started))
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -404,9 +405,11 @@ func (r *Runtime) Status() string {
 }
 
 // retryDelay is the wait before the next attempt. It doubles from one second
-// to 30 and starts over after a session that worked.
-func retryDelay(last time.Duration, ready bool) time.Duration {
-	if ready || last == 0 {
+// to 30 and starts over after a session that worked. One that ended right away
+// did not, even if the server answered once: redialing every second would keep
+// the phone awake.
+func retryDelay(last time.Duration, ready bool, lasted time.Duration) time.Duration {
+	if last == 0 || ready && lasted >= 30*time.Second {
 		return time.Second
 	}
 	return min(2*last, 30*time.Second)
