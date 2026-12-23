@@ -144,24 +144,17 @@ func TestNewConnectionsWaitForARevocation(t *testing.T) {
 			if g.onTCP(1) != nil {
 				t.Fatal("served another port")
 			}
-			answers := make(chan bool, 2*maxHeldConnections)
-			for range 2 * maxHeldConnections {
+			// The revoked device may open many. They must not use up a limit
+			// that then refuses somebody else.
+			const waiting = 500
+			answers := make(chan bool, waiting)
+			for range waiting {
 				go func() { answers <- g.onTCP(25565) != nil }()
 			}
-			for range maxHeldConnections {
-				select {
-				case accepted := <-answers:
-					if accepted {
-						t.Fatal("answered a handshake during a revocation")
-					}
-				case <-time.After(5 * time.Second):
-					t.Fatal("held more connections than the limit")
-				}
-			}
 			select {
-			case <-answers:
-				t.Fatal("did not hold the other connections")
-			case <-time.After(50 * time.Millisecond):
+			case accepted := <-answers:
+				t.Fatalf("a handshake did not wait for the revocation: accepted = %v", accepted)
+			case <-time.After(100 * time.Millisecond):
 			}
 			if outcome == "server closed" {
 				close(g.stopping)
@@ -172,15 +165,32 @@ func TestNewConnectionsWaitForARevocation(t *testing.T) {
 				g.allowMu.Unlock()
 				close(done)
 			}
-			for range maxHeldConnections {
-				if accepted := <-answers; accepted != (outcome == "revoked") {
-					t.Fatalf("accepted = %v", accepted)
+			for range waiting {
+				select {
+				case accepted := <-answers:
+					if accepted != (outcome == "revoked") {
+						t.Fatalf("accepted = %v", accepted)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("a waiting connection was not released")
 				}
 			}
-			if g.held.Load() != 0 {
-				t.Fatal("held connections were not released")
-			}
 		})
+	}
+}
+
+// After a failed revocation the server refuses everyone until it is replaced. A
+// second revocation that was queued behind it must not open it again.
+func TestFailedRevocationIsFinal(t *testing.T) {
+	alice, bob := key.NewNode().Public(), key.NewNode().Public()
+	g := &GameServer{opts: ServerOptions{Protocol: games.TCP, TunnelPort: 25565},
+		allowed:  map[netip.Addr]key.NodePublic{PeerAddr(alice): alice, PeerAddr(bob): bob},
+		stopping: make(chan struct{}), revokeFailed: true}
+	if err := g.Revoke([]key.NodePublic{bob}); err == nil {
+		t.Fatal("a server that must be replaced accepted another revocation")
+	}
+	if g.onTCP(25565) != nil {
+		t.Fatal("answered a handshake after a failed revocation")
 	}
 }
 

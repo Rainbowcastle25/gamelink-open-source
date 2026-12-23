@@ -100,7 +100,6 @@ type GameServer struct {
 	oversize   atomic.Int64
 	overloaded atomic.Int64
 	probes     atomic.Int64
-	held       atomic.Int64 // new TCP connections waiting for a revocation
 
 	revokeMu     sync.Mutex    // one revocation at a time
 	revoking     chan struct{} // closed when the current one finishes; guarded by allowMu
@@ -319,6 +318,10 @@ func (g *GameServer) Revoke(keys []key.NodePublic) (err error) {
 		return errors.New("game server is stopping")
 	default:
 	}
+	if g.revokeFailed {
+		g.allowMu.Unlock()
+		return errors.New("an earlier revocation failed, so this server must be replaced")
+	}
 	remaining := maps.Clone(g.allowed)
 	for _, k := range keys {
 		if k.IsZero() || g.allowed[PeerAddr(k)] != k {
@@ -371,21 +374,16 @@ func (g *GameServer) Revoke(keys []key.NodePublic) (err error) {
 	return nil
 }
 
-// maxHeldConnections bounds how many connections wait for a revocation, so that
-// a revoked device cannot pile them up. Others wait a third of a second.
-const maxHeldConnections = 32
-
 // awaitRevocation holds a new TCP connection while a device is being revoked.
 // Tailcat completes the handshakes of a connected device without saying who is
 // calling, so answering one now could look like access to the revoked device.
 // Its handshake is unanswered until Tailcat has dropped it, and any other
 // device just connects a moment later. It reports false to refuse.
+//
+// Netstack already bounds how many handshakes one device can leave waiting. A
+// smaller limit shared by all devices would let the revoked one use it up and
+// lock the others out.
 func (g *GameServer) awaitRevocation() bool {
-	if g.held.Add(1) > maxHeldConnections {
-		g.held.Add(-1)
-		return false
-	}
-	defer g.held.Add(-1)
 	for {
 		g.allowMu.RLock()
 		done, failed := g.revoking, g.revokeFailed

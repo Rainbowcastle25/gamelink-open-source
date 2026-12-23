@@ -524,6 +524,16 @@ func silentDest(t *testing.T) netip.AddrPort {
 	return addr
 }
 
+// promptly fails if a revocation waited for something that ends by itself after
+// five seconds, which is within its limit: the game's dial timeout, or Tailcat
+// waiting for the device. A normal one takes about a third of a second.
+func promptly(t *testing.T, started time.Time) {
+	t.Helper()
+	if took := time.Since(started); took > 3*time.Second {
+		t.Fatalf("the revocation took %v", took)
+	}
+}
+
 // A device can be waiting on a game that does not answer. Revoking it must not
 // wait too, because giving up restarts the game for everyone.
 func TestRevokeCancelsWorkForAnUnresponsiveGame(t *testing.T) {
@@ -537,6 +547,7 @@ func TestRevokeCancelsWorkForAnUnresponsiveGame(t *testing.T) {
 		if err := host.Revoke([]key.NodePublic{device.Public()}); err != nil {
 			t.Fatalf("after %v: %v", time.Since(started), err)
 		}
+		promptly(t, started)
 	}
 	t.Run("dial", func(t *testing.T) {
 		alice, bob := key.NewNode(), key.NewNode()
@@ -628,9 +639,11 @@ func TestRevokeDoesNotWaitForTheDeviceToSayGoodbye(t *testing.T) {
 	if host.Stats().Active != 1 {
 		t.Fatal("this test needs a session that is waiting for the device")
 	}
+	started := time.Now()
 	if err := host.Revoke([]key.NodePublic{bob.Public()}); err != nil {
 		t.Fatal(err)
 	}
+	promptly(t, started)
 	if n := host.Stats().Active; n != 0 {
 		t.Fatalf("%d sessions left", n)
 	}
