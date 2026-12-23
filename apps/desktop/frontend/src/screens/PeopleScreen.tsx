@@ -99,7 +99,7 @@ export function PeopleScreen() {
         await backend.approveHostedDevice(game.id, publicKey.trim(), label.trim());
       }
       setApproval(undefined);
-    }, request ? `Device approved for ${game.name}. Ask your friend to try Join again.` : `Device approved for ${game.name}.`, serverFingerprint ? linked.refresh : hosted.refresh);
+    }, request ? `Device approved for ${game.name}. Your friend can join now. If GameLink does not connect them by itself, ask them to press Join again.` : `Device approved for ${game.name}.`, serverFingerprint ? linked.refresh : hosted.refresh);
   }
 
   return (
@@ -125,6 +125,10 @@ export function PeopleScreen() {
                       <Button size="sm" variant="primary" disabled={busy} onClick={() => askApproval(game)}>Approve device</Button>
                     </div>
                   </div>
+                  <PendingRequests pending={game.pending} busy={busy}
+                    onReview={(request) => askApproval(game, request)}
+                    onDismiss={(request) => void act(() => backend.dismissHostedRequest(game.id, request.id), "Join request dismissed.")}
+                  />
                   <h4 className="mt-3 text-xs font-semibold text-muted">Approved devices</h4>
                   {game.approved.length === 0 ? <p className="mt-2 text-sm text-muted">No approved devices.</p> : (
                     <ul className="mt-1 divide-y divide-line">
@@ -139,10 +143,6 @@ export function PeopleScreen() {
                       ))}
                     </ul>
                   )}
-                  <PendingRequests pending={game.pending} busy={busy}
-                    onReview={(request) => askApproval(game, request)}
-                    onDismiss={(request) => void act(() => backend.dismissHostedRequest(game.id, request.id), "Join request dismissed.")}
-                  />
                 </article>
               ))}
             </div>

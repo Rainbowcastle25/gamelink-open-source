@@ -79,6 +79,71 @@ describe("Host on this PC", () => {
   });
 });
 
+describe("Someone is waiting for approval", () => {
+  it("shows on the hosted game, on Host and on People, and every one leads there", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    const user = userEvent.setup();
+    render(<App backend={backend} />);
+    const nav = within(screen.getByRole("navigation", { name: "Main" }));
+    expect(await nav.findByRole("button", { name: "People, 1 join request" })).toBeInTheDocument();
+    for (const page of ["Dashboard", "Host"]) {
+      await user.click(nav.getByRole("button", { name: page }));
+      const review = await screen.findByRole("button", { name: "Review join requests for Demo: Factory" });
+      expect(screen.getByText("1 join request")).toBeInTheDocument();
+      await user.click(review);
+      expect(screen.getByRole("heading", { level: 1, name: "People" })).toBeInTheDocument();
+    }
+    await user.click(await screen.findByRole("button", { name: "Dismiss" }));
+    expect(await nav.findByRole("button", { name: "People" })).toBeInTheDocument();
+    await user.click(nav.getByRole("button", { name: "Host" }));
+    await screen.findByRole("heading", { name: "Demo: Factory" });
+    expect(screen.queryByText(/join request/)).not.toBeInTheDocument();
+  });
+});
+
+describe("Hosting problems the host can fix", () => {
+  it("warns about a silent port and still shares the game", async () => {
+    const backend = createMockBackend({ delayMs: 0, seed: false });
+    const { user } = renderApp(<LocalHostScreen />, { backend });
+    await user.type(screen.getByLabelText("Server name"), "Cabin");
+    await user.clear(screen.getByLabelText("Local port"));
+    await user.type(screen.getByLabelText("Local port"), "25599");
+    await user.click(screen.getByRole("button", { name: "Host server" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nothing is answering on port 25599 yet. Start the game server");
+    expect(await screen.findByRole("heading", { name: "Cabin" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Copy invitation" }));
+    expect(await screen.findByText("Invitation copied. Share it privately.")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Nothing is answering on port 25599 yet");
+  });
+
+  it("says when a friend found the game not running, and forgets it later", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    const [game] = await backend.hostedGames();
+    const hosted = vi.spyOn(backend, "hostedGames");
+    hosted.mockResolvedValue([{ ...game, dialFailed: new Date(Date.now() - 60_000).toISOString() }]);
+    const recent = renderApp(<LocalHostScreen />, { backend });
+    expect(await screen.findByText(/A friend could not reach the game at .* nothing answered on port 34197/)).toBeInTheDocument();
+    recent.unmount();
+    hosted.mockResolvedValue([{ ...game, dialFailed: new Date(Date.now() - 3_600_000).toISOString() }]);
+    renderApp(<LocalHostScreen />, { backend });
+    await screen.findByRole("heading", { name: game.name });
+    expect(screen.queryByText(/A friend could not reach/)).not.toBeInTheDocument();
+  });
+
+  it("shows why removing a game failed inside the dialog", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    vi.spyOn(backend, "removeHostedGame").mockRejectedValueOnce(new Error("could not save the change"));
+    const { user } = renderApp(<LocalHostScreen />, { backend });
+    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    const dialog = screen.getByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Remove game" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("could not save the change");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+});
+
 describe("Hosted game access", () => {
   it("shows labels, shortened keys and last connections, then revokes only after confirmation", async () => {
     const backend = createMockBackend({ delayMs: 0 });
@@ -338,7 +403,7 @@ it("reviews and explicitly approves the selected device for a linked game in Peo
   expect(within(dialog).getByLabelText("Device public key")).toHaveValue(request.publicKey);
   expect(approve).not.toHaveBeenCalled();
   await user.click(within(dialog).getByRole("button", { name: "Approve device" }));
-  expect(await screen.findByText(`Device approved for ${game.name}. Ask your friend to try Join again.`)).toBeInTheDocument();
+  expect(await screen.findByText(`Device approved for ${game.name}. Your friend can join now. If GameLink does not connect them by itself, ask them to press Join again.`)).toBeInTheDocument();
   expect(approve.mock.calls).toEqual([[game.id, game.serverFingerprint, request, ""]]);
   expect(approveLocal).not.toHaveBeenCalled();
 });

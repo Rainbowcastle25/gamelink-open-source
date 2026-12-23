@@ -3,6 +3,7 @@ import { cn } from "../lib/format";
 import { useNav } from "../lib/nav";
 import { useAppState } from "../lib/store";
 import type { Screen } from "../lib/types";
+import { joinRequestCount } from "./JoinRequestNotice";
 import { Logo } from "./Logo";
 
 const ITEMS: Array<{ id: Screen; label: string; icon: LucideIcon }> = [
@@ -16,7 +17,8 @@ const ITEMS: Array<{ id: Screen; label: string; icon: LucideIcon }> = [
 
 export function Sidebar() {
   const { screen, go } = useNav();
-  const { version } = useAppState();
+  const { version, overview } = useAppState();
+  const requests = overview?.joinRequests ?? 0;
   return (
     <aside className="flex w-[200px] shrink-0 flex-col border-r border-line bg-[#080e1c] px-3 pt-6 pb-4">
       <div className="px-2 pb-7">
@@ -25,11 +27,14 @@ export function Sidebar() {
       <nav aria-label="Main" className="flex flex-1 flex-col gap-1">
         {ITEMS.map(({ id, label, icon: Icon }) => {
           const active = screen === id;
+          const badge = id === "people" && requests > 0;
           return (
             <button
               key={id}
               type="button"
               aria-current={active ? "page" : undefined}
+              aria-label={badge ? `${label}, ${joinRequestCount(requests)}` : undefined}
+              title={badge ? joinRequestCount(requests) : undefined}
               onClick={() => go(id)}
               className={cn(
                 "flex items-center gap-3 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors duration-150",
@@ -38,6 +43,11 @@ export function Sidebar() {
             >
               <Icon className={cn("size-[18px]", active ? "text-accent" : "text-faint")} aria-hidden />
               {label}
+              {badge && (
+                <span aria-hidden className="ml-auto grid h-5 min-w-5 place-items-center rounded-full bg-accent px-1.5 text-[11px] font-semibold text-[#04141c]">
+                  {requests}
+                </span>
+              )}
             </button>
           );
         })}

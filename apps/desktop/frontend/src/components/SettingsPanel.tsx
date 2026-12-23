@@ -167,14 +167,17 @@ export function SettingsPanel() {
       </Section>
 
       <Section title="Connection preferences">
-        <Row title="Reconnect automatically" description="If a connection drops, try to restore it without you clicking Join again.">
+        <Row title="Reconnect automatically" description="If a connection drops, try to restore it without you clicking Join again. Applies the next time you join.">
           <Toggle label="Reconnect automatically" checked={settings.autoReconnect} onChange={(v) => void store.updateSettings({ autoReconnect: v })} />
         </Row>
         <Row title="Check servers on startup" description="Quickly see which servers answer when GameLink opens.">
           <Toggle label="Check servers on startup" checked={settings.checkOnStartup} onChange={(v) => void store.updateSettings({ checkOnStartup: v })} />
         </Row>
-        <Row title="Notify me when servers come online" description="Checks saved servers about every two minutes while GameLink is open. Each check reveals to the host’s agent that you are online.">
+        <Row title="Notify me when servers come online" description="Checks saved servers about every two minutes while GameLink is open. Each check reveals to the host’s agent that you are online. Some games do not say whether they are running. For those, you are told when the host is online.">
           <Toggle label="Notify me when servers come online" checked={settings.presenceNotifications} onChange={(v) => void store.updateSettings({ presenceNotifications: v })} />
+        </Row>
+        <Row title="Notify me when someone wants to join" description="For games hosted on this PC. At most one notification every ten minutes. Requests always show under People.">
+          <Toggle label="Notify me when someone wants to join" checked={settings.joinRequestNotifications} onChange={(v) => void store.updateSettings({ joinRequestNotifications: v })} />
         </Row>
         <div className="pt-3.5">
           <button
@@ -195,6 +198,7 @@ export function SettingsPanel() {
                   <p className="mt-0.5 flex items-start gap-2 text-[13px] leading-relaxed text-warn">
                     <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
                     Only for self-hosted relays on your own LAN. This weakens the checks GameLink makes on invitations. Leave it off unless the server owner told you to turn it on.
+                    Applies the next time you join.
                   </p>
                 </div>
                 <Toggle label="Allow relays on private networks" checked={settings.allowLocalRelay} onChange={(v) => void store.updateSettings({ allowLocalRelay: v })} />
@@ -257,7 +261,7 @@ export function SettingsPanel() {
       </Section>
 
       <Section title="Logging and diagnostics">
-        <Row title="Verbose network logging" description={`Secrets are redacted. Written to ${paths?.logFile ?? "the log file"}.`}>
+        <Row title="Verbose network logging" description={`For finding connection problems. Keys and invitations are left out, but network addresses of you and your friends are not. Written to ${paths?.logFile ?? "the log file"}.`}>
           <Toggle label="Verbose network logging" checked={settings.verboseLogging} onChange={(v) => void store.updateSettings({ verboseLogging: v })} />
         </Row>
         <Row title="Activity history" description="The short list of events shown on the Dashboard.">

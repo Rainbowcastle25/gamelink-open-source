@@ -35,6 +35,17 @@ export function formatDate(iso: string): string {
   return new Date(t).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
+export function formatDateTime(iso: string): string {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return iso;
+  return new Date(t).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+export function formatTime(iso: string): string {
+  const t = Date.parse(iso);
+  return Number.isNaN(t) ? iso : new Date(t).toLocaleTimeString(undefined, { timeStyle: "short" });
+}
+
 /** Shortens a long identifier to head...tail for display only. */
 export function shortMiddle(s: string, head = 14, tail = 6): string {
   if (s.length <= head + tail + 1) return s;

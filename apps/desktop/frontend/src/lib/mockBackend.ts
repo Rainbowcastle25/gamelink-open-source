@@ -89,12 +89,18 @@ const idle = (): ConnectionView => ({
   bytesToServer: 0,
   bytesFromServer: 0,
   simulated: false,
+  keepTryingUntil: null,
 });
 
 const unchecked = (): CheckView => ({ state: "unknown", message: "Not checked yet", latencyMs: null, path: "", checkedAt: "" });
 
 function iso(msAgo = 0): string {
   return new Date(Date.now() - msAgo).toISOString();
+}
+
+/** A stand-in for the one-way fingerprint of a server's key. */
+function fingerprint(key: string): string {
+  return Array.from(key, (c) => c.charCodeAt(0).toString(16)).join("").padStart(64, "0").slice(-64);
 }
 
 function makeServer(p: Partial<ServerView> & Pick<ServerView, "id" | "name" | "game">): ServerView {
@@ -105,8 +111,13 @@ function makeServer(p: Partial<ServerView> & Pick<ServerView, "id" | "name" | "g
     proto: info.proto,
     port: info.port,
     localPort: 0,
+    stablePort: info.port,
+    minecraftListed: false,
+    launchConnects: p.game === Type.MinecraftBedrock,
     defaultPort: info.port,
     addedAt: iso(86_400_000 * 3),
+    expiresAt: null,
+    serverFingerprint: fingerprint(p.id),
     relayHosts: PUBLIC_RELAY,
     defaultRelay: true,
     serverKey: "nodekey:b7d1f40c9a2e5683d0c4a1f79e28b563",
@@ -190,7 +201,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
   const world = { name: "Demo: LAN Cabin", port: 51734 };
   let hosted: HostedGame[] = seed ? [{
     id: "demo-hosted-factory", serverFingerprint: "f".repeat(64), game: Type.Factorio, name: "Demo: Factory", port: 34197,
-    enabled: true, lan: false, state: "serving", detail: "",
+    enabled: true, lan: false, paused: false, state: "serving", detail: "", dialFailed: null,
     approved: [{ publicKey: "nodekey:" + "a".repeat(64), label: "Demo: Alex", lastConnected: iso(80000) }],
     pending: [{ id: 1, publicKey: "nodekey:" + "b".repeat(64), lastSeen: iso(10000) }],
   }] : [];
@@ -221,16 +232,18 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     else game.approved.push({ publicKey, label, lastConnected: null });
     game.pending = game.pending.filter((request) => request.publicKey !== publicKey);
     updateHosting(game);
+    emit("servers");
   }
 
   function createHosted(form: HostedGameForm, lan: boolean) {
     const game: HostedGame = {
       ...form, id: `demo-hosted-${nextHosted}`, serverFingerprint: (nextHosted++).toString(16).padStart(64, "0"), enabled: true, lan,
-      state: "inactive", detail: "", approved: [], pending: [],
+      state: "inactive", detail: "", approved: [], pending: [], paused: false, dialFailed: null,
     };
     updateHosting(game);
     hosted.push(game);
-    return { id: game.id };
+    const silent = !lan && form.game === Type.MinecraftJava && form.port !== GAME_INFO[form.game].port;
+    return silent ? { id: game.id, warning: `Nothing is answering on port ${form.port} yet. Start the game server, or check that this is its port.` } : { id: game.id };
   }
   const live = new Map<string, ServerView>(); // demo servers keep their state here
   let settings: SettingsView = {
@@ -244,6 +257,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     minecraftServerList: false,
     prismInstancesDir: "",
     presenceNotifications: false,
+    joinRequestNotifications: false,
     minecraftSyncError: "",
     gameExecutables: seed ? { "minecraft-java": "C:\\Games\\Minecraft\\Minecraft Launcher.exe" } : {},
     gameLaunchArgs: { ...DEFAULT_LAUNCH_ARGS },
@@ -257,7 +271,8 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       ]
     : [];
   let nextId = 1;
-  let hostEndpoint = "";
+  let savedHosts: string[] = []; // the active one first
+  let trying: string | null = null;
   let hostSnapshot: HostSnapshot = { games: [], refreshedAt: "" };
   const listeners = new Set<(t: UpdateTopic) => void>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -308,10 +323,17 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
 
   const pathLabel = (c: ConnectionView) => `${c.path === "relay" ? "relayed" : "direct"}${c.latencyMs != null ? `, ${Math.round(c.latencyMs)} ms` : ""}`;
 
-  function runJoin(s: ServerView) {
+  /** Any action other than looking ends "Keep trying", as in the real backend. */
+  function stopTrying() {
+    const s = trying ? find(trying) : undefined;
+    trying = null;
+    if (s) setConn(s, { keepTryingUntil: null });
+  }
+
+  function runJoin(s: ServerView, quiet = false) {
     const base = GAME_INFO[s.game]?.port ?? 0;
     setConn(s, { state: "connecting", message: "Connecting…" });
-    log(Kind.KindInfo, `Connecting to “${s.name}”…`, s.id);
+    if (!quiet) log(Kind.KindInfo, `Connecting to “${s.name}”…`, s.id);
     schedule(s.id, joinMs, () => {
       const since = iso();
       if (s.demo) {
@@ -331,7 +353,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
             state: "unreachable",
             message: "No response from the server: it may be offline, or this device has not been approved for this game",
           });
-          log(Kind.KindWarning, `Could not connect to “${s.name}”: No response from the server`, s.id);
+          if (!quiet) log(Kind.KindWarning, `Could not connect to “${s.name}”: No response from the server`, s.id);
           return;
         case "mock-modded":
           setConn(s, { state: "error", message: "Could not reach the relay relay.lab.internal: connection refused" });
@@ -366,9 +388,11 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
             path: "direct",
             relay: "",
             latencyMs: 34,
-            gameReachable: "yes",
+            // Other games have no check that GameLink could ask.
+            gameReachable: s.game === Type.Custom ? "unknown" : "yes",
             since,
             activeConns: 0,
+            keepTryingUntil: null,
           });
         }
       }
@@ -379,6 +403,37 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
           : { state: "unknown", message: "Agent online, game status unknown", latencyMs: s.connection.latencyMs, path: s.connection.path, checkedAt: iso() };
       log(Kind.KindConnect, `Connected to “${s.name}” at ${s.connection.localAddr} (${pathLabel(s.connection)})`, s.id);
     });
+  }
+
+  /** The key an invitation leads to. "rotated" makes a new one with the same name. */
+  const keyOf = (text: string) => fingerprint(text.trim().toLowerCase().includes("rotated") ? "rotated" : previewOf(text).game);
+
+  function savedAs(serverFingerprint: string | null | undefined): ServerView | undefined {
+    return saved.find((s) => !!serverFingerprint && s.serverFingerprint === serverFingerprint);
+  }
+
+  function similarTo(name: string, game: string): ServerView[] {
+    return saved.filter((s) => s.game === game && s.name.trim().toLowerCase() === name.trim().toLowerCase());
+  }
+
+  /** Saves a new address in an entry, or adds one. */
+  function importServer(p: Parameters<typeof addFrom>[0], replace?: string): ServerView {
+    const old = savedAs(p.serverFingerprint) ?? (replace ? similarTo(p.name, p.game).find((s) => s.id === replace) : undefined);
+    if (!old) {
+      if (replace) throw new Error("that saved server has changed; check the invitation again");
+      return { ...clone(addFrom(p)), updated: false };
+    }
+    const sameServer = old.serverFingerprint === p.serverFingerprint && old.port === p.port;
+    if (["connected", "reconnecting"].includes(old.connection.state)) {
+      if (!sameServer) throw new Error(`You are connected to “${old.name}”. Disconnect from it first, then try again.`);
+    } else {
+      old.connection = idle();
+      old.check = unchecked();
+    }
+    Object.assign(old, { port: p.port, proto: p.proto, serverFingerprint: p.serverFingerprint, expiresAt: p.expiresAt ?? null });
+    log(Kind.KindInfo, `Updated server “${old.name}”`, old.id);
+    emit("servers");
+    return { ...clone(old), updated: true };
   }
 
   function previewOf(text: string): InvitePreview {
@@ -403,6 +458,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       relayRegion: custom ? "" : "eu",
       defaultRelay: !custom,
       serverKey: "nodekey:5d2e8b01c7a49f3e6d1b0a85c4e72f93",
+      expiresAt: lower.includes("expiring") ? iso(-86_400_000) : null,
       warnings: custom
         ? ["This server uses a custom relay (relay.lab.internal) instead of the public Tailcat relays. Only continue if you trust whoever sent you this invitation."]
         : [],
@@ -423,6 +479,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     relayHosts?: string[];
     defaultRelay?: boolean;
     serverFingerprint?: string | null;
+    expiresAt?: string | null;
   }): ServerView {
     const s = makeServer({
       id: `mock-new-${nextId++}`,
@@ -432,9 +489,11 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       proto: p.proto as Protocol,
       port: p.port,
       localPort: p.localPort,
+      stablePort: p.localPort || 20_000 + nextId,
+      expiresAt: p.expiresAt ?? null,
       relayHosts: p.relayHosts ?? PUBLIC_RELAY,
       defaultRelay: p.defaultRelay ?? true,
-      serverFingerprint: p.serverFingerprint,
+      serverFingerprint: p.serverFingerprint ?? null,
       addedAt: iso(),
       hasExecutable: !!settings.gameExecutables?.[p.game] || p.game === Type.MinecraftBedrock,
     });
@@ -456,6 +515,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       closingWarning: hosted.some((game) => game.state === "serving")
         ? "Friends playing through this PC will be disconnected."
         : real.some((s) => s.connection.state === "connected") ? "Your game will be disconnected from the server." : null,
+      joinRequests: hosted.reduce((n, game) => n + game.pending.length, 0),
     };
     for (const s of real) {
       const st = s.connection.state;
@@ -467,6 +527,12 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     if (o.connected > 0) o.status = "connected";
     return o;
   }
+
+  const hostView = (): HostConnection => ({
+    endpoint: savedHosts[0] ?? "",
+    configured: savedHosts.length > 0,
+    savedHosts: savedHosts.map((endpoint) => ({ endpoint, name: "" })),
+  });
 
   const api: MockBackend = {
     async version() {
@@ -523,13 +589,30 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       await wait();
       const s = find(id);
       if (!s) throw new Error("server not found");
-      if (s.connection.state === "connecting" || s.connection.state === "connected") throw new Error("already connecting or connected");
+      stopTrying();
+      if (["connecting", "connected", "reconnecting"].includes(s.connection.state)) throw new Error("already connecting or connected");
+      if (s.expiresAt && Date.parse(s.expiresAt) <= Date.now()) {
+        s.connection = idle();
+        s.check = { ...unchecked(), state: "expired", message: "Invitation expired. Ask the host for a new one.", checkedAt: iso() };
+        emit("servers");
+        throw new Error("this invitation has expired; ask the host for a fresh one");
+      }
       runJoin(s);
+    },
+    async keepTrying(id) {
+      await wait();
+      const s = find(id);
+      if (s?.connection.state !== "unreachable") throw new Error("join the server first");
+      stopTrying();
+      trying = id;
+      setConn(s, { keepTryingUntil: iso(-5 * 60_000) });
+      runJoin(s, true);
     },
     async disconnect(id) {
       await wait();
       const s = find(id);
       if (!s) return;
+      stopTrying();
       const was = s.connection.state === "connected";
       const t = timers.get(id);
       if (t) clearTimeout(t);
@@ -571,9 +654,10 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       if (!s) return unchecked();
       s.check = { state: "checking", message: "Checking…", latencyMs: null, path: "", checkedAt: "" };
       emit("servers");
-      schedule(`check-${id}`, Math.max(joinMs / 2, 0), () => {
+      // As in the real backend, the answer is the result and not "checking".
+      return new Promise((resolve) => schedule(`check-${id}`, Math.max(joinMs / 2, 0), () => {
         const knownReachable = id === "mock-survival" || id === "mock-factorio" || id.startsWith("mock-new-");
-        const reachable = s.connection.state === "connected" ? s.connection.gameReachable : knownReachable ? "yes" : "unreachable";
+        const reachable = s.connection.state === "connected" ? s.connection.gameReachable : !knownReachable ? "unreachable" : s.game === Type.Custom ? "unknown" : "yes";
         s.check = reachable === "yes"
           ? { state: "online", message: "Game server answered", latencyMs: id === "mock-factorio" ? 63 : 31, path: id === "mock-factorio" ? "relay" : "direct", checkedAt: iso() }
           : reachable === "no"
@@ -582,12 +666,13 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
               ? { state: "unknown", message: "Agent online, game status unknown", latencyMs: null, path: "", checkedAt: iso() }
               : { state: "unreachable", message: `No response: the server may be offline, or this device is not approved for “${s.name}”`, latencyMs: null, path: "", checkedAt: iso() };
         emit("servers");
-      });
-      return clone(s.check);
+        resolve(clone(s.check));
+      }));
     },
     async checkAll() {
       await wait();
       for (const s of saved) void api.check(s.id);
+      return null;
     },
     async diagnostics(id) {
       await wait();
@@ -614,15 +699,19 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
 
     async previewInvite(text) {
       await wait();
-      return previewOf(text);
+      const preview = previewOf(text);
+      const named = ({ id, name, addedAt }: ServerView) => ({ id, name, addedAt });
+      const known = savedAs(keyOf(text));
+      return { ...preview, saved: known ? named(known) : null, similar: known ? [] : similarTo(preview.name, preview.game).map(named) };
     },
-    async importInvite(text, localPort) {
+    async importInvite(text, localPort, replace) {
       await wait();
       const p = previewOf(text);
       validLocalPort(localPort);
-      return clone(
-        addFrom({ name: p.name, description: p.note, game: p.game, proto: p.proto, port: p.port, localPort, relayHosts: p.relayHosts ?? PUBLIC_RELAY, defaultRelay: p.defaultRelay }),
-      );
+      return importServer({
+        name: p.name, description: p.note, game: p.game, proto: p.proto, port: p.port, localPort, relayHosts: p.relayHosts ?? PUBLIC_RELAY,
+        defaultRelay: p.defaultRelay, serverFingerprint: keyOf(text), expiresAt: p.expiresAt,
+      }, replace);
     },
     async addServer(f: NewServerForm) {
       await wait();
@@ -630,7 +719,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       if (f.address.trim().length < 12) throw new Error("that server address does not look right; copy it again from the owner's message");
       if (!Number.isInteger(f.port) || f.port < 1 || f.port > 65535) throw new Error("the tunnel port must be between 1 and 65535");
       validLocalPort(f.localPort);
-      return clone(addFrom(f));
+      return importServer({ ...f, serverFingerprint: fingerprint(f.address.trim()) });
     },
     async updateServer(id, name, description, localPort) {
       await wait();
@@ -670,21 +759,22 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     async refreshPanelInventory() { return null; },
     async hostConnection(): Promise<HostConnection> {
       await wait();
-      return { endpoint: hostEndpoint, configured: !!hostEndpoint };
+      return hostView();
     },
     async configureHost(endpoint, token): Promise<HostConnection> {
       await wait();
       if (!endpoint.trim()) throw new Error("enter a host endpoint");
-      if (!token.trim() && !hostEndpoint) throw new Error("enter an administrator token for this host");
-      hostEndpoint = endpoint.trim().replace(/\/$/, "");
-      return { endpoint: hostEndpoint, configured: true };
+      const url = endpoint.trim().replace(/\/$/, "");
+      if (!token.trim() && !savedHosts.includes(url)) throw new Error("enter an administrator token for this host");
+      savedHosts = [url, ...savedHosts.filter((saved) => saved !== url)];
+      return hostView();
     },
     async removeHost(endpoint): Promise<HostConnection> {
       await wait();
-      if (endpoint !== hostEndpoint) throw new Error("That host is no longer saved");
-      hostEndpoint = "";
+      if (!savedHosts.includes(endpoint)) throw new Error("That host is no longer saved");
+      savedHosts = savedHosts.filter((saved) => saved !== endpoint);
       hostSnapshot = { games: [], refreshedAt: "" };
-      return { endpoint: "", configured: false };
+      return hostView();
     },
     async hostStatus(): Promise<HostSnapshot> {
       await wait();
@@ -692,7 +782,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     },
     async refreshHost(): Promise<HostSnapshot> {
       await wait();
-      if (!hostEndpoint) throw new Error("configure a host connection first");
+      if (!savedHosts.length) throw new Error("configure a host connection first");
       hostSnapshot = {
         refreshedAt: iso(),
         games: [
@@ -702,12 +792,15 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       };
       return clone(hostSnapshot);
     },
-    async importHostGame(gameID, serverFingerprint) {
+    async importHostGame(gameID, serverFingerprint, replace) {
       await wait();
       const game = hostSnapshot.games.find((g) => g.id === gameID && g.serverFingerprint === serverFingerprint);
       if (!game) throw new Error("refresh host games first");
       const gameType = game.type === "factorio" ? Type.Factorio : game.type === "minecraft-bedrock" ? Type.MinecraftBedrock : Type.MinecraftJava;
-      return clone(addFrom({ name: game.name, description: "Added from your host", game: gameType, proto: GAME_INFO[gameType]?.proto ?? Protocol.TCP, port: GAME_INFO[gameType]?.port ?? 25565, localPort: 0, serverFingerprint: game.serverFingerprint }));
+      return importServer({
+        name: game.name, description: "Added from your host", game: gameType, proto: GAME_INFO[gameType]?.proto ?? Protocol.TCP,
+        port: game.port ?? GAME_INFO[gameType]?.port ?? 25565, localPort: 0, serverFingerprint: game.serverFingerprint,
+      }, replace);
     },
 
     async copyLinkedInvitation(id, serverFingerprint) {
@@ -768,6 +861,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       const game = hostedGame(id);
       const request = pendingRequest(game, requestId);
       game.pending = game.pending.filter((entry) => entry !== request);
+      emit("servers");
     },
     async approveHostedDevice(id, publicKey, label) {
       await wait();

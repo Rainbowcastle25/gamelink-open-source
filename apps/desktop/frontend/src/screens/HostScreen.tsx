@@ -4,8 +4,10 @@ import { Button } from "../components/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Field, inputCls } from "../components/Field";
 import { Header } from "../components/Header";
-import { useStore } from "../lib/store";
-import type { HostConnection, HostSnapshot } from "../lib/types";
+import { Modal } from "../components/Modal";
+import { SimilarServers } from "../components/SimilarServers";
+import { useAppState, useStore } from "../lib/store";
+import type { HostConnection, HostGame, HostSnapshot, SavedServer } from "../lib/types";
 import { LEGACY_AGENT_UPDATE } from "../lib/useHostedGames";
 import { PanelInventory } from "./PanelInventory";
 
@@ -21,6 +23,7 @@ function stateLabel(state: string) {
 
 export function HostScreen() {
   const store = useStore();
+  const { servers } = useAppState();
   const backend = store.backend;
   const [connection, setConnection] = useState<HostConnection | null>(null);
   const [endpoint, setEndpoint] = useState("");
@@ -34,6 +37,7 @@ export function HostScreen() {
   const [error, setError] = useState("");
   const [connectionError, setConnectionError] = useState("");
   const [notice, setNotice] = useState("");
+  const [similar, setSimilar] = useState<{ game: HostGame; servers: SavedServer[] }>();
   const actionBusy = saving || refreshing || importing !== null;
 
   // Opening this screen reads local connection metadata only. Network requests
@@ -102,14 +106,23 @@ export function HostScreen() {
     }
   }
 
-  async function addGame(id: string, serverFingerprint: string) {
+  /** Asks first if this could be the new address of a server that is saved already. */
+  function chooseGame(game: HostGame) {
+    const saved = servers.filter((s) => !s.demo);
+    const sameName = saved.filter((s) => s.game === game.type && s.name.trim().toLowerCase() === game.name.trim().toLowerCase());
+    if (sameName.length && !saved.some((s) => s.serverFingerprint === game.serverFingerprint)) setSimilar({ game, servers: sameName });
+    else void addGame(game);
+  }
+
+  async function addGame({ id, serverFingerprint }: HostGame, replace?: string) {
+    setSimilar(undefined);
     setImporting(id);
     setError("");
     setNotice("");
     try {
-      const server = await backend.importHostGame(id, serverFingerprint);
+      const server = await backend.importHostGame(id, serverFingerprint ?? "", replace);
       await store.refreshServers();
-      setNotice(`${server.name} was added to your servers.`);
+      setNotice(server.updated ? `${server.name} is in your servers, and its address is up to date.` : `${server.name} was added to your servers.`);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -168,6 +181,21 @@ export function HostScreen() {
         />
       )}
 
+      {similar && (
+        <Modal
+          title={`Add ${similar.game.name}`}
+          onClose={() => setSimilar(undefined)}
+          footer={
+            <>
+              <Button variant="ghost" onClick={() => setSimilar(undefined)}>Cancel</Button>
+              <Button variant="primary" onClick={() => void addGame(similar.game)}>Add as new</Button>
+            </>
+          }
+        >
+          <SimilarServers similar={similar.servers} busy={actionBusy} onReplace={(id) => void addGame(similar.game, id)} />
+        </Modal>
+      )}
+
       <PanelInventory backend={backend} />
 
       <section className="rounded-xl border border-line bg-surface p-5">
@@ -206,7 +234,7 @@ export function HostScreen() {
                     {game.legacyAgent && <p className="mt-1 text-sm text-muted">{LEGACY_AGENT_UPDATE}</p>}
                   </div>
                 </div>
-                <Button variant="primary" size="sm" loading={importing === game.id} disabled={actionBusy || game.disabled || game.legacyAgent || !game.serverFingerprint} onClick={() => void addGame(game.id, game.serverFingerprint ?? "")}>Add to GameLink</Button>
+                <Button variant="primary" size="sm" loading={importing === game.id} disabled={actionBusy || game.disabled || game.legacyAgent || !game.serverFingerprint} onClick={() => chooseGame(game)}>Add to GameLink</Button>
               </article>
             ))}
           </div>

@@ -2,6 +2,7 @@ import type {
   ActivityEvent,
   AgentUpdateProgress,
   CheckView,
+  CreatedGame,
   HostConnection,
   HostSnapshot,
   PanelConnection,
@@ -48,16 +49,21 @@ export interface Backend {
 
   /** Returns as soon as the attempt has begun; progress arrives via onUpdate / servers(). */
   join(id: string): Promise<void>;
+  /** Also cancels an attempt, and "Keep trying". */
   disconnect(id: string): Promise<void>;
+  /** Repeats an attempt that got no answer, for a few minutes or until any other action. */
+  keepTrying(id: string): Promise<void>;
   removeServer(id: string): Promise<void>;
   /** Starts a connected server's game; says whether it was told to join by itself. */
   launchGame(id: string): Promise<LaunchResult>;
   check(id: string): Promise<CheckView>;
-  checkAll(): Promise<void>;
+  /** Resolves to a sentence about servers that were left out, if any. */
+  checkAll(): Promise<string | null>;
   diagnostics(id: string): Promise<string>;
 
   previewInvite(text: string): Promise<InvitePreview>;
-  importInvite(text: string, localPort: number): Promise<ServerView>;
+  /** Updates the server if it is saved. `replace` gives a saved server with the same name this new address. */
+  importInvite(text: string, localPort: number, replace?: string): Promise<ServerView>;
   addServer(form: NewServerForm): Promise<ServerView>;
   updateServer(id: string, name: string, description: string, localPort: number): Promise<ServerView>;
   updateSettings(v: SettingsView): Promise<SettingsView>;
@@ -70,14 +76,14 @@ export interface Backend {
   removeHost(endpoint: string): Promise<HostConnection>;
   hostStatus(): Promise<HostSnapshot>;
   refreshHost(): Promise<HostSnapshot>;
-  importHostGame(gameID: string, serverFingerprint: string): Promise<ServerView>;
+  importHostGame(gameID: string, serverFingerprint: string, replace?: string): Promise<ServerView>;
   copyLinkedInvitation(id: string, serverFingerprint: string): Promise<void>;
   approveLinkedRequest(id: string, serverFingerprint: string, request: PendingDevice, label: string): Promise<void>;
   dismissLinkedRequest(id: string, serverFingerprint: string, request: PendingDevice): Promise<void>;
 
   hostedGames(): Promise<HostedGame[]>;
-  createHostedGame(form: HostedGameForm): Promise<{ id: string }>;
-  shareLanWorld(world: LanWorld): Promise<{ id: string }>;
+  createHostedGame(form: HostedGameForm): Promise<CreatedGame>;
+  shareLanWorld(world: LanWorld): Promise<CreatedGame>;
   scanLanWorlds(): Promise<LanWorld[]>;
   stopLanScan(): Promise<void>;
   approveHostedRequest(id: string, requestId: number, label: string): Promise<void>;
@@ -147,6 +153,7 @@ export const backend: Backend = {
   clearActivity: lazy((b) => b.clearActivity.bind(b)),
   join: lazy((b) => b.join.bind(b)),
   disconnect: lazy((b) => b.disconnect.bind(b)),
+  keepTrying: lazy((b) => b.keepTrying.bind(b)),
   removeServer: lazy((b) => b.removeServer.bind(b)),
   launchGame: lazy((b) => b.launchGame.bind(b)),
   check: lazy((b) => b.check.bind(b)),

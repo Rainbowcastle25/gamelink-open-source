@@ -2,6 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ImportInviteModal } from "../components/ImportInviteModal";
 import { SettingsPanel } from "../components/SettingsPanel";
+import { Toaster } from "../components/Toaster";
 import { createMockBackend } from "../lib/mockBackend";
 import { renderApp } from "../test/utils";
 import { DashboardScreen } from "./DashboardScreen";
@@ -31,7 +32,7 @@ describe("Import invitation flow", () => {
     expect(confirm).toBeEnabled();
 
     await user.click(confirm);
-    await waitFor(() => expect(importInvite).toHaveBeenCalledWith("glink1.survival-invite-0001", 0));
+    await waitFor(() => expect(importInvite).toHaveBeenCalledWith("glink1.survival-invite-0001", 0, undefined));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 
@@ -51,7 +52,7 @@ describe("Import invitation flow", () => {
     await user.clear(port);
     await user.type(port, "25570");
     await user.click(screen.getByRole("button", { name: "Add server" }));
-    await waitFor(() => expect(importInvite).toHaveBeenCalledWith("glink1.survival-invite-0001", 25570));
+    await waitFor(() => expect(importInvite).toHaveBeenCalledWith("glink1.survival-invite-0001", 25570, undefined));
   });
 
   it("shows a plain-language error for an invalid invitation and never enables the button", async () => {
@@ -76,15 +77,52 @@ describe("Import invitation flow", () => {
 
   it("shows a backend error from the final import inline and keeps the dialog open", async () => {
     const backend = createMockBackend({ delayMs: 0, joinMs: 0 });
-    vi.spyOn(backend, "importInvite").mockRejectedValue(new Error("this server is already saved"));
+    vi.spyOn(backend, "importInvite").mockRejectedValue(new Error("too many saved servers (limit 64)"));
     const onClose = vi.fn();
     const { user } = renderApp(<ImportInviteModal onClose={onClose} />, { backend });
     await user.click(screen.getByLabelText("Invitation"));
     await user.paste("glink1.survival-invite-0001");
     await screen.findByText("Weekend Minecraft");
     await user.click(screen.getByRole("button", { name: "Add server" }));
-    expect(await screen.findByText("This server is already saved.")).toBeInTheDocument();
+    expect(await screen.findByText("Too many saved servers (limit 64).")).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("updates a server that is saved already instead of adding it twice", async () => {
+    const backend = createMockBackend({ delayMs: 0, joinMs: 0, seed: false });
+    const first = await backend.importInvite("glink1.survival-invite-0001", 25570);
+    await backend.updateServer(first.id, "My world", "", 25570);
+    const onClose = vi.fn();
+    const { user } = renderApp(<ImportInviteModal onClose={onClose} />, { backend });
+    await user.click(screen.getByLabelText("Invitation"));
+    await user.paste("glink1.survival-invite-0001");
+    expect(await screen.findByText(/You already have this server as “My world”/)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Local port/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Update server" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(await backend.servers()).toMatchObject([{ id: first.id, name: "My world", localPort: 25570 }]);
+  });
+
+  it.each([["Replace", 1], ["Add as new", 2]])("asks about a new invitation with a known name: %s", async (choice, count) => {
+    const backend = createMockBackend({ delayMs: 0, joinMs: 0, seed: false });
+    const old = await backend.importInvite("glink1.survival-invite-0001", 0);
+    const importInvite = vi.spyOn(backend, "importInvite");
+    const { user } = renderApp(<ImportInviteModal onClose={() => {}} />, { backend });
+    await user.click(screen.getByLabelText("Invitation"));
+    await user.paste("glink1.survival-rotated-0002");
+    const question = await screen.findByRole("group", { name: "Server with the same name" });
+    expect(question).toHaveTextContent("anyone can choose this name");
+    expect(importInvite).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: new RegExp(`^${choice}`) }));
+    await waitFor(() => expect(importInvite).toHaveBeenCalledWith("glink1.survival-rotated-0002", 0, choice === "Replace" ? old.id : undefined));
+    expect(await backend.servers()).toHaveLength(count);
+  });
+
+  it("says until when an invitation works", async () => {
+    const { user } = renderApp(<ImportInviteModal onClose={() => {}} />);
+    await user.click(screen.getByLabelText("Invitation"));
+    await user.paste("glink1.expiring-invite-0001");
+    expect(await screen.findByText(/^Works until /)).toBeInTheDocument();
   });
 });
 
@@ -199,11 +237,28 @@ describe("Settings", () => {
 
   it("reverts the toggle and reports the error when the backend refuses", async () => {
     const backend = createMockBackend({ delayMs: 0, joinMs: 0 });
-    vi.spyOn(backend, "updateSettings").mockRejectedValue(new Error("minecraft-java: that file does not exist"));
-    const { user } = renderApp(<SettingsPanel />, { backend });
+    let refuse!: () => void;
+    vi.spyOn(backend, "updateSettings").mockReturnValue(new Promise((_, reject) => { refuse = () => reject(new Error("minecraft-java: that file does not exist")); }));
+    const { user } = renderApp(<><SettingsPanel /><Toaster /></>, { backend });
     const toggle = await screen.findByRole("switch", { name: "Check servers on startup" });
+    expect(toggle).toBeChecked();
     await user.click(toggle);
+    expect(toggle).not.toBeChecked();
+    refuse();
     await waitFor(() => expect(toggle).toBeChecked());
+    expect(screen.getByText("minecraft-java: that file does not exist")).toBeInTheDocument();
+  });
+
+  it("offers notifications about join requests and says when a setting waits for the next join", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    const update = vi.spyOn(backend, "updateSettings");
+    const { user } = renderApp(<SettingsPanel />, { backend });
+    const toggle = await screen.findByRole("switch", { name: "Notify me when someone wants to join" });
+    expect(toggle).not.toBeChecked();
+    await user.click(toggle);
+    await waitFor(() => expect(update).toHaveBeenCalledWith(expect.objectContaining({ joinRequestNotifications: true })));
+    await user.click(screen.getByRole("button", { name: "Advanced" }));
+    expect(screen.getAllByText(/Applies the next time you join/)).toHaveLength(2);
   });
 
   it("Browse saves the picked executable through updateSettings", async () => {
@@ -252,7 +307,7 @@ describe("Dashboard and demo servers", () => {
     const { user } = renderApp(<DashboardScreen />);
     const card = await screen.findByRole("article", { name: "Creative Realm" });
     await user.click(within(card).getByRole("button", { name: "Join only" }));
-    expect(await within(card).findByText(/may be offline, or this device has not been approved/i)).toBeInTheDocument();
+    expect(await within(card).findByText(/has not approved you yet, or the server is offline/i)).toBeInTheDocument();
   });
 
   it("shows an empty state with Import invitation when there are no servers", async () => {

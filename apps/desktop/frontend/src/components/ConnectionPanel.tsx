@@ -1,6 +1,7 @@
 import { Info, LoaderCircle, Play, Route, TriangleAlert, Unplug } from "lucide-react";
 import type { ReactNode } from "react";
-import { formatMs } from "../lib/format";
+import { formatMs, formatTime } from "../lib/format";
+import { useAppState } from "../lib/store";
 import type { ServerView } from "../lib/types";
 import { Button } from "./Button";
 import { CopyButton } from "./CopyButton";
@@ -12,9 +13,13 @@ interface Props {
   joining?: boolean;
   onDisconnect?: () => void;
   onRetry?: () => void;
+  onKeepTrying?: () => void;
   onLaunch?: () => void;
   onOpenRequests?: () => void;
 }
+
+/** Games that normally answer GameLink's check while they run. For others, silence means nothing. */
+const answersChecks = (game: string) => game === "factorio" || game === "minecraft-bedrock";
 
 function pathText(path: string): string {
   if (path === "direct") return "Direct connection";
@@ -31,8 +36,22 @@ function Note({ children }: { children: ReactNode }) {
   );
 }
 
+function Hint({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex items-start gap-2.5 text-[13px] text-muted">
+      <Info className="mt-0.5 size-4 shrink-0 text-accent" aria-hidden />
+      <p>{children}</p>
+    </div>
+  );
+}
+
+function CopyKey() {
+  const { identity } = useAppState();
+  return identity && <CopyButton text={identity.publicKey} label="Copy your key" size="sm" />;
+}
+
 /** The live part of a card: address, path, warnings, instructions, or a clear explanation of what went wrong. */
-export function ConnectionPanel({ server, joining, onDisconnect, onRetry, onLaunch, onOpenRequests }: Props) {
+export function ConnectionPanel({ server, joining, onDisconnect, onRetry, onKeepTrying, onLaunch, onOpenRequests }: Props) {
   const c = server.connection;
   const state = joining && c.state === "disconnected" ? "connecting" : c.state;
   // The synced list entry follows the port the tunnel actually bound.
@@ -49,6 +68,21 @@ export function ConnectionPanel({ server, joining, onDisconnect, onRetry, onLaun
     </div>
   );
 
+  if (c.keepTryingUntil && (state === "connecting" || state === "unreachable")) {
+    return (
+      <div className="space-y-3">
+        <div className="flex items-start gap-3 text-[13px] leading-relaxed text-muted" role="status">
+          <LoaderCircle className="mt-0.5 size-4 shrink-0 animate-spin-slow text-accent" aria-hidden />
+          <p>
+            No answer yet. GameLink keeps trying until {formatTime(c.keepTryingUntil)} and connects as soon as the server answers. Ask the host to open People in GameLink and
+            approve your request.
+          </p>
+        </div>
+        <CopyKey />
+      </div>
+    );
+  }
+
   if (state === "connecting") {
     return (
       <div className="flex items-center gap-3 text-[13px] text-muted" role="status">
@@ -58,18 +92,36 @@ export function ConnectionPanel({ server, joining, onDisconnect, onRetry, onLaun
     );
   }
 
+  if (state === "unreachable" && c.retrying) {
+    return (
+      <ErrorState
+        variant="inline"
+        tone="warn"
+        title="Connection lost"
+        message="You were connected, but the server stopped answering. It may be restarting or offline, or the host removed your access. GameLink keeps trying and reconnects by itself."
+      />
+    );
+  }
+
   if (state === "unreachable") {
     return (
       <ErrorState
         variant="inline"
         tone="warn"
         title="No response"
-        message="The server may be offline, or this device has not been approved for this game. Send the owner your public key (Requests tab)."
+        message="The host has not approved you yet, or the server is offline. Ask the host to start the server and to approve your request under People in GameLink. They can compare it with your key."
         onRetry={onRetry}
+        retryLabel="Try again"
       >
+        {onKeepTrying && (
+          <Button size="sm" onClick={onKeepTrying} title="Repeats the attempt for five minutes">
+            Keep trying
+          </Button>
+        )}
+        <CopyKey />
         {onOpenRequests && (
           <Button size="sm" variant="ghost" onClick={onOpenRequests}>
-            Open Requests
+            Open People
           </Button>
         )}
       </ErrorState>
@@ -78,6 +130,18 @@ export function ConnectionPanel({ server, joining, onDisconnect, onRetry, onLaun
 
   if (state === "error") {
     return <ErrorState variant="inline" title="Could not connect" message={c.message || "The connection failed."} onRetry={onRetry} />;
+  }
+
+  // Only an expired invitation shows a panel without a connection.
+  if (state === "disconnected") {
+    return (
+      <ErrorState
+        variant="inline"
+        tone="warn"
+        title="Invitation expired"
+        message="The host set an end date for this invitation, and it has passed. Ask the host for a new one, then import it here."
+      />
+    );
   }
 
   // connected or reconnecting
@@ -116,15 +180,14 @@ export function ConnectionPanel({ server, joining, onDisconnect, onRetry, onLaun
         {c.reconnects > 0 && <span>{c.reconnects === 1 ? "Reconnected once" : `Reconnected ${c.reconnects} times`}</span>}
       </div>
 
-      {(c.simulated || server.demo) && (
-        <div className="flex items-start gap-2.5 text-[13px] text-muted">
-          <Info className="mt-0.5 size-4 shrink-0 text-accent" aria-hidden />
-          This is a simulated connection. Demo servers are samples: no network traffic is sent.
-        </div>
-      )}
+      {(c.simulated || server.demo) && <Hint>This is a simulated connection. Demo servers are samples: no network traffic is sent.</Hint>}
 
-      {c.gameReachable === "no" && <Note>Connected to the server, but the game server is not accepting connections - is it running?</Note>}
-      {c.gameReachable !== "yes" && c.gameReachable !== "no" && !c.simulated && !server.demo && <Note>GameLink is connected, but the game server status is unknown. The game endpoint has not responded to a check yet.</Note>}
+      {c.gameReachable === "no" && <Note>You are connected to the host, but the game server is not running. Ask the host to start it.</Note>}
+      {c.gameReachable !== "yes" && c.gameReachable !== "no" && !c.simulated && !server.demo && (answersChecks(server.game) ? (
+        <Note>You are connected to the host, but the game has not answered yet. It may still be starting. If you cannot join, ask the host.</Note>
+      ) : (
+        <Hint>You are connected to the host. This game does not tell GameLink whether it is running, so just try to join.</Hint>
+      ))}
       {c.oversizeDrops > 0 && (
         <Note>
           {c.oversizeDrops === 1 ? "1 oversized UDP packet was dropped" : `${c.oversizeDrops} oversized UDP packets were dropped`}. GameLink can carry UDP packets up to 1232 bytes; larger
