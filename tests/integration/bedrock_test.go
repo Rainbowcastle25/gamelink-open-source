@@ -19,9 +19,8 @@ import (
 	"github.com/gamelink-project/gamelink/shim/transport"
 )
 
-// Uses the shipped Rust host and real encrypted Tailcat path. The BDS endpoint
-// is synthetic: this proves forwarding and health, not a real Minecraft join.
-func TestDesktopBedrockSignalingMediaAndGameHealth(t *testing.T) {
+func syntheticBedrock(t *testing.T) (netip.AddrPort, *atomic.Bool) {
+	t.Helper()
 	var online atomic.Bool
 	online.Store(true)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,6 +55,13 @@ func TestDesktopBedrockSignalingMediaAndGameHealth(t *testing.T) {
 			_, _ = media.WriteToUDPAddrPort(buf[:n], src)
 		}
 	}()
+	return dest, &online
+}
+
+// Uses the shipped Rust host and real encrypted Tailcat path. The BDS endpoint
+// is synthetic: this proves forwarding and health, not a real Minecraft join.
+func TestDesktopBedrockSignalingMediaAndGameHealth(t *testing.T) {
+	dest, online := syntheticBedrock(t)
 	env := newAgentEnv(t, startRelay(t))
 	env.addGame("bedrock", games.MinecraftBedrock, games.UDP, 19132, dest)
 	identity, pub := newKey()

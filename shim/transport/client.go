@@ -547,6 +547,7 @@ func (t *Tunnel) healthLoop() {
 	tick := time.NewTicker(t.opts.HealthInterval)
 	defer tick.Stop()
 	fails := 0
+	probed, wasInUse := time.Now(), false // Join has just probed
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -566,13 +567,18 @@ func (t *Tunnel) healthLoop() {
 		}
 		if err == nil {
 			fails = 0
-			var m measurement
+			m := measurement{gameReachable: t.gameReachable()}
 			applyPing(&m, res)
-			var probeErr error
-			m.gameReachable, probeErr = probeEndpoint(t.ctx, cl, t.opts, &t.factorio)
-			if probeErr == nil && t.opts.dialsGamePort() {
-				t.dialFails.Store(0) // the tunnel carries new connections again
+			inUse := t.inUse()
+			if t.probeDue(m.gameReachable, inUse, wasInUse, time.Since(probed)) {
+				var probeErr error
+				m.gameReachable, probeErr = probeEndpoint(t.ctx, cl, t.opts, &t.factorio)
+				probed = time.Now()
+				if probeErr == nil && t.opts.dialsGamePort() {
+					t.dialFails.Store(0) // the tunnel carries new connections again
+				}
 			}
+			wasInUse = inUse
 			t.setStatus(func(s *Status) {
 				s.Path, s.Relay = m.path, m.relay
 				s.LatencyKnown, s.LatencyMS = true, float64(m.latency)/float64(time.Millisecond)
@@ -588,8 +594,31 @@ func (t *Tunnel) healthLoop() {
 		if fails >= 2 || t.dialFails.Load() >= 2 {
 			fails = 0
 			t.reconnect()
+			probed = time.Now() // reconnecting probes too
 		}
 	}
+}
+
+func (t *Tunnel) gameReachable() string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.status.GameReachable
+}
+
+// probeDue reports whether to ask the game itself for an answer. For most games
+// that opens a new connection to it, so ask rarely while all is well, and not
+// at all while a player's own session shows that the game is up.
+func (t *Tunnel) probeDue(last string, inUse, wasInUse bool, since time.Duration) bool {
+	if !t.opts.dialsGamePort() || last == "no" || t.dialFails.Load() > 0 {
+		return true
+	}
+	if !inUse && wasInUse {
+		return true // the game may have stopped
+	}
+	// A Bedrock media stream stays open for minutes after the game goes away,
+	// so it proves less than an open TCP session does.
+	quiet := !inUse || t.opts.Game == games.MinecraftBedrock
+	return quiet && since >= 12*t.opts.HealthInterval
 }
 
 // inUse reports whether a game has a session that a new client would end.
@@ -626,8 +655,12 @@ func (t *Tunnel) revive(cl *tailcat.Client) bool {
 // does not. The host's side of the encryption is lost when it restarts.
 func (t *Tunnel) carriesTraffic(ctx context.Context, cl *tailcat.Client, received int64) bool {
 	if t.opts.dialsGamePort() {
-		_, err := probeEndpoint(ctx, cl, t.opts, &t.factorio)
-		return err == nil
+		reachable, err := probeEndpoint(ctx, cl, t.opts, &t.factorio)
+		if err != nil {
+			return false
+		}
+		t.setStatus(func(s *Status) { s.GameReachable = reachable })
+		return true
 	}
 	// UDP has no universal probe, so wait for the game's own replies.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -787,6 +820,9 @@ func probeEndpoint(ctx context.Context, cl *tailcat.Client, opts TunnelOptions, 
 	}
 	defer c.Close()
 	reachable := probeGame(c)
+	if reachable == "unknown" && opts.Game == games.MinecraftJava {
+		reachable = probeJava(c, opts.TunnelPort)
+	}
 	return reachable, ctx.Err()
 }
 

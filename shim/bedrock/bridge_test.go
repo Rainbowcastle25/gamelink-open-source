@@ -45,7 +45,7 @@ func TestHostPreservesResponsesAndPinsMedia(t *testing.T) {
 			defer host.Close()
 			client, server := net.Pipe()
 			defer client.Close()
-			go host.Handle(server)
+			go host.Handle(server, func() {})
 			_ = client.SetDeadline(time.Now().Add(5 * time.Second))
 			req := request{Method: http.MethodPost, URI: "/v1/join/opaque%2Fid?x=1", Body: []byte("v=0\r\na=candidate:a 1 UDP 1 127.0.0.1 9 typ host\r\n")}
 			if tc.name == "metadata" {
@@ -98,7 +98,11 @@ func TestClientPreservesSignedSDPAndRelaysDatagrams(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer host.Close()
-	client := NewClient(context.Background(), func(context.Context) (net.Conn, error) { a, b := net.Pipe(); go host.Handle(b); return a, nil })
+	client := NewClient(context.Background(), func(context.Context) (net.Conn, error) {
+		a, b := net.Pipe()
+		go host.Handle(b, func() {})
+		return a, nil
+	})
 	defer client.Close()
 	local := httptest.NewServer(client)
 	defer local.Close()

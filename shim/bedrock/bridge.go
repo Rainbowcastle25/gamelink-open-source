@@ -311,7 +311,10 @@ func NewHost(dest netip.AddrPort, first, last uint16) (*Host, error) {
 	return &Host{dest: dest, first: first, last: last, ctx: ctx, cancel: cancel, http: &http.Client{Transport: transport, Timeout: signalingTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 func (h *Host) Close() { h.cancel(); h.http.CloseIdleConnections() }
-func (h *Host) Handle(stream net.Conn) {
+
+// Handle serves one signaling stream. It calls offered when the player asks to
+// join, which a capability check does not.
+func (h *Host) Handle(stream net.Conn, offered func()) {
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(signalingTimeout))
 	var req request
@@ -322,6 +325,7 @@ func (h *Host) Handle(stream net.Conn) {
 	var socket *net.UDPConn
 	var targets []netip.AddrPort
 	if req.Method == http.MethodPost {
+		offered()
 		// The routing socket picks a real server-facing interface, including
 		// loopback for a BDS running alongside the agent.
 		route, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(h.dest))

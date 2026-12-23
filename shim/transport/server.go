@@ -409,8 +409,7 @@ func (g *GameServer) onTCP(port uint16) func(net.Conn) {
 			return
 		}
 		if g.bedrockHost != nil {
-			g.recordSession(c.RemoteAddr())
-			g.bedrockHost.Handle(c)
+			g.bedrockHost.Handle(c, func() { g.recordSession(c.RemoteAddr()) })
 			return
 		}
 		if g.opts.AllowTCPDial != nil && !g.opts.AllowTCPDial() {
@@ -429,8 +428,8 @@ func (g *GameServer) onTCP(port uint16) func(net.Conn) {
 			return
 		}
 		defer g.conns.remove(dst)
-		g.recordSession(c.RemoteAddr())
-		tailcat.ProxyConns(c, dst) // closes both when finished
+		game := newPlayConn(dst, g.opts.Game, func() { g.recordSession(c.RemoteAddr()) })
+		tailcat.ProxyConns(c, game) // closes both when finished
 	}
 }
 

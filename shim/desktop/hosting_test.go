@@ -107,7 +107,8 @@ func TestDesktopHostAccessAndRevocation(t *testing.T) {
 	echoOn := func(c net.Conn) {
 		t.Helper()
 		c.SetDeadline(time.Now().Add(5 * time.Second))
-		payload := []byte("desktop-hosted echo")
+		// A Minecraft Java login, because only logins count as play.
+		payload := []byte("\x10\x00\xff\x05\x09127.0.0.1\x63\xdd\x02desktop-hosted echo")
 		if _, err := c.Write(payload); err != nil {
 			t.Fatal(err)
 		}

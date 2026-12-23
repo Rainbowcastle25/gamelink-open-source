@@ -154,7 +154,9 @@ network runtime. Every game session lives inside one Tailcat client. After two
 missed checks the runtime gives that client up to 30 seconds to recover while a
 session is open, so a short network drop does not end the game. If it stays
 silent, or nothing is open, the runtime closes it and connects a new one. Two
-clients never run with the same device key for one tunnel. Disconnecting waits
+clients never run with the same device key for one tunnel. The runtime also asks
+the game itself for an answer: once a minute while all is well, not while a TCP
+session is open, and on every check while the game is down. Disconnecting waits
 up to a second for open connections to end on the host.
 Sample servers use only Rust timers and never open sockets.
 

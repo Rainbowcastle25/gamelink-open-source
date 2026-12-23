@@ -208,6 +208,11 @@ address (normally `127.0.0.1:25565`). Each saved server keeps the same local
 port between sessions. If that port is busy, GameLink shows the temporary
 address for this connection and keeps the stable port for the next join. ✅
 
+For Minecraft Java, **Check** asks the server for its status, as the game's own
+server list does. The card shows **Online** when it answers. A server with
+`enable-status=false` never answers, so its card shows **Agent online, game
+status unknown** although players can join.
+
 For Factorio, **Check** sends a UDP ping through the tunnel using your approved
 device. The card shows **Online** when Factorio replies and **Agent online,
 game status unknown** when the agent answers but the ping is inconclusive.

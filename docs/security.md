@@ -153,8 +153,10 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
   stays open until that share pauses. Established streams close when sharing
   pauses.
 - **People** displays pending requests from the shared Tailcat refusal
-  mechanism. The app records the time of the last authorized game connection
-  locally for approved devices.
+  mechanism. The app records locally when each approved device last started to
+  play: a login for Minecraft Java, a join offer for Bedrock, the first game
+  packet for Factorio and the first data sent for other games. Server checks
+  and server list refreshes do not count.
 
 ## Known limitations and risks (read these)
 
