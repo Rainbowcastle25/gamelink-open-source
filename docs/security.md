@@ -186,7 +186,8 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
    people you trust.
 6. **DPAPI binds the identity file to the Windows user.** Copying the file to
    another PC or user will not work; you must create a new identity and ask the
-   host to approve it again. That is intentional.
+   host to approve it again. That is intentional. GameLink offers this when it
+   starts, and renames the old file to `identity-old-<date>-<n>.json`.
 7. **Local-machine exposure.** Any program on the friend's PC can connect to the
    loopback listener while it is open (loopback is not a security boundary
    against local software). On a shared computer, remember to disconnect.

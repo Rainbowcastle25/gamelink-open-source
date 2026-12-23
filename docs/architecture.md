@@ -151,14 +151,17 @@ mutex while waiting, so disconnect and shutdown can cancel it.
 Go owns generation-indexed tunnels, bounded probes and their cancellation/
 closure barriers. Callback producers write into a coalesced mailbox, never call
 back into Rust, and retain a terminal result separately from latest status.
-Rust drains statuses before completions every 100 ms, rejects stale generations,
+Rust drains statuses before completions, every 100 ms while a connection or
+check is pending and otherwise once a second. It rejects stale generations,
 and explicitly releases each completed probe. A stop removes the generation's
 mailbox slot, cancels and joins an outstanding start, then closes its returned
 tunnel. Other commands continue meanwhile, but a replacement is refused until
 the stop has finished. Shutdown closes everything at once and waits for all of
 it. A stale stop cannot touch another generation. No application mutex is needed
 by Go callbacks. Replacement starts occur only after the old resource closes.
-A 15-second frontend poll remains for counters and missed events. The
+A 15-second frontend poll remains for counters and missed events. Frontend
+polling stops while the window is hidden; hosting and shared LAN worlds do not
+depend on it. The
 five-second tunnel health check and reconnect behavior remain in the Go
 network runtime. Every game session lives inside one Tailcat client. After two
 missed checks the runtime gives that client up to 30 seconds to recover while a
