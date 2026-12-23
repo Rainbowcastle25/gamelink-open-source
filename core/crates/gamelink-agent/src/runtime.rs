@@ -920,23 +920,29 @@ mod tests {
         assert_eq!(about("runtime.json is being saved again"), 1, "{logged:?}");
     }
 
+    // Counts instead of timing: every poll after the first asks Go for requests.
     #[test]
     fn idle_passes_do_not_drain_logs_unless_verbose() {
-        for (verbose, expected) in [(false, 1..=2), (true, 5..=20)] {
-            let dir = tempfile::tempdir().unwrap();
-            write_games(dir.path(), json!([]));
+        for verbose in [false, true] {
+            let dir = dir_with_game(&[KEY_A]);
             let script = script();
-            let _bridge = fake(&script);
             let stopping = Arc::new(AtomicBool::new(false));
             let signal = stopping.clone();
-            let timer = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(950));
-                signal.store(true, Ordering::Relaxed);
-            });
+            let extra = Rc::new(RefCell::new(0));
+            let seen = extra.clone();
+            script.borrow_mut().on_logs = Some(Box::new(move |calls| {
+                if signal.load(Ordering::Relaxed) {
+                    return; // The final drain at shutdown.
+                }
+                let calls_to =
+                    |method: &str| calls.iter().filter(|c| c["method"] == method).count();
+                let (drains, polls) = (calls_to("logs"), calls_to("requests") + 1);
+                *seen.borrow_mut() = drains - polls;
+                signal.store(drains > polls || polls == 3, Ordering::Relaxed);
+            }));
+            let _bridge = fake(&script);
             serve(dir.path(), &stopping, verbose).unwrap();
-            timer.join().unwrap();
-            let drained = count(&script, "logs");
-            assert!(expected.contains(&drained), "verbose {verbose}: {drained}");
+            assert_eq!(*extra.borrow() > 0, verbose);
         }
     }
 
