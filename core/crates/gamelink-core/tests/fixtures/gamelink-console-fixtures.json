@@ -1,20 +1,5 @@
 [
   {
-    "error": true,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "dj0wDQphPWZpbmdlcnByaW50Om9wYXF1ZQ0K",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
-    "method": "console.candidates_rewrite",
-    "output": {
-      "data": "",
-      "targets": []
-    }
-  },
-  {
     "error": false,
     "input": {
       "allowed": "192.0.2.4",
@@ -27,23 +12,6 @@
     "output": {
       "data": "dj0wDQphPWZpbmdlcnByaW50Om9wYXF1ZQ0K",
       "targets": []
-    }
-  },
-  {
-    "error": false,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "YT1jYW5kaWRhdGU6MQkxIFVEUCAxMjMgMTkyLjAuMi40CTQwMDAgdHlwIGhvc3QNCg==",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
-    "method": "console.candidates_rewrite",
-    "output": {
-      "data": "YT1jYW5kaWRhdGU6MQkxIFVEUCAxMjMgMTkyLjAuMi44CTUwMDAgdHlwIGhvc3QNCg==",
-      "targets": [
-        "192.0.2.4:4000"
-      ]
     }
   },
   {
@@ -72,44 +40,12 @@
       "last": 4010,
       "relay": "192.0.2.8:5000"
     },
-    "method": "console.candidates_rewrite",
-    "output": {
-      "data": "Y2FuZGlkYXRlOmYgMSB1ZHAgMSAxOTIuMC4yLjggNTAwMCB0eXAgaG9zdCBnZW5lcmF0aW9uIDA=",
-      "targets": [
-        "192.0.2.4:4001"
-      ]
-    }
-  },
-  {
-    "error": false,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "Y2FuZGlkYXRlOmYgMSB1ZHAgMSA6OmZmZmY6MTkyLjAuMi40IDQwMDEgdHlwIGhvc3QgZ2VuZXJhdGlvbiAw",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
     "method": "console.candidates_map",
     "output": {
       "data": "Y2FuZGlkYXRlOmYgMSB1ZHAgMSAxOTIuMC4yLjggNTAwMCB0eXAgaG9zdCBnZW5lcmF0aW9uIDA=",
       "targets": [
         "192.0.2.4:4001"
       ]
-    }
-  },
-  {
-    "error": true,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "YT1jYW5kaWRhdGU6MSAxIHVkcCAxIDE5Mi4wLjIuNCA0MDAwIHR5cCBob3N0CmE9Y2FuZGlkYXRlOjIgMSB1ZHAgMSAxMC4wLjAuMyA0MDAxIHR5cCBob3N0CmE9Y2FuZGlkYXRlOjMgMSB0Y3AgMSBmZDAwOjozIDQwMDIgdHlwIGhvc3QK",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
-    "method": "console.candidates_rewrite",
-    "output": {
-      "data": "",
-      "targets": []
     }
   },
   {
@@ -138,37 +74,7 @@
       "last": 4010,
       "relay": "192.0.2.8:5000"
     },
-    "method": "console.candidates_rewrite",
-    "output": {
-      "data": "",
-      "targets": []
-    }
-  },
-  {
-    "error": true,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "IEE9Q0FORElEQVRFOjEgMSBVRFAgMTIzIDE5Mi4wLjIuNCA0MDAwIHR5cCBob3N0",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
     "method": "console.candidates_map",
-    "output": {
-      "data": "",
-      "targets": []
-    }
-  },
-  {
-    "error": true,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "YT1yZW1vdGUtY2FuZGlkYXRlczoxIDE5Mi4wLjIuNCA0MDAw",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
-    "method": "console.candidates_rewrite",
     "output": {
       "data": "",
       "targets": []
@@ -198,21 +104,6 @@
       "last": 4010,
       "relay": "192.0.2.8:5000"
     },
-    "method": "console.candidates_rewrite",
-    "output": {
-      "data": "",
-      "targets": []
-    }
-  },
-  {
-    "error": true,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "Y2FuZGlkYXRlOiAxIHVkcCAxIDE5Mi4wLjIuNCA0MDAwIHR5cCBob3N0",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
     "method": "console.candidates_map",
     "output": {
       "data": "",
@@ -228,37 +119,7 @@
       "last": 4010,
       "relay": "192.0.2.8:5000"
     },
-    "method": "console.candidates_rewrite",
-    "output": {
-      "data": "",
-      "targets": []
-    }
-  },
-  {
-    "error": true,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "Y2FuZGlkYXRlOmYgMSB1ZHAgMSAxOTIuMC4yLjQgMCB0eXAgaG9zdA==",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
     "method": "console.candidates_map",
-    "output": {
-      "data": "",
-      "targets": []
-    }
-  },
-  {
-    "error": true,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "Y2FuZGlkYXRlOmYgMSB1ZHAgMSAxOTIuMC4yLjQgMzk5OSB0eXAgaG9zdA==",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
-    "method": "console.candidates_rewrite",
     "output": {
       "data": "",
       "targets": []
@@ -288,37 +149,7 @@
       "last": 4010,
       "relay": "192.0.2.8:5000"
     },
-    "method": "console.candidates_rewrite",
-    "output": {
-      "data": "",
-      "targets": []
-    }
-  },
-  {
-    "error": true,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "Y2FuZGlkYXRlOmYgMSB1ZHAgMSAxOTIuMC4yLjQgKzQwMDAgdHlwIGhvc3Q=",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
     "method": "console.candidates_map",
-    "output": {
-      "data": "",
-      "targets": []
-    }
-  },
-  {
-    "error": true,
-    "input": {
-      "allowed": "192.0.2.4",
-      "data": "Y2FuZGlkYXRlOmYgMSB1ZHAgMSAxOTIuMC4yLjQgNDAwMCB0eXAgaG9zdAA=",
-      "first": 4000,
-      "last": 4010,
-      "relay": "192.0.2.8:5000"
-    },
-    "method": "console.candidates_rewrite",
     "output": {
       "data": "",
       "targets": []

@@ -84,11 +84,10 @@ fn spans(b: &[u8]) -> Vec<(usize, usize)> {
     }
     out
 }
+// `checked` is the endpoint the policy looked at. It must be the one replaced.
 fn rewrite_line(
     raw: &[u8],
-    allowed: Ipv4Addr,
-    first: u16,
-    last: u16,
+    checked: SocketAddrV4,
     relay: SocketAddrV4,
 ) -> Result<(Vec<u8>, String)> {
     let body = raw.strip_prefix(b"a=").unwrap_or(raw);
@@ -107,7 +106,7 @@ fn rewrite_line(
     }
     let ip = unmapped(std::str::from_utf8(f[4]).unwrap()).ok_or_else(|| err(CANDIDATE_ERROR))?;
     let p = port(std::str::from_utf8(f[5]).unwrap()).ok_or_else(|| err(CANDIDATE_ERROR))?;
-    if ip != allowed || p < first || p > last {
+    if SocketAddrV4::new(ip, p) != checked {
         return Err(err(CANDIDATE_ERROR));
     }
     let mut out = Vec::new();
@@ -121,7 +120,7 @@ fn rewrite_line(
     out.extend_from_slice(&body[s[5].1..]);
     Ok((out, format!("{ip}:{p}")))
 }
-fn candidates(v: Value, map: bool) -> Result<Value> {
+fn candidates(v: Value) -> Result<Value> {
     let input = bytes(&v, "data", MAX_DATA)?;
     // Desktop offers may contain candidates for several local interfaces.
     // The socket owner supplies the interface addresses; SDP never expands it.
@@ -164,51 +163,38 @@ fn candidates(v: Value, map: bool) -> Result<Value> {
         let raw = line.strip_suffix(b"\n").unwrap_or(line);
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         let lower = normalized(raw);
-        if lower.starts_with(if map {
-            "a=remote-candidates"
-        } else {
-            "a=remote-candidates:"
-        }) {
+        if lower.starts_with("a=remote-candidates") {
             return Err(err(CANDIDATE_ERROR));
         }
         if raw.starts_with(b"a=candidate:") || raw.starts_with(b"candidate:") {
             count += 1;
-            if map && (count > 32 || raw.len() > 2048) {
+            if count > 32 || raw.len() > 2048 {
                 return Err(err(CANDIDATE_ERROR));
             }
-            if map {
-                let body = String::from_utf8_lossy(raw);
-                let body = body.strip_prefix("a=").unwrap_or(&body);
-                let f: Vec<_> = body.split_whitespace().collect();
-                if f.len() < 8 || f[0].len() <= 10 || f[6] != "typ" {
-                    return Err(err(CANDIDATE_ERROR));
-                }
-                let ip = parse_ip(f[4]).ok_or_else(|| err(CANDIDATE_ERROR))?;
-                let p = port(f[5])
-                    .filter(|&p| p > 0)
-                    .ok_or_else(|| err(CANDIDATE_ERROR))?;
-                let ip = match ip {
-                    IpAddr::V4(a) => Some(a),
-                    IpAddr::V6(a) => a.to_ipv4_mapped(),
-                };
-                if ip.is_none() || !f[2].eq_ignore_ascii_case("udp") {
-                    continue;
-                }
-                let ip = ip.unwrap();
-                let (mapped, target) = rewrite_line(raw, ip, 1, 65535, relay)?;
-                if !allowed.contains(&ip) || p < first || p > last {
-                    continue;
-                }
-                output.extend(mapped);
-                targets.push(target);
-            } else {
-                if allowed.len() != 1 {
-                    return Err(err(CANDIDATE_ERROR));
-                }
-                let (mapped, target) = rewrite_line(raw, allowed[0], first, last, relay)?;
-                output.extend(mapped);
-                targets.push(target);
+            let body = String::from_utf8_lossy(raw);
+            let body = body.strip_prefix("a=").unwrap_or(&body);
+            let f: Vec<_> = body.split_whitespace().collect();
+            if f.len() < 8 || f[0].len() <= 10 || f[6] != "typ" {
+                return Err(err(CANDIDATE_ERROR));
             }
+            let ip = parse_ip(f[4]).ok_or_else(|| err(CANDIDATE_ERROR))?;
+            let p = port(f[5])
+                .filter(|&p| p > 0)
+                .ok_or_else(|| err(CANDIDATE_ERROR))?;
+            let ip = match ip {
+                IpAddr::V4(a) => Some(a),
+                IpAddr::V6(a) => a.to_ipv4_mapped(),
+            };
+            if ip.is_none() || !f[2].eq_ignore_ascii_case("udp") {
+                continue;
+            }
+            let ip = ip.unwrap();
+            let (mapped, target) = rewrite_line(raw, SocketAddrV4::new(ip, p), relay)?;
+            if !allowed.contains(&ip) || p < first || p > last {
+                continue;
+            }
+            output.extend(mapped);
+            targets.push(target);
             // Preserve exactly the original line terminator, including a final CR.
             output.extend_from_slice(&line[raw.len()..]);
         } else {
@@ -217,9 +203,6 @@ fn candidates(v: Value, map: bool) -> Result<Value> {
             }
             output.extend_from_slice(line);
         }
-    }
-    if !map && targets.is_empty() {
-        return Err(err(CANDIDATE_ERROR));
     }
     Ok(json!({"data": STANDARD.encode(output), "targets": targets}))
 }
@@ -463,8 +446,7 @@ pub fn valid_host_ip(s: &str) -> bool {
 }
 pub fn dispatch(method: &str, v: Value) -> Result<Value> {
     match method {
-        "console.candidates_rewrite" => candidates(v, false),
-        "console.candidates_map" => candidates(v, true),
+        "console.candidates_map" => candidates(v),
         "console.signal_parse" => signal_parse(v),
         "console.signal_format" => signal_format(v),
         "console.control_encode" => control(v, true),

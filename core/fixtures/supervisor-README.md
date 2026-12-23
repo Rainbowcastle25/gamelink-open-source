@@ -18,5 +18,4 @@ The state contains control-plane metadata only. Go validates Tailcat public
 keys, supplies configured key strings and key-file mtime, and executes ordered
 resource effects. The reducer's Commit event compares final visible metadata
 with the last published snapshot; transient start states and live counters do
-not trigger extra runtime writes. Both FFI boundaries bound supervisor input at
-8 MiB, matching configuration operations.
+not trigger extra runtime writes.

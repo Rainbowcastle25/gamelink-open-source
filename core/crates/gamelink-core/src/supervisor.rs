@@ -5,34 +5,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub struct State {
-    #[serde(default)]
     states: BTreeMap<String, GameState>,
-    #[serde(default)]
     active: BTreeMap<String, Active>,
-    #[serde(default)]
     pending: BTreeMap<String, Active>,
-    #[serde(default)]
     retry_at: BTreeMap<String, i64>,
-    #[serde(default)]
     generation: u64,
-    #[serde(default)]
     published: BTreeMap<String, GameState>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug)]
 struct Active {
     generation: u64,
     fingerprint: String,
     // None means the running allowlist is unconfirmed and must be replaced
     // unless the in-flight Allow effect completes successfully.
-    #[serde(default)]
     approved: Option<BTreeMap<String, usize>>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameState {
     id: String,
@@ -42,7 +34,7 @@ pub struct GameState {
     dest: String,
     approved: usize,
     state: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     detail: String,
 }
 
@@ -145,12 +137,7 @@ pub enum Event {
     Shutdown,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Debug, PartialEq)]
 pub enum Effect {
     Stop {
         id: String,
@@ -183,7 +170,7 @@ impl Effect {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub struct Reduction {
     pub state: State,
     pub effects: Vec<Effect>,
@@ -256,19 +243,6 @@ impl State {
         }
         Ok(change.effects)
     }
-}
-
-#[derive(Deserialize)]
-struct Input {
-    #[serde(default)]
-    state: State,
-    event: Event,
-}
-
-pub fn reduce_json(input: &str) -> Result<String, String> {
-    let input: Input = serde_json::from_str(input).map_err(|_| "invalid supervisor input")?;
-    let result = reduce(input.state, input.event)?;
-    serde_json::to_string(&result).map_err(|_| "cannot encode supervisor result".into())
 }
 
 fn log(effects: &mut Vec<Effect>, message: String) {
@@ -1150,29 +1124,6 @@ mod tests {
             out.effects[2],
             Effect::Start { generation: 2, .. }
         ));
-    }
-
-    #[test]
-    fn reduce_json_round_trips_state_and_rejects_bad_input() {
-        let input =
-            json!({"event":{"type":"observe","nowNs":0,"games":[{"game":game(),"keyMtimeNs":0}]}});
-        let out: serde_json::Value =
-            serde_json::from_str(&reduce_json(&input.to_string()).unwrap()).unwrap();
-        assert_eq!(out["effects"][0]["type"], "start");
-        assert_eq!(out["effects"][0]["generation"], 1);
-        // The returned state feeds the next call, as the original hosts did.
-        let next = json!({"state":out["state"],"event":{"type":"start_completed","id":"x","generation":1,"nowNs":0}});
-        let out: serde_json::Value =
-            serde_json::from_str(&reduce_json(&next.to_string()).unwrap()).unwrap();
-        assert_eq!(out["games"][0]["state"], "serving");
-        assert_eq!(
-            reduce_json("not json").unwrap_err(),
-            "invalid supervisor input"
-        );
-        assert_eq!(
-            reduce_json(r#"{"event":{"type":"nope"}}"#).unwrap_err(),
-            "invalid supervisor input"
-        );
     }
 
     #[test]

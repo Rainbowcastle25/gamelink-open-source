@@ -68,10 +68,10 @@ may need approval.” It does not claim to know which condition applies.
   calls, resource ownership, and packet forwarding. Datagram framing,
   fragmentation, and reassembly stay beside the Go forwarding loops. Go passes decoded relay metadata to Rust for
   policy checks. These adapters contain no second invitation parser.
-- Invitations and private keys now cross the C ABI for their owning Rust
-  operations. They never enter the lifecycle reducer or UI events. The
-  lifecycle input still contains only validated display metadata and bridge
-  capability. Kotlin keeps Android Keystore protection and storage.
+- Invitations, and private keys that the redactor must hide, cross the C ABI
+  for their owning Rust operations. They never enter the lifecycle reducer or
+  UI events. The lifecycle input contains only validated display metadata and
+  bridge capability. Kotlin keeps Android Keystore protection and storage.
 - The bridge start policy requires Bedrock game metadata and either
   `bridgeVersion: 1` or the `console-v1` capability. Missing capability returns
   a clear old-agent error before any transport effect is emitted.
@@ -85,21 +85,34 @@ may need approval.” It does not claim to know which condition applies.
 
 ## C ABI and bounds
 
-Go calls `gamelink_call` through `shim/rustcore`. Every result is copied
-into Go memory and the Rust-owned response buffer is zeroed before release.
-This does not guarantee that every intermediate serializer allocation is
-zeroed. Transport errors never echo malformed inputs; domain operations return
-their validated user-facing errors.
+Go calls `gamelink_call` through `shim/rustcore`. The Rust hosts link
+`gamelink-core` directly, so the C ABI exports only what Go code uses:
+
+| Methods | Used for |
+|---|---|
+| `version` | Android diagnostics |
+| `security.hostname`, `security.public_ip`, `games.valid_protocol` | Relay and tunnel checks |
+| `security.redact`, `security.redact_add` | Logs |
+| `invite.decode`, `invite.address_format`, `invite.relay` | Reading invitations |
+| `invite.encode`, `invite.fields` | Making invitations in Go tests |
+| `console.*`: `candidates_map`, `signal_parse`, `signal_format`, `control_encode`, `control_decode`, `host_ip`, `host_config` | Bedrock signaling and the Console Bridge |
+| `discovery.*`: `packet_encode`, `packet_decode`, `ad_decode`, and `ad_encode` for Go tests | Bedrock LAN discovery |
+
+Storage, configuration, launching, desktop and lifecycle operations are not
+exported. Go cannot reach saved files or start programs through the core. Add a
+method only together with the Go code that calls it.
+
+Every result is copied into Go memory and the Rust-owned response buffer is
+zeroed before release. This does not guarantee that every intermediate
+serializer allocation is zeroed. Transport errors never echo malformed inputs;
+domain operations return their validated user-facing errors.
 
 The default serialized input limit is 32 KiB. Redaction has a dedicated
 256 KiB limit and replaces the entire line with `[redacted]` on oversized
-input or failure. Explicit storage/config operations allow 8 MiB so supported
-configurations with many approved devices still fit. `supervisor.reduce` uses
-the same 8 MiB limit; each desktop lifecycle request retains the 32 KiB default.
-Explicit console/discovery methods allow 1 MiB to accommodate bounded encoded
-control frames and binary payloads. Unknown methods retain the default limit.
-File reads are bounded too. Limits are checked on both sides of the C ABI, before Rust reads input
-pointers. JSON escaping counts toward the limit.
+input or failure. The console and discovery methods allow 1 MiB to accommodate
+bounded encoded control frames and binary payloads. Unknown methods retain the
+default limit. Limits are checked on both sides of the C ABI, before Rust reads
+input pointers. JSON escaping counts toward the limit.
 
 ## Host effects and console protocol
 

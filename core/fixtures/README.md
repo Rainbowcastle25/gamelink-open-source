@@ -1,8 +1,8 @@
 These are frozen compatibility results from the Go implementation before
-phase 2. Both Rust and the public Go adapters consume them.
+phase 2. The Rust tests consume them.
 
-`pure.json` was generated using `internal/purefixtures/generate.go` with the
-original Go packages at commit `f607be0`.
+`pure.json` was generated with the original Go packages at commit `f607be0`. The
+generator is in the Git history as `shim/purefixtures/generate.go`.
 The invitation addresses use freshly generated test keys and synthetic relay
 metadata. No production invitation or private key is included. Do not replace
 them with real user data.
