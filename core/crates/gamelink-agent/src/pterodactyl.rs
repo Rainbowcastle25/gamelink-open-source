@@ -3,7 +3,7 @@
 //! This module never schedules discovery. The caller supplies the HTTP shim,
 //! and `refresh` performs all Application inventory requests before changing
 //! configuration. Client API power states are informational snapshots only.
-use gamelink_core::config;
+use gamelink_core::{config, pure::clean_display};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -395,8 +395,7 @@ fn parse_server(settings: &Settings, row: &Value, out: &mut Vec<Server>) -> Resu
     out.push(Server {
         uuid: uuid.to_owned(),
         identifier: identifier.to_owned(),
-        // Panel names allow 191 characters; GameLink display names allow 64.
-        name: name.chars().take(64).collect(),
+        name: display_name(name, identifier),
         node_id,
         egg_id,
         suspended: attrs["suspended"].as_bool().unwrap_or(false),
@@ -404,6 +403,16 @@ fn parse_server(settings: &Settings, row: &Value, out: &mut Vec<Server>) -> Resu
         port,
     });
     Ok(())
+}
+
+// Panel names allow 191 characters of any kind; GameLink shows 64 visible ones.
+// A name typed into the Panel must never fail the refresh.
+fn display_name(name: &str, identifier: &str) -> String {
+    [name, identifier, "Game server"]
+        .iter()
+        .map(|text| clean_display(text, 64))
+        .find(|text| !text.is_empty())
+        .unwrap_or_default()
 }
 
 fn power_status(
@@ -673,6 +682,51 @@ mod tests {
         assert_eq!(cfg["games"][0]["name"], "界".repeat(64));
         assert_eq!(cfg["games"][0]["dest"], "192.0.2.22:25570");
         assert_eq!(cfg["games"][0]["created"], created);
+    }
+
+    #[test]
+    fn unusual_panel_names_never_fail_the_refresh() {
+        let dir = tempdir().unwrap();
+        init(dir.path());
+        let request = |input: Value| {
+            if input["url"].as_str().unwrap().contains("/api/client/") {
+                return Err("offline".into());
+            }
+            Ok(json!({"data":[
+                entry("aaaaaaaa-server", "Plain", 7, 10, 1, "192.0.2.1", 25565),
+                entry("bbbbbbbb-server", "tab\there\u{202e}", 7, 10, 3, "192.0.2.1", 25566),
+                entry("cccccccc-server", "\u{200b}\u{2060}", 7, 10, 5, "192.0.2.1", 25567),
+                entry("dddddddd-server", "🏴\u{200d}\u{2620}\u{fe0f} SMP", 7, 10, 7, "192.0.2.1", 25568)
+            ],"meta":{"pagination":{"current_page":1,"total_pages":1}}}))
+        };
+        refresh(
+            dir.path(),
+            &settings("http://127.0.0.1:8080"),
+            &request,
+            &|| Ok(generated()),
+            &region(),
+        )
+        .unwrap();
+        let cfg = config::dispatch(
+            "config.agent_load",
+            json!({"path":dir.path().join("agent.json")}),
+        )
+        .unwrap();
+        let names: Vec<_> = cfg["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|game| game["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Plain",
+                "tab here",
+                "cccccccc",
+                "🏴\u{200d}\u{2620}\u{fe0f} SMP"
+            ]
+        );
     }
 
     #[test]
