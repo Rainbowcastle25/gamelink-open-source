@@ -111,6 +111,12 @@ pub fn dispatch(method: &str, v: Value) -> Result<Value, String> {
                         return Err(format!("unknown game type {typ:?}"));
                     }
                     let a = a.as_str().unwrap_or("").trim();
+                    // Windows hands the raw text to the game, which has its own rules.
+                    #[cfg(not(windows))]
+                    if v["saved"]["gameLaunchArgs"][typ] != a {
+                        crate::launch::split_args(a)
+                            .map_err(|e| format!("{}: {e}", text(&info, "name")))?;
+                    }
                     if a != text(&info, "launchArgs") {
                         templates[typ] = json!(a);
                     }
@@ -463,6 +469,25 @@ mod policy_tests {
             json!({"settings":{"gameExecutables":{"factorio":missing}},"saved":{"gameExecutables":{"factorio":missing}}}),
         )
         .is_ok());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn an_unclosed_quote_is_refused_when_it_is_typed_and_not_afterwards() {
+        let save = |args: &str, saved: Value| {
+            dispatch(
+                "desktop.settings_prepare",
+                json!({"settings":{"gameLaunchArgs":{"minecraft-java":args}},"saved":saved}),
+            )
+        };
+        let broken = "-l \"My Pack -s {address}";
+        assert_eq!(
+            save(broken, json!({})).unwrap_err(),
+            "Minecraft: Java Edition: the launch options have a quote that is never closed"
+        );
+        assert!(save("-l \"My Pack\" -s {address}", json!({})).is_ok());
+        // Options saved by an older version must not block other settings.
+        assert!(save(broken, json!({"gameLaunchArgs":{"minecraft-java":broken}})).is_ok());
     }
 
     #[test]

@@ -159,7 +159,7 @@ tunnel is up, and starts the game:
 | Factorio | Starts `factorio.exe --mp-connect 127.0.0.1:<port>`; Factorio joins on start |
 | Minecraft Bedrock | Needs no program: opens a `minecraft://connect` link that joins the server |
 | Minecraft Java (official launcher) | Starts the launcher. With multiplayer list integration on, select `<server name> (GameLink)` in Multiplayer. Otherwise paste the address Play copies. |
-| Minecraft Java (Prism Launcher) | Use `-l <instance> -s {address}` to join directly, or configure your Prism instances folder in Settings and select the named entry in Multiplayer. |
+| Minecraft Java (Prism Launcher) | Use `-l "<instance>" -s {address}` to join directly (keep the quotes if the name has spaces), or configure your Prism instances folder in Settings and select the named entry in Multiplayer. |
 | Other | Your own connect arguments, with `{address}`, `{host}` or `{port}` |
 
 GameLink gives each saved server a stable local port. If the port is busy,
