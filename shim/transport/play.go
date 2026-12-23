@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/gamelink-project/gamelink/shim/games"
 )
@@ -18,10 +19,12 @@ type playConn struct {
 	java   bool
 	first  []byte // the start of a Java session, until its purpose is known
 	played func() // nil once decided
+	copied chan struct{}
+	once   sync.Once
 }
 
 func newPlayConn(c net.Conn, game games.Type, played func()) *playConn {
-	return &playConn{Conn: c, java: game == games.MinecraftJava, played: played}
+	return &playConn{Conn: c, java: game == games.MinecraftJava, played: played, copied: make(chan struct{})}
 }
 
 func (c *playConn) Write(p []byte) (int, error) {
@@ -46,6 +49,13 @@ func (c *playConn) observe(p []byte) {
 	played := c.played
 	c.played, c.first = nil, nil
 	played()
+}
+
+// Close is called by tailcat.ProxyConns once nothing more can pass in either
+// direction.
+func (c *playConn) Close() error {
+	c.once.Do(func() { close(c.copied) })
+	return c.Conn.Close()
 }
 
 func (c *playConn) CloseWrite() error {

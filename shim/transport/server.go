@@ -346,7 +346,7 @@ func (g *GameServer) Revoke(keys []key.NodePublic) (err error) {
 	}()
 
 	open := 0
-	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(revokeTimeout); ; time.Sleep(5 * time.Millisecond) {
 		left := 0
 		for _, k := range keys {
 			left += g.conns.closePeer(PeerAddr(k))
@@ -586,9 +586,32 @@ func (g *GameServer) onTCP(port uint16) func(net.Conn) {
 		}
 		defer g.conns.remove(dst)
 		game := newPlayConn(dst, g.opts.Game, func() { g.recordSession(c.RemoteAddr()) })
-		tailcat.ProxyConns(c, game) // closes both when finished
+		g.proxy(ctx, c, game)
 	}
 }
+
+// proxy connects a player to the game until both sides have finished, and
+// closes both. Tailcat then waits up to five seconds for the player's device to
+// confirm the end. Once ctx has ended, the device's access is over whether or
+// not it answers, so do not wait for it: a silent device would otherwise make
+// its own revocation time out.
+func (g *GameServer) proxy(ctx context.Context, c net.Conn, game *playConn) {
+	finished := make(chan struct{})
+	go func() { defer close(finished); tailcat.ProxyConns(c, game) }()
+	select {
+	case <-finished:
+		return
+	case <-ctx.Done():
+	}
+	<-game.copied
+}
+
+// revokeTimeout bounds how long Revoke waits for a device's handlers. Their
+// connections and requests are closed by then and nothing waits for the device
+// or the game, so they only need processor time. Giving up disconnects every
+// player, which makes a busy machine the reason for a generous limit. It stays
+// below the eight seconds after which a held connection's caller gives up.
+const revokeTimeout = 6 * time.Second
 
 // Tailcat's netstack calls TCP handlers before the handshake necessarily
 // finishes; gonet then returns a nil RemoteAddr. Await the address without

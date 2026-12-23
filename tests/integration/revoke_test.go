@@ -579,3 +579,59 @@ func TestRevokeCancelsWorkForAnUnresponsiveGame(t *testing.T) {
 		quick(t, host, bob)
 	})
 }
+
+// After a session, Tailcat waits up to five seconds for the device to confirm
+// the end of the connection. A device that has gone, or stays silent on purpose,
+// must not make its own revocation fail: that would disconnect everyone.
+func TestRevokeDoesNotWaitForTheDeviceToSayGoodbye(t *testing.T) {
+	relayOnly(t)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	left, closeGame := make(chan struct{}), make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+		close(left)
+		<-closeGame
+	}()
+	alice, bob := key.NewNode(), key.NewNode()
+	host, _ := startGame(t, startRelay(t), games.Custom, games.TCP, 7000, ln.Addr().(*net.TCPAddr).AddrPort(), alice.Public(), bob.Public())
+	addr, link := throughLink(t, host.Addr())
+	cl := &tailcat.Client{Server: addr, Key: bob, Logf: quietLogf(t)}
+	defer cl.Close()
+	c, err := dialPort(cl, 7000, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := echoOnce(c, "playing", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// Bob leaves and vanishes before the host can end its side.
+	if err := c.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-left:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the game never saw the player leave")
+	}
+	link.interrupt(true)
+	close(closeGame)
+	time.Sleep(200 * time.Millisecond)
+	if host.Stats().Active != 1 {
+		t.Fatal("this test needs a session that is waiting for the device")
+	}
+	if err := host.Revoke([]key.NodePublic{bob.Public()}); err != nil {
+		t.Fatal(err)
+	}
+	if n := host.Stats().Active; n != 0 {
+		t.Fatalf("%d sessions left", n)
+	}
+}
