@@ -145,9 +145,14 @@ func throughLink(t *testing.T, addr tailcat.Addr) (tailcat.Addr, *flakyLink) {
 	return ci.Addr(), link
 }
 
+// dropLength is long enough for the tunnel to miss two checks, which takes up
+// to 15 seconds, and within what games such as Minecraft tolerate.
+const dropLength = 17 * time.Second
+
 // A short network drop must not end the game: the connection that was open
 // before it carries on afterwards, whether or not the app may reconnect.
 func TestShortNetworkDropKeepsTheGameSession(t *testing.T) {
+	relayOnly(t)
 	for _, tc := range []struct {
 		name          string
 		cut           bool
@@ -158,10 +163,13 @@ func TestShortNetworkDropKeepsTheGameSession(t *testing.T) {
 		{"router restart without auto-reconnect", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			relayOnly(t)
-			identity := key.NewNode()
-			host, _ := startGame(t, startRelay(t), games.Custom, games.TCP, 7000, tcpEcho(t), identity.Public())
-			addr, link := throughLink(t, host.Addr())
+			t.Parallel()
+			env := newAgentEnv(t, startRelay(t))
+			env.addGame("g", games.Custom, games.TCP, 7000, tcpEcho(t))
+			identity, pub := newKey()
+			env.approve("g", pub, "player")
+			env.serve()
+			addr, link := throughLink(t, env.addr("g"))
 			tun, err := transport.Join(context.Background(), desktopOpts(addr, games.TCP, 7000, identity, tc.autoReconnect))
 			if err != nil {
 				t.Fatal(err)
@@ -179,7 +187,7 @@ func TestShortNetworkDropKeepsTheGameSession(t *testing.T) {
 			if _, err := io.WriteString(c, "during"); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(15 * time.Second)
+			time.Sleep(dropLength)
 			if state := tun.Status().State; state != transport.StateReconnecting {
 				t.Errorf("state during the drop = %q", state)
 			}
@@ -203,12 +211,13 @@ func TestShortNetworkDropKeepsTheGameSession(t *testing.T) {
 			}
 		})
 	}
+	t.Run("UDP source address", testDropKeepsTheUDPSource)
 }
 
 // UDP games identify a player by address, so the game server must keep seeing
 // the same one after a short drop.
-func TestShortNetworkDropKeepsTheUDPSource(t *testing.T) {
-	relayOnly(t)
+func testDropKeepsTheUDPSource(t *testing.T) {
+	t.Parallel()
 	game, sources := udpSources(t)
 	identity := key.NewNode()
 	host, _ := startGame(t, startRelay(t), games.Custom, games.UDP, 7000, game, identity.Public())
@@ -221,7 +230,7 @@ func TestShortNetworkDropKeepsTheUDPSource(t *testing.T) {
 	player := newUDPPlayer(t, tun.Status().LocalAddr)
 	player.waitReply(t, 10*time.Second)
 	link.interrupt(true)
-	time.Sleep(15 * time.Second)
+	time.Sleep(dropLength)
 	link.restore()
 	waitTunnel(t, tun, transport.StateConnected, 30*time.Second)
 	player.waitReply(t, 10*time.Second)
