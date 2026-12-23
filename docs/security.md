@@ -190,6 +190,8 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
 7. **Local-machine exposure.** Any program on the friend's PC can connect to the
    loopback listener while it is open (loopback is not a security boundary
    against local software). On a shared computer, remember to disconnect.
+   Web pages cannot use the Bedrock signaling port: it refuses requests that a
+   browser marks as coming from a page, and any host name other than localhost.
 8. **Console Bridge shares phone authorization.** Every console using a phone
    inherits that phone's per-game allowlist entry. Revoke the phone to revoke
    all of its console sessions. Console traffic is scoped to the configured
