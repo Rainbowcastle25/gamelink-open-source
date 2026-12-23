@@ -188,12 +188,14 @@ deploy from `master`.
 
 [**Publish apt repository**](../.github/workflows/apt-repo.yml) dispatches
 a build from `master` when the owner publishes a stable release. The build
-downloads the two highest published stable versions and verifies the
+downloads the five highest published stable versions and verifies the
 Minisign signatures, signed manifest digests and package metadata before
 indexing the packages. The first apt publication can contain one version
-if the preceding signed release shipped no Debian packages. Keep the
-Minisign verifier pins for both versions while their packages remain in
-the repository.
+if the preceding signed release shipped no Debian packages. The newest
+release must verify against the current pins. An older release that no
+current pin verifies is left out with a warning. An apt-installed server can
+use **Update all** only while its installed version is in the repository,
+because a rollback needs that package.
 
 The same workflow runs weekly from `master` to rebuild and re-sign metadata
 from the published releases and republish the apt repository on Pages.
@@ -217,7 +219,9 @@ For a planned Minisign rotation, add the next public key on a new line in
 `release/keys/manifest.pub` and ship a transition release signed by the
 existing key. Give users time to install it before changing the signing secret
 and dropping the old public key from future builds. Clients with only the old
-pin need a manual upgrade after the switch.
+pin need a manual upgrade after the switch. Dropping the old key also removes
+the releases it signed from the apt repository, so apt-installed servers on
+those versions need `sudo apt update && sudo apt install gamelink-agent` once.
 
 Tauri's updater config has one public key. The pipeline requires signatures
 that verify against the key embedded in the new bundle. Once the updater is

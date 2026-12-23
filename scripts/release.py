@@ -319,25 +319,47 @@ def sign_minisign(minisign, paths, key, pins, env):
 
 
 VERIFIER_TEST = "update::tests::verifies_release_pipeline_manifest"
+AGENT_UPDATE_TESTS = (
+    "self_update::tests::signed_stage_install_tamper_and_rollback",
+    "self_update::apt::tests::signed_api_request_stages_the_apt_release_and_preserves_the_attempt_id",
+)
 
 
-def require_one_passed_test(output):
+def require_one_passed_test(output, name=VERIFIER_TEST):
     """A renamed or filtered-out test must not count as a passing verification."""
     if not re.search(r"^test result: ok\. 1 passed; 0 failed;", output, re.M):
-        raise RuntimeError(f"expected exactly one passing {VERIFIER_TEST} run")
+        raise RuntimeError(f"expected exactly one passing {name} run")
+
+
+def run_ignored_test(name, package, *options, env):
+    result = subprocess.run(
+        ("cargo", "test", "--manifest-path", "core/Cargo.toml", "--locked", "-p", package,
+         *options, name, "--", "--ignored", "--exact"),
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True,
+    )
+    # Print before checking the exit code, so a failure shows its assertion.
+    sys.stdout.write(result.stdout)
+    sys.stdout.flush()
+    result.check_returncode()
+    require_one_passed_test(result.stdout, name)
 
 
 def verify_release(out, pins, env):
-    result = run("cargo", "test", "--manifest-path", "core/Cargo.toml", "--locked", "-p", "gamelink-core",
-                 "--features", "update-notifications", "--lib",
-                 VERIFIER_TEST, "--", "--ignored", "--exact",
-                 env=env | {
-                     "GAMELINK_UPDATE_PUBLIC_KEYS": " ".join(pins[0]),
-                     "GAMELINK_TEST_SIGNED_RELEASE_DIR": str(out),
-                 }, stdout=subprocess.PIPE, text=True)
-    sys.stdout.write(result.stdout)
-    require_one_passed_test(result.stdout)
+    run_ignored_test(VERIFIER_TEST, "gamelink-core", "--features", "update-notifications", "--lib", env=env | {
+        "GAMELINK_UPDATE_PUBLIC_KEYS": " ".join(pins[0]),
+        "GAMELINK_TEST_SIGNED_RELEASE_DIR": str(out),
+    })
     run("sha256sum", "--check", "--strict", "SHA256SUMS", cwd=out, env=env)
+
+
+def verify_agent_update(out, pins, env):
+    """Install, tamper with, interrupt and roll back the signed agent update."""
+    run("bash", "scripts/build-agent-shim.sh", "x86_64-unknown-linux-gnu", env=env)
+    for name in AGENT_UPDATE_TESTS:
+        run_ignored_test(name, "gamelink-agent", "--bins", env=env | {
+            "GAMELINK_UPDATE_PUBLIC_KEYS": " ".join(pins[0]),
+            "GAMELINK_TEST_AGENT_RELEASE_DIR": str(out),
+        })
 
 
 def prepare_release(args):
@@ -389,6 +411,7 @@ def prepare_release(args):
                      args.repository, env)
     if args.validate:
         verify_release(out, pins, env)
+        verify_agent_update(out, pins, env)
         if args.test_apt:
             from apt_repo import validate_repository
             validate_repository(version, out, work, tools / "minisign", keys[0], pins[0], env)

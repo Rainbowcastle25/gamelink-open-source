@@ -215,7 +215,7 @@ source that works:
 2. The `gamelink-agent-linux` artifact of the latest green CI run on
    `master`:
    `gh run download <run-id> -n gamelink-agent-linux -D <empty dir>`.
-   Artifacts expire after one day.
+   Artifacts expire after 30 days.
 3. Build it: `bash scripts/build-agent.sh amd64`. See
    [building.md](building.md#server-agent-linux) for the toolchain.
 
