@@ -1039,18 +1039,19 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                         pure::check_invite_expiry(&keys["expiresAt"])?;
                     }
                     let ds = array(&mut g["devices"]);
-                    let i = ds.iter().position(|d| d["publicKey"] == public);
                     if action == "revoke" {
-                        let i = i.ok_or_else(|| {
-                            format!(
+                        // A hand-edited file can list one key several times.
+                        let before = ds.len();
+                        ds.retain(|d| d["publicKey"] != public);
+                        if ds.len() == before {
+                            return Err(format!(
                                 "device {} is not approved for {id:?}",
                                 public.as_str().unwrap_or("")
-                            )
-                        })?;
-                        ds.remove(i);
+                            ));
+                        }
                     } else {
                         let label = text(&input, "label").trim().to_owned();
-                        if let Some(i) = i {
+                        if let Some(i) = ds.iter().position(|d| d["publicKey"] == public) {
                             if !label.is_empty() {
                                 ds[i]["label"] = json!(label)
                             }
@@ -2235,6 +2236,29 @@ mod behaviour {
         );
         // Re-approving an existing device is still allowed at the limit.
         assert!(approve(&dir, "full", &format!("nodekey:{:064x}", 5), "again").is_ok());
+    }
+
+    #[test]
+    fn revoking_a_device_removes_every_entry_with_its_key() {
+        let (_root, dir) = fresh_agent();
+        let g = add_game(&dir, json!({"type":"factorio"})).unwrap();
+        let id = g["id"].as_str().unwrap();
+        // approve never repeats a key, but a hand edit or merged backup can.
+        let mut cfg = load(&dir).unwrap();
+        cfg["games"][0]["devices"] = json!([
+            {"publicKey":KEY_A,"label":"laptop"},
+            {"publicKey":KEY_B,"label":"other"},
+            {"publicKey":KEY_A,"label":"sam"}
+        ]);
+        fs::write(agent_json(&dir), cfg.to_string()).unwrap();
+        mutate(&dir, "revoke", id, json!({"publicKey":KEY_A})).unwrap();
+        assert_eq!(
+            load(&dir).unwrap()["games"][0]["devices"],
+            json!([{"publicKey":KEY_B,"label":"other"}])
+        );
+        assert!(mutate(&dir, "revoke", id, json!({"publicKey":KEY_A}))
+            .unwrap_err()
+            .contains("is not approved"));
     }
 
     #[test]
