@@ -105,10 +105,11 @@ gamelink-agent serve
               └─ optional Console Bridge: TCP control + UDP discovery/media
 ```
 
-There are up to 32 games and 256 approved devices per game. A normal game
+There are up to 32 enabled games and 256 approved devices per game. A normal game
 server permits up to 256 TCP sessions. The bridge has the additional limits
 listed above. `runtime.json` is a five-second heartbeat plus immediate state
-changes and is considered fresh for 20 seconds. The agent collects bounded
+changes and is considered fresh for 20 seconds. It is not synced to disk, and
+failing to write it is logged without affecting games. The agent collects bounded
 request batches from Go during reconciliation and persists them separately
 from status. Rotation or expiry discards requests for the retired identity.
 

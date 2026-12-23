@@ -107,7 +107,9 @@ Rust owns both desktop and agent application hosts. The agent reads bounded
 configuration snapshots and key files, observes key mtimes, supplies monotonic
 retry time, executes ordered reducer effects, and atomically publishes runtime
 status on changes and five-second heartbeats. Invalid configuration stops
-resources before any replacement; duplicate IDs reject the entire observation.
+resources before any replacement. A repeated ID or a game entry with a missing
+field makes the whole file invalid; the host keeps polling and recovers when
+the file is fixed.
 The Go server API takes one generation's validated network parameters and
 approved keys. It has no file observer, reducer state, effect loop or runtime
 writer. Empty allowlists remain rejected at the Tailcat boundary too.

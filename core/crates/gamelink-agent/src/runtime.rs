@@ -1,9 +1,9 @@
 //! Serialized host loop. Rust owns observations, effects and publication; Go
 //! receives one generation's validated network parameters and owns its handles.
 use crate::{
-    bridge, config, invitations, json, log, now, pure, requests, rows, s, storage, Result,
+    bridge, config, invitations, json, log, now, pure, redact, requests, rows, s, storage, Result,
 };
-use gamelink_core::supervisor::{self, Effect, Event, State};
+use gamelink_core::supervisor::{self, Effect, Event, ObservedGame, State};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -22,6 +22,8 @@ pub fn serve(dir: &Path, stopping: &AtomicBool, verbose: bool) -> Result<()> {
         request_scopes: BTreeMap::new(),
         running_identities: BTreeMap::new(),
         request_store_failed: false,
+        status_write_failed: false,
+        config_problem: None,
         verbose,
     };
     let result = runtime.run(stopping);
@@ -30,6 +32,12 @@ pub fn serve(dir: &Path, stopping: &AtomicBool, verbose: bool) -> Result<()> {
     let cleanup = bridge::call(json!({"method":"shutdown"}));
     let _ = std::fs::remove_file(dir.join("runtime.json"));
     result.and(cleanup.map(|_| ()))
+}
+fn drain_logs() -> Result<()> {
+    for line in rows(&bridge::call(json!({"method":"logs"}))?) {
+        log(line.as_str().unwrap_or("[redacted]"));
+    }
+    Ok(())
 }
 struct Runtime<'a> {
     dir: &'a Path,
@@ -40,6 +48,8 @@ struct Runtime<'a> {
     request_scopes: BTreeMap<String, requests::Scope>,
     running_identities: BTreeMap<String, String>,
     request_store_failed: bool,
+    status_write_failed: bool,
+    config_problem: Option<String>,
     verbose: bool,
 }
 impl Runtime<'_> {
@@ -55,7 +65,8 @@ impl Runtime<'_> {
         let mut poll = Instant::now();
         let mut heartbeat = poll;
         while !stopping.load(Ordering::Relaxed) {
-            if Instant::now() >= poll {
+            let polled = Instant::now() >= poll;
+            if polled {
                 self.reconcile()?;
                 poll = Instant::now() + Duration::from_secs(1);
             }
@@ -63,11 +74,14 @@ impl Runtime<'_> {
                 self.publish()?;
                 heartbeat = Instant::now() + Duration::from_secs(5);
             }
-            for line in rows(&bridge::call(json!({"method":"logs"}))?) {
-                log(line.as_str().unwrap_or("[redacted]"));
+            // Go keeps only the last 128 lines, which verbose output can fill
+            // within a second. Otherwise avoid waking Go for nothing.
+            if polled || self.verbose {
+                drain_logs()?;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        let _ = drain_logs();
         self.publish_requests();
         let out = self.reduce(Event::Shutdown)?;
         self.finish_effects(&out.effects).map(|_| ())
@@ -77,65 +91,90 @@ impl Runtime<'_> {
             "config.agent_load",
             json!({"path":self.dir.join("agent.json")}),
         );
-        let mut games = BTreeMap::new();
         self.request_scopes.clear();
-        let event = match cfg {
+        let observed = cfg.and_then(|cfg| self.observe_games(&cfg));
+        let (event, games) = match observed {
             Err(cause) => {
-                log("configuration problem; stopping affected game resources");
-                Event::InvalidConfig { cause }
-            }
-            Ok(cfg) => {
-                let mut observed = vec![];
-                for game in rows(&cfg["games"]) {
-                    let id = s(game, "id");
-                    let keys = invitations::load_keys(self.dir, id);
-                    let mt = std::fs::metadata(self.dir.join("keys").join(format!("{id}.json")))
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|t| t.as_nanos().min(i64::MAX as u128) as i64)
-                        .unwrap_or(0);
-                    let mut approved_error = None;
-                    for device in rows(&game["devices"]) {
-                        if let Err(error) = pure::dispatch(
-                            "identity.public_key",
-                            json!({"text":device["publicKey"]}),
-                        ) {
-                            approved_error =
-                                Some(format!("device {:?}: {error}", s(device, "label")));
-                            break;
-                        }
-                    }
-                    let mut observation =
-                        json!({"game":game,"keyMtimeNs":mt,"approvedError":approved_error});
-                    if let Ok(keys) = keys {
-                        let expired = pure::check_invite_expiry(&keys["expiresAt"]).is_err();
-                        let knock_enabled = game["knockEnabled"] == true;
-                        let scope = requests::Scope::new(game, keys);
-                        observation["keyIdentity"] = json!(format!(
-                            "{}|{}",
-                            scope.identity,
-                            s(&scope.keys, "expiresAt")
-                        ));
-                        observation["knockEnabled"] = json!(knock_enabled);
-                        observation["expired"] = json!(expired);
-                        if !expired
-                            && game["disabled"] != true
-                            && observation["approvedError"].is_null()
-                        {
-                            self.request_scopes.insert(id.to_owned(), scope);
-                        }
-                    }
-                    observed.push(observation);
-                    games.insert(id.to_owned(), game.clone());
+                // A partly read file must not grant anything.
+                self.request_scopes.clear();
+                if self.config_problem.as_ref() != Some(&cause) {
+                    log(&format!(
+                        "configuration problem; stopping all games until it is fixed: {}",
+                        redact(&cause, &[])
+                    ));
+                    self.config_problem = Some(cause.clone());
                 }
-                serde_json::from_value(
-                    json!({"type":"observe","games":observed,"nowNs":self.tick_ns()}),
+                (Event::InvalidConfig { cause }, BTreeMap::new())
+            }
+            Ok((observed, games)) => {
+                if self.config_problem.take().is_some() {
+                    log("configuration is valid again");
+                }
+                let now_ns = self.tick_ns();
+                (
+                    Event::Observe {
+                        games: observed,
+                        now_ns,
+                    },
+                    games,
                 )
-                .map_err(|_| "invalid host observation")?
             }
         };
         Ok((event, games))
+    }
+    /// Any error here means the whole file is unusable, so it names the game.
+    fn observe_games(
+        &mut self,
+        cfg: &Value,
+    ) -> Result<(Vec<ObservedGame>, BTreeMap<String, Value>)> {
+        let mut games = BTreeMap::new();
+        let mut observed = vec![];
+        for (index, game) in rows(&cfg["games"]).iter().enumerate() {
+            let id = s(game, "id");
+            if id.is_empty() {
+                return Err(format!("game number {} has no id", index + 1));
+            }
+            if games.insert(id.to_owned(), game.clone()).is_some() {
+                return Err(format!("more than one game has the id {id:?}"));
+            }
+            let keys = invitations::load_keys(self.dir, id);
+            let mt = std::fs::metadata(self.dir.join("keys").join(format!("{id}.json")))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|t| t.as_nanos().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            let mut approved_error = None;
+            for device in rows(&game["devices"]) {
+                if let Err(error) =
+                    pure::dispatch("identity.public_key", json!({"text":device["publicKey"]}))
+                {
+                    approved_error = Some(format!("device {:?}: {error}", s(device, "label")));
+                    break;
+                }
+            }
+            let mut observation =
+                json!({"game":game,"keyMtimeNs":mt,"approvedError":approved_error});
+            if let Ok(keys) = keys {
+                let expired = pure::check_invite_expiry(&keys["expiresAt"]).is_err();
+                let knock_enabled = game["knockEnabled"] == true;
+                let scope = requests::Scope::new(game, keys);
+                observation["keyIdentity"] = json!(format!(
+                    "{}|{}",
+                    scope.identity,
+                    s(&scope.keys, "expiresAt")
+                ));
+                observation["knockEnabled"] = json!(knock_enabled);
+                observation["expired"] = json!(expired);
+                if !expired && game["disabled"] != true && observation["approvedError"].is_null() {
+                    self.request_scopes.insert(id.to_owned(), scope);
+                }
+            }
+            observed.push(
+                serde_json::from_value(observation).map_err(|e| format!("game {id:?}: {e}"))?,
+            );
+        }
+        Ok((observed, games))
     }
 
     fn reconcile(&mut self) -> Result<()> {
@@ -203,9 +242,7 @@ impl Runtime<'_> {
                 Effect::Log { message } => {
                     // Policy logs may contain a network failure. Apply the same
                     // fail-closed redactor used by all other public diagnostics.
-                    let redacted =
-                        pure::dispatch("security.redact", json!({"text":message,"secrets":[]}))?;
-                    log(redacted.as_str().unwrap_or("[redacted]"));
+                    log(&redact(message, &[]));
                 }
                 Effect::Stop { id, generation } => {
                     bridge::call(json!({"method":"stop","id":id,"generation":generation}))?;
@@ -284,7 +321,9 @@ impl Runtime<'_> {
             .insert(id.to_owned(), requests::identity(&keys));
         Ok(())
     }
-    fn publish(&self) -> Result<()> {
+    /// Only `status` reads the file, so failing to write it, for example on a
+    /// full disk, must not end anyone's session.
+    fn publish(&mut self) -> Result<()> {
         let stats = bridge::call(json!({"method":"stats"}))?;
         let mut games = self.games.clone();
         for game in &mut games {
@@ -296,10 +335,19 @@ impl Runtime<'_> {
         }
         let runtime =
             json!({"pid":std::process::id(),"started":self.started,"updated":now(),"games":games});
-        storage::write_atomic(
+        let written = storage::write_volatile(
             &self.dir.join("runtime.json"),
             &serde_json::to_vec_pretty(&runtime).map_err(|_| "cannot encode runtime")?,
-        )
+        );
+        match &written {
+            Err(error) if !self.status_write_failed => log(&format!(
+                "could not save runtime.json, so `gamelink-agent status` will report that the agent is not running; games are not affected: {error}"
+            )),
+            Ok(()) if self.status_write_failed => log("runtime.json is being saved again"),
+            _ => {}
+        }
+        self.status_write_failed = written.is_err();
+        Ok(())
     }
 }
 
@@ -308,6 +356,7 @@ impl Runtime<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LOGGED;
     use std::{cell::RefCell, fs, path::PathBuf, rc::Rc, sync::Arc};
 
     const KEY_A: &str = "nodekey:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -457,6 +506,8 @@ mod tests {
             request_scopes: BTreeMap::new(),
             running_identities: BTreeMap::new(),
             request_store_failed: false,
+            status_write_failed: false,
+            config_problem: None,
             verbose: false,
         }
     }
@@ -774,19 +825,119 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_game_ids_abort_the_reconcile() {
-        let dir = tempfile::tempdir().unwrap();
-        let game = json!({"id":"x","name":"G","type":"custom","protocol":"tcp","tunnelPort":1,"dest":"127.0.0.1:1","devices":[{"publicKey":KEY_A}]});
-        write_games(dir.path(), json!([game.clone(), game]));
-        write_keys(dir.path());
+    fn an_unusable_game_entry_stops_all_games_names_it_and_recovers() {
+        let dir = dir_with_game(&[KEY_A]);
+        let good: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("agent.json")).unwrap()).unwrap();
+        let good = &good["games"][0];
+        let mut nameless = good.clone();
+        nameless["id"] = json!("nameless");
+        nameless.as_object_mut().unwrap().remove("name");
+        let mut without_id = good.clone();
+        without_id.as_object_mut().unwrap().remove("id");
+        for (bad, cause) in [
+            (good.clone(), "more than one game has the id \"x\""),
+            (nameless, "game \"nameless\": missing field `name`"),
+            (without_id, "game number 2 has no id"),
+        ] {
+            write_games(dir.path(), json!([good]));
+            let script = script();
+            let _bridge = fake(&script);
+            let mut rt = runtime(dir.path());
+            rt.reconcile().unwrap();
+            write_games(dir.path(), json!([good, bad]));
+            rt.reconcile().unwrap();
+            assert_eq!(lifecycle(&script), ["start:\"x\":1", "stop:\"x\":1"]);
+            assert!(rt.request_scopes.is_empty());
+            assert_eq!(rt.config_problem.as_deref(), Some(cause));
+            assert_eq!(
+                runtime_json(dir.path())["games"][0]["detail"],
+                format!("configuration is invalid: {cause}")
+            );
+            write_games(dir.path(), json!([good]));
+            rt.reconcile().unwrap();
+            assert_eq!(lifecycle(&script)[2], "start:\"x\":2");
+            assert!(rt.config_problem.is_none());
+        }
+        // The same entries at startup: nothing may start.
+        write_games(dir.path(), json!([good, good]));
+        let script = script();
+        let _bridge = fake(&script);
+        runtime(dir.path()).reconcile().unwrap();
+        assert!(lifecycle(&script).is_empty(), "nothing may start");
+    }
+
+    #[test]
+    fn a_lasting_config_problem_is_logged_once_with_its_cause() {
+        let dir = dir_with_game(&[KEY_A]);
         let script = script();
         let _bridge = fake(&script);
         let mut rt = runtime(dir.path());
-        assert_eq!(
-            rt.reconcile().unwrap_err(),
-            "duplicate game ID in configuration"
+        LOGGED.take();
+        fs::write(dir.path().join("agent.json"), "{").unwrap();
+        for _ in 0..3 {
+            rt.reconcile().unwrap();
+        }
+        let logged = LOGGED.take();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(
+            logged[0].contains("agent.json is corrupt: invalid JSON"),
+            "{logged:?}"
         );
-        assert!(lifecycle(&script).is_empty(), "nothing may start");
+        write_agent(dir.path(), &[KEY_A]);
+        rt.reconcile().unwrap();
+        assert_eq!(LOGGED.take()[0], "configuration is valid again");
+    }
+
+    #[test]
+    fn serve_survives_an_unwritable_status_file_and_publishes_again() {
+        let dir = dir_with_game(&[KEY_A]);
+        // Replacing a directory fails like a full disk does.
+        let status = dir.path().join("runtime.json");
+        fs::create_dir(&status).unwrap();
+        let script = script();
+        let stopping = Arc::new(AtomicBool::new(false));
+        {
+            let stopping = stopping.clone();
+            script.borrow_mut().on_logs = Some(Box::new(move |calls| {
+                assert!(calls.iter().all(|call| call["method"] != "stop"));
+                if status.is_dir() {
+                    // Two failed writes: the state change and a heartbeat.
+                    if calls.iter().filter(|c| c["method"] == "stats").count() >= 2 {
+                        fs::remove_dir(&status).unwrap();
+                    }
+                } else if status.is_file() {
+                    stopping.store(true, Ordering::Relaxed);
+                }
+            }));
+        }
+        let _bridge = fake(&script);
+        LOGGED.take();
+        serve(dir.path(), &stopping, false).unwrap();
+        let logged = LOGGED.take();
+        let about = |text: &str| logged.iter().filter(|line| line.contains(text)).count();
+        assert_eq!(about("could not save runtime.json"), 1, "{logged:?}");
+        assert_eq!(about("runtime.json is being saved again"), 1, "{logged:?}");
+    }
+
+    #[test]
+    fn idle_passes_do_not_drain_logs_unless_verbose() {
+        for (verbose, expected) in [(false, 1..=2), (true, 5..=20)] {
+            let dir = tempfile::tempdir().unwrap();
+            write_games(dir.path(), json!([]));
+            let script = script();
+            let _bridge = fake(&script);
+            let stopping = Arc::new(AtomicBool::new(false));
+            let signal = stopping.clone();
+            let timer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(950));
+                signal.store(true, Ordering::Relaxed);
+            });
+            serve(dir.path(), &stopping, verbose).unwrap();
+            timer.join().unwrap();
+            let drained = count(&script, "logs");
+            assert!(expected.contains(&drained), "verbose {verbose}: {drained}");
+        }
     }
 
     // StartCompleted error path.
