@@ -254,9 +254,9 @@ using Minecraft's whitelist.
 gl devices revoke --game our-minecraft --key nodekey:<the key>
 ```
 
-A running agent applies it within a few seconds: that game's listener restarts,
-the revoked device's open sessions end, and it can no longer connect. Other
-approved devices reconnect automatically after the brief restart. ✅
+A running agent applies it within a few seconds: the revoked device's open
+sessions end and it can no longer connect. Other approved devices stay in the
+game. ✅
 
 If the invitation leaked, issue a replacement:
 

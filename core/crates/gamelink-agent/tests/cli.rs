@@ -24,6 +24,10 @@ fn legacy_help(text: &str) -> String {
     // Keep the frozen Go oracle for existing text; only the explicitly added
     // host, request, invitation and update features are outside that contract.
     text.replace(
+        "revoke a device (a running agent ends its session; others stay connected)",
+        "revoke a device (a running agent restarts that game and ends the session)",
+    )
+    .replace(
         "  host refresh                  discover/register Pterodactyl games once (no background scan)\n",
         "",
     )
@@ -410,6 +414,10 @@ fn frozen_go_admin_output() {
                 .replace(
                     "Nobody can reach it yet: no devices are approved. Share a private invitation with:\n  gamelink-agent invite --game survival-world",
                     "Nobody can reach it yet: no devices are approved. Next:\n  gamelink-agent devices approve --game survival-world --key nodekey:<friend's key> --label <name>\n  gamelink-agent invite --game survival-world",
+                )
+                .replace(
+                    "Revoked. A running agent ends that device's open sessions in \"survival-world\" within a few seconds and blocks new ones.\nOther approved devices stay connected.",
+                    "Revoked. A running agent restarts \"survival-world\" within a few seconds, which ends that device's open sessions and blocks new ones.\nOther approved devices reconnect automatically after the brief restart.",
                 )
         };
         assert_eq!(

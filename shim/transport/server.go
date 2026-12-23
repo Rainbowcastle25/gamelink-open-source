@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"sync"
@@ -99,6 +100,7 @@ type GameServer struct {
 	oversize   atomic.Int64
 	overloaded atomic.Int64
 	probes     atomic.Int64
+	revoking   atomic.Int64 // revocations in progress
 
 	wg          sync.WaitGroup
 	closeOnce   sync.Once
@@ -204,13 +206,13 @@ func StartGameServer(opts ServerOptions) (*GameServer, error) {
 			s.OnUDP = g.onUDP
 		}
 	}
+	g.srv = s // handlers can run before Start returns
 	if err := startTailcat(s); err != nil {
 		if g.bedrockHost != nil {
 			g.bedrockHost.Close()
 		}
 		return nil, fmt.Errorf("start tailcat server: %w", err)
 	}
-	g.srv = s
 	if !opts.ExpiresAt.IsZero() {
 		go func() {
 			timer := time.NewTimer(time.Until(opts.ExpiresAt))
@@ -299,10 +301,79 @@ func (g *GameServer) AddApproved(keys []key.NodePublic) error {
 	return nil
 }
 
+// Revoke ends the access of some approved devices and leaves the others'
+// sessions alone. It returns nil only when every session of the revoked devices
+// has ended and Tailcat has dropped them. After an error the caller must Close
+// this server and start a new one, which is also how the last device is removed.
+func (g *GameServer) Revoke(keys []key.NodePublic) error {
+	g.allowMu.Lock()
+	select {
+	case <-g.stopping:
+		g.allowMu.Unlock()
+		return errors.New("game server is stopping")
+	default:
+	}
+	remaining := maps.Clone(g.allowed)
+	for _, k := range keys {
+		if k.IsZero() || g.allowed[PeerAddr(k)] != k {
+			g.allowMu.Unlock()
+			return errors.New("device is not approved on this server")
+		}
+		delete(remaining, PeerAddr(k))
+	}
+	if len(remaining) == 0 {
+		g.allowMu.Unlock()
+		return errors.New("a game without approved devices needs a new server")
+	}
+	// From here on nothing new is admitted for these devices, and claim has
+	// registered everything that was admitted before. Tailcat still completes
+	// their TCP handshakes until it drops them, which would look like a
+	// connection. It does not say who is calling, so refuse every new one for
+	// this moment, a fraction of a second. Open sessions carry on.
+	g.revoking.Add(1)
+	defer g.revoking.Add(-1)
+	g.allowed = remaining
+	g.allowMu.Unlock()
+
+	open := 0
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		left := 0
+		for _, k := range keys {
+			left += g.conns.closePeer(PeerAddr(k))
+		}
+		if left == 0 {
+			break
+		}
+		open += left
+		if time.Now().After(deadline) {
+			return errors.New("a revoked device's sessions did not end in time")
+		}
+	}
+	if open > 0 {
+		// Let the device hear that its sessions ended, with time for one
+		// retransmission. Nothing can be delivered once Tailcat drops it.
+		time.Sleep(300 * time.Millisecond)
+	}
+	for _, k := range keys {
+		g.srv.DisconnectClient(k)
+	}
+	return nil
+}
+
+// claim ties a connection to its device, so that a revocation can end it. It
+// fails if the device was revoked since it was authorized.
+func (g *GameServer) claim(c closer, remote net.Addr) bool {
+	ip, ok := addrOf(remote)
+	g.allowMu.RLock()
+	defer g.allowMu.RUnlock()
+	if _, approved := g.allowed[ip]; !ok || !approved {
+		_ = c.Close()
+		return false
+	}
+	return g.conns.addFor(c, ip)
+}
+
 // Close shuts the Tailcat server down and terminates every live session.
-// Removing an approved device requires a new GameServer: AllowClient is not
-// asked again about a connected client, so Close is what makes a revocation
-// take effect on sessions that are already open.
 func (g *GameServer) Close() {
 	g.closeOnce.Do(func() {
 		g.allowMu.Lock()
@@ -352,6 +423,13 @@ func (g *GameServer) authorize(remote net.Addr) bool {
 	}
 	g.denied.Add(1)
 	g.logRefusal()
+	// AllowClient is not asked again about a connected device. If one was being
+	// admitted at the moment it was revoked, drop it here.
+	if g.srv != nil {
+		if k, known := g.srv.PeerKey(remote); known {
+			g.srv.DisconnectClient(k)
+		}
+	}
 	return false
 }
 
@@ -384,6 +462,9 @@ func (g *GameServer) onTCP(port uint16) func(net.Conn) {
 		return nil // reject new handshakes while existing TCP FINs drain
 	default:
 	}
+	if g.revoking.Load() > 0 {
+		return nil
+	}
 	if port != g.opts.TunnelPort || (g.opts.ConsoleBridge == nil && g.bedrockHost == nil && g.opts.Protocol != games.TCP) {
 		return nil // Tailcat answers with a reset
 	}
@@ -399,7 +480,7 @@ func (g *GameServer) onTCP(port uint16) func(net.Conn) {
 			return
 		}
 		defer g.conns.remove(c)
-		if !g.authorizeTCP(c) {
+		if !g.authorizeTCP(c) || !g.claim(c, c.RemoteAddr()) {
 			c.Close()
 			return
 		}
@@ -424,7 +505,8 @@ func (g *GameServer) onTCP(port uint16) func(net.Conn) {
 			c.Close()
 			return
 		}
-		if !g.conns.add(dst) {
+		if !g.claim(dst, c.RemoteAddr()) {
+			c.Close()
 			return
 		}
 		defer g.conns.remove(dst)
@@ -481,7 +563,7 @@ func (g *GameServer) handleUDP(c tailcat.ConnPacketConn) {
 	if !g.authorize(c.RemoteAddr()) {
 		return
 	}
-	if !g.conns.add(c) {
+	if !g.claim(c, c.RemoteAddr()) {
 		return
 	}
 	defer g.conns.remove(c)
@@ -534,7 +616,7 @@ func (g *GameServer) handleUDP(c tailcat.ConnPacketConn) {
 		return
 	}
 	defer dst.Close()
-	if !g.conns.add(dst) {
+	if !g.claim(dst, c.RemoteAddr()) {
 		return
 	}
 	defer g.conns.remove(dst)

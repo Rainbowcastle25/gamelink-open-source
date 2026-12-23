@@ -14,7 +14,7 @@ Access control (per game; a game with no approved devices is unreachable):
   requests approve <id|key>    approve a pending device for its game (optional --label)
   requests dismiss <id|key>    remove a pending request from the list
   devices approve               approve a friend's public key for one game
-  devices revoke                revoke a device (a running agent restarts that game and ends the session)
+  devices revoke                revoke a device (a running agent ends its session; others stay connected)
   devices list                  list approved devices
 
 Sharing and running:

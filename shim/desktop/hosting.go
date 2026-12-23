@@ -83,6 +83,23 @@ func startHost(id resourceID, game hostedGame, keys gamehost.Keys, approved []st
 	return nil
 }
 
+// revokeHosted ends the access of some devices without disturbing the others.
+// After an error the caller must stop the game.
+func revokeHosted(id resourceID, revoked []string) error {
+	keys, err := gamehost.ParseApproved(revoked)
+	if err != nil {
+		return err
+	}
+	owner.Lock()
+	host := owner.hosts[id]
+	if !owner.initialized || host == nil || host.closed != nil {
+		owner.Unlock()
+		return errors.New("host resource is unavailable")
+	}
+	owner.Unlock()
+	return host.server.Revoke(keys)
+}
+
 // stopHost returns once every session of the game has ended. Revocation relies
 // on that, and on startHost refusing a replacement until then.
 func stopHost(id resourceID) (any, error) {

@@ -124,6 +124,11 @@ func TestServerRejectsNewHandlersWhileDraining(t *testing.T) {
 	if g.onTCP(25565) == nil {
 		t.Fatal("TCP handler missing before shutdown")
 	}
+	g.revoking.Store(1)
+	if g.onTCP(25565) != nil {
+		t.Fatal("new TCP handshake accepted while a device is being revoked")
+	}
+	g.revoking.Store(0)
 	close(g.stopping)
 	if g.onTCP(25565) != nil {
 		t.Fatal("new TCP handshake accepted during shutdown drain")

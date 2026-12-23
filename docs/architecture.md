@@ -34,8 +34,15 @@ Each hosted game has its own Tailcat identity. A game with zero approvals can
 run in knock-only mode. The Linux agent enables it when it issues an invitation
 and the desktop enables it for each active share. The approved set is empty, so
 the server admits no devices, sends no handshake reply and serves no game
-ports. Revocation closes the game's listeners and live sessions, then starts a
-replacement with the remaining approved keys or returns to knock-only mode.
+ports.
+
+Revoking a device takes its key out of the approved set first, so it can open
+nothing new. The server then closes that device's sessions, waits until their
+handlers have finished and makes Tailcat forget the device. Other devices keep
+their sessions, but for about a third of a second the game accepts no new TCP
+connections. If any step fails, and when the last device is removed, the
+supervisor closes the whole server and starts a replacement with the remaining
+keys, or in knock-only mode.
 
 Tailcat asks the shared Go game server about each device before it answers
 (`Server.AllowClient`). Tailcat admits everyone when that hook is missing, so
@@ -165,8 +172,8 @@ Sample servers use only Rust timers and never open sockets.
 The desktop host stores games in a private `hosting` directory under the app
 data directory. It uses the core agent config mutations and supervisor reducer
 to reconcile per-game servers, using a separate generation map in the desktop
-Go shim. Adding, revoking, pausing and changing a destination close superseded
-generations before new servers start. Hosting and its in-memory request store
+Go shim. Pausing, changing a destination and removing the last device close
+superseded generations before new servers start. Hosting and its in-memory request store
 run until the app exits. The Host view receives bounded Minecraft Java
 multicast announcements from this PC's interface addresses. Updating a LAN destination
 requires confirmation and preserves the game's key, tunnel port and approvals.

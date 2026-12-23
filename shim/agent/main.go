@@ -183,6 +183,16 @@ func dispatch(data []byte) (any, error) {
 			return nil, err
 		}
 		return nil, server.AddApproved(approved)
+	case "revoke":
+		server := owner.running[resourceID{r.ID, r.Generation}]
+		if server == nil {
+			return nil, errors.New("game resource is unavailable")
+		}
+		revoked, err := gamehost.ParseApproved(r.Approved)
+		if err != nil {
+			return nil, err
+		}
+		return nil, server.Revoke(revoked)
 	case "stop":
 		id := resourceID{r.ID, r.Generation}
 		if server := owner.running[id]; server != nil {

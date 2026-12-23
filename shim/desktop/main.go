@@ -121,6 +121,9 @@ func dispatch(input []byte) (any, error) {
 	if r.Method == "stop" {
 		return nil, stopResource(resourceID{r.ID, r.Generation})
 	}
+	if r.Method == "host_revoke" {
+		return nil, revokeHosted(resourceID{r.ID, r.Generation}, r.Approved)
+	}
 	if r.Method == "host_stop" {
 		return stopHost(resourceID{r.ID, r.Generation})
 	}

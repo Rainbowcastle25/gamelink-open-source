@@ -92,23 +92,26 @@ func EnableKeepalive() {
 // connSet tracks live connections so they can all be torn down at once.
 type connSet struct {
 	mu     sync.Mutex
-	conns  map[closer]struct{}
+	conns  map[closer]netip.Addr // the approved device each belongs to, if known
 	closed bool
 }
 
 type closer = interface{ Close() error }
 
-func newConnSet() *connSet { return &connSet{conns: map[closer]struct{}{}} }
+func newConnSet() *connSet { return &connSet{conns: map[closer]netip.Addr{}} }
 
 // add registers c; it reports false (and closes c) if the set is closed.
-func (s *connSet) add(c closer) bool {
+func (s *connSet) add(c closer) bool { return s.addFor(c, netip.Addr{}) }
+
+// addFor is add for a connection that belongs to peer.
+func (s *connSet) addFor(c closer, peer netip.Addr) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		_ = c.Close()
 		return false
 	}
-	s.conns[c] = struct{}{}
+	s.conns[c] = peer
 	return true
 }
 
@@ -122,6 +125,23 @@ func (s *connSet) len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.conns)
+}
+
+// closePeer closes the connections of one device and returns how many there
+// were. Each stays registered until its handler has finished and removes it.
+func (s *connSet) closePeer(peer netip.Addr) int {
+	s.mu.Lock()
+	var conns []closer
+	for c, owner := range s.conns {
+		if owner == peer {
+			conns = append(conns, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return len(conns)
 }
 
 // tailcatCloseTimeout bounds how long closing a Tailcat client or server may
@@ -149,7 +169,7 @@ func (s *connSet) closeAll() {
 	for c := range s.conns {
 		conns = append(conns, c)
 	}
-	s.conns = map[closer]struct{}{}
+	s.conns = map[closer]netip.Addr{}
 	s.mu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
