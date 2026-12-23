@@ -944,12 +944,27 @@ fn installer_lock(paths: &Paths) -> Result<File> {
     Ok(run)
 }
 
+/// Why the running program may not install a manual update.
+enum HelperError {
+    /// The wrong program was started, so a staged request is still good.
+    NotHelper(String),
+    /// The installed agent was replaced without relinking the helper. The path
+    /// unit would start the same helper again, so the request cannot succeed.
+    Outdated(String),
+}
+
+impl From<String> for HelperError {
+    fn from(reason: String) -> Self {
+        Self::NotHelper(reason)
+    }
+}
+
 fn install<S, V>(
     paths: &Paths,
     staged_owner: u32,
     installed_version: &str,
     service: &Service<S, V>,
-    verify_helper: impl FnOnce() -> Result<()>,
+    verify_helper: impl FnOnce() -> std::result::Result<(), HelperError>,
     checkpoint: impl Fn(Checkpoint),
 ) -> Result<()>
 where
@@ -958,7 +973,11 @@ where
 {
     let staging_lock = paths.update_dir()?;
     let _run = installer_lock(paths)?;
-    let helper = verify_helper();
+    let helper = match verify_helper() {
+        Ok(()) => Ok(()),
+        Err(HelperError::Outdated(reason)) => Err(reason),
+        Err(HelperError::NotHelper(reason)) => return Err(reason),
+    };
 
     if let Some(transaction) = paths.transaction(PENDING)? {
         helper?;
@@ -1142,7 +1161,7 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
     (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
-fn verify_running_helper(paths: &Paths) -> Result<()> {
+fn verify_running_helper(paths: &Paths) -> std::result::Result<(), HelperError> {
     let parent = fs::symlink_metadata(paths.bin_dir()).map_err(|error| error.to_string())?;
     let helper = fs::symlink_metadata(paths.helper()).map_err(|error| error.to_string())?;
     let running = fs::metadata("/proc/self/exe").map_err(|error| error.to_string())?;
@@ -1154,17 +1173,19 @@ fn verify_running_helper(paths: &Paths) -> Result<()> {
         || helper.mode() & 0o7777 != 0o755
         || !same_file(&helper, &running)
     {
-        return Err("install-staged must run from the root-owned update helper".into());
+        return Err(HelperError::NotHelper(
+            "install-staged must run from the root-owned update helper".into(),
+        ));
     }
     if !present(&paths.update.join(PENDING))? {
         let installed =
             fs::symlink_metadata(&paths.installed).map_err(|error| error.to_string())?;
         if !same_file(&helper, &installed) {
-            return Err(format!(
+            return Err(HelperError::Outdated(format!(
                 "the update helper does not match the installed agent; on the server, run: sudo ln -f {} {}",
                 paths.installed.display(),
                 paths.helper().display()
-            ));
+            )));
         }
     }
     Ok(())

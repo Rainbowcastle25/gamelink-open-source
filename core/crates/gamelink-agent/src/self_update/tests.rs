@@ -276,6 +276,42 @@ fn publishing_a_request_requires_a_staging_directory_sync() {
 }
 
 #[test]
+fn starting_the_installer_from_the_wrong_program_keeps_the_request() {
+    // Beside the test program, so that it can be hard-linked as the helper.
+    let program = std::env::current_exe().unwrap();
+    let dir = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
+    let paths = sandbox(dir.path());
+    fs::copy(&program, paths.helper()).unwrap();
+    for path in [paths.bin_dir(), paths.helper().as_path()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    publish_request(&paths).unwrap();
+    let run = || {
+        install(
+            &paths,
+            effective_uid(),
+            VERSION,
+            &no_service(),
+            || verify_running_helper(&paths),
+            |_| {},
+        )
+        .unwrap_err()
+    };
+    // This test program is not the helper file, even with the same contents.
+    assert!(run().contains("must run from the root-owned update helper"));
+    assert!(paths.marker().exists());
+    assert!(paths.transaction(PENDING).unwrap().is_none());
+    assert!(paths.transaction(INSTALL_STATUS).unwrap().is_none());
+
+    // Started as the helper, but the installed agent is a different file.
+    fs::remove_file(paths.helper()).unwrap();
+    fs::hard_link(&program, paths.helper()).unwrap();
+    fs::set_permissions(paths.helper(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(run().contains("sudo ln -f"));
+    assert_retired(&paths);
+}
+
+#[test]
 fn a_refused_helper_fails_the_attempt_and_retires_the_request() {
     let dir = tempfile::tempdir().unwrap();
     let paths = sandbox(dir.path());
@@ -290,7 +326,7 @@ fn a_refused_helper_fails_the_attempt_and_retires_the_request() {
             owner,
             VERSION,
             &no_service(),
-            || Err("relink the update helper".into()),
+            || Err(HelperError::Outdated("relink the update helper".into())),
             |_| {},
         )
         .unwrap_err()
