@@ -286,7 +286,10 @@ fn redact(v: &Value) -> String {
     static TOKENS: OnceLock<Regex> = OnceLock::new();
     TOKENS
         .get_or_init(|| {
-            Regex::new(r"(?-u:\btc[A-Za-z0-9_-]{60,})|privkey:[0-9a-fA-F]{16,}").unwrap()
+            Regex::new(
+                r"(?-u:\btc[A-Za-z0-9_-]{60,})|(?:privkey|psk):[0-9a-fA-F]{16,}|glink1\.[A-Za-z0-9_-]{16,}",
+            )
+            .unwrap()
         })
         .replace_all(&s, "[redacted]")
         .into_owned()
@@ -658,6 +661,30 @@ pub fn dispatch(method: &str, v: Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn redaction_covers_invitations_and_unregistered_pre_shared_keys() {
+        let invite = dispatch(
+            "invite.encode",
+            json!({"v":1,"name":"Game","game":"factorio","proto":"udp","port":34197,"addr":"tc"}),
+        )
+        .unwrap();
+        let psk = format!("psk:{}", "0f".repeat(32));
+        for secret in [invite.as_str().unwrap(), &psk] {
+            for (text, expected) in [
+                (secret.to_owned(), "[redacted]"),
+                (
+                    format!("cannot parse {secret:?}: bad"),
+                    "cannot parse \"[redacted]\": bad",
+                ),
+            ] {
+                assert_eq!(
+                    dispatch("security.redact", json!({"text":text,"secrets":[]})).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
     #[test]
     fn go_fixtures() {
         let cases: Value =
