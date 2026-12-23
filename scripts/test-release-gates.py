@@ -183,6 +183,42 @@ class ReleaseGates(unittest.TestCase):
                 self.assertEqual(release_file.with_name("InRelease").exists(), exception is None)
                 self.assertEqual(release_file.with_suffix(".gpg").exists(), exception is None)
 
+    def test_apt_leaves_out_older_releases_signed_by_a_retired_key(self):
+        def fake_run(*command, **_):
+            tags = "v0.4.0\nv0.3.0\nv0.2.0\n" if command[1] == "api" else ""
+            return subprocess.CompletedProcess(command, 0, tags)
+
+        def verify(_, path, *args):
+            if path.parent.name == retired:
+                raise ValueError("signature does not verify")
+
+        def fake_digests(path, version, *args):
+            # Keep the real signature gate and skip the manifest contents.
+            with patch.object(apt_repo.json, "loads", return_value={
+                "schemaVersion": 1, "version": version,
+                "artifacts": [{"name": apt_repo.deb_name(version, arch), "sha256": "a" * 64}
+                              for arch in apt_repo.ARCHES],
+            }):
+                for name in (path.name, f"{path.name}.minisig"):
+                    path.with_name(name).write_text("fixture")
+                return real_digests(path, version, *args)
+
+        real_digests = apt_repo.signed_package_digests
+        for retired, expected in (("0.3.0", ["0.4.0", "0.2.0"]), ("0.4.0", None)):
+            with self.subTest(retired=retired):
+                work = self.work / f"apt-retired-{retired}"
+                work.mkdir()
+                with patch.object(apt_repo, "run", fake_run), \
+                        patch.object(apt_repo, "verify_minisign", verify), \
+                        patch.object(apt_repo, "signed_package_digests", fake_digests), \
+                        patch.object(apt_repo, "verify_packages", lambda directory, version, *_: [version]):
+                    packages = apt_repo.published_packages("owner/repo", work, "minisign", [], {})
+                    if expected is None:
+                        with self.assertRaises(apt_repo.UnknownSigner):
+                            list(packages)
+                    else:
+                        self.assertEqual(list(packages), expected)
+
     def test_wrong_desktop_updater_pin_is_rejected(self):
         manifest = fixture_pin(b"A")
         tauri = fixture_tauri(fixture_pin(b"B"))

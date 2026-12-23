@@ -94,7 +94,8 @@ jobs:
   deploy:
     needs: sign
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # One deploy attempt can take 10 minutes.
+    timeout-minutes: 25
     permissions:
       pages: write
       id-token: write

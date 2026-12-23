@@ -27,6 +27,10 @@ STABLE_TAG = re.compile(rf"v{NUMBER}\.{NUMBER}\.{NUMBER}")
 KEPT_VERSIONS = 5
 
 
+class UnknownSigner(ValueError):
+    """No current release pin verifies this manifest."""
+
+
 def scratch_directory():
     scratch = ROOT / ".tools"
     scratch.mkdir(exist_ok=True)
@@ -102,7 +106,10 @@ def signed_package_digests(path, version, minisign, pins, env):
     signature = path.with_name(f"{path.name}.minisig")
     if path.stat().st_size > 64 * 1024 or signature.stat().st_size > 4 * 1024:
         raise ValueError(f"{path}: oversized manifest or signature")
-    verify_minisign(minisign, path, signature, pins, env)
+    try:
+        verify_minisign(minisign, path, signature, pins, env)
+    except ValueError as error:
+        raise UnknownSigner(str(error)) from error
     manifest = json.loads(path.read_bytes())
     if manifest.get("schemaVersion") != 1 or manifest.get("version") != version:
         raise ValueError(f"{path}: signed manifest does not match v{version}")
@@ -146,7 +153,14 @@ def published_packages(repository, work, minisign, pins, env):
         target.mkdir()
         command = ("gh", "release", "download", f"v{version}", "--repo", repository, "--dir", target)
         run(*command, "--pattern", MANIFEST, "--pattern", f"{MANIFEST}.minisig", env=env)
-        digests = signed_package_digests(target / MANIFEST, version, minisign, pins, env)
+        try:
+            digests = signed_package_digests(target / MANIFEST, version, minisign, pins, env)
+        except UnknownSigner:
+            if version == versions[0]:
+                raise
+            # A rotated or revoked key must not hold back newer releases.
+            print(f"::warning::Leaving out v{version}: no current release key verifies it", flush=True)
+            continue
         if not digests:
             if version == versions[0]:
                 raise ValueError(f"current stable release v{version} has no signed Debian assets")
