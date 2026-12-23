@@ -45,13 +45,16 @@ GameLink can use a folder at a time.
 3. Open **Dashboard** → **Your Servers** or **Servers**. Choose **Copy
    invitation** on the game's card and send it privately. Your friend opens
    **Servers** → **Add server** → **Import invitation**, then chooses **Join**.
-   Their first attempt may show **no response** while you review the request.
-4. In **People**, choose **Review request** for the game. Verify the full key
-   against **Copy Public Key** on your friend's **People** screen, then choose
+   Their first attempt shows **No response** until you approve it. They can
+   choose **Keep trying**, which connects as soon as you do.
+4. GameLink shows a waiting request on the game's card, on **Host** and as a
+   number on **People**. For a desktop notification too, turn on **Settings →
+   Notify me when someone wants to join**. In **People**, choose **Review request** for the game. Verify the full key
+   against **Copy your key** on your friend's server card, then choose
    **Approve device**. Choose **Dismiss** for an unwanted request. You can also
    approve a friend's public key directly before they try to join. Once
-   approved, your friend can retry **Join** and use the loopback address shown
-   by GameLink in their game.
+   approved, your friend can join and use the loopback address shown by GameLink
+   in their game.
 5. When a Minecraft LAN world reopens on a different port, choose **Update LAN
    port** on **Dashboard** or **Host**. GameLink keeps the same game, approved
    devices and invitation. After restarting GameLink, share the detected
@@ -184,9 +187,15 @@ server's card. (If you have set Minecraft's program in **Settings → Local game
 executables**, the card shows **Play** alongside **Join only**. Play connects
 and starts the game.)
 
-The first attempt can show **no response** while the host is waiting to approve
-your device. Let the host know when you clicked **Join**. The agent must be
-running for the attempt to reach it. ✅
+The first attempt shows **No response** until the host approves your device. Let
+the host know when you clicked **Join**. The agent must be running for the
+attempt to reach it. Choose **Keep trying** to repeat the attempt every 20
+seconds for up to five minutes. Anything else you do in GameLink stops it. ✅
+
+Importing an invitation for a server you already have updates it and keeps its
+name and local port. If the host made a new invitation, GameLink asks whether to
+**Replace** the old entry or **Add as new**. Replace it only if the host told
+you about the new invitation.
 
 ## G. Approve the request (host)
 
@@ -205,8 +214,8 @@ You can also approve a key directly with
 The optional [Pterodactyl Host screen](pterodactyl.md) also lets an authenticated
 host administrator approve their current device and import a game.
 
-If the first attempt timed out, the friend clicks **Join** again after the
-agent reloads. The card shows **Connected**, the network path
+If the first attempt timed out and **Keep trying** is off, the friend clicks
+**Try again** after the agent reloads. The card shows **Connected**, the network path
 (**Direct** or **Relay**), latency and the local
 address (normally `127.0.0.1:25565`). Each saved server keeps the same local
 port between sessions. If that port is busy, GameLink shows the temporary
@@ -214,11 +223,15 @@ address for this connection and keeps the stable port for the next join. ✅
 
 For Minecraft Java, **Check** asks the server for its status, as the game's own
 server list does. The card shows **Online** when it answers. A server with
-`enable-status=false` never answers, so its card shows **Agent online, game
-status unknown** although players can join.
+`enable-status=false` never answers, so its card shows **Host online, game
+status unknown** although players can join. A result keeps its age and stops
+counting as current after ten minutes.
+
+GameLink does not check a server by itself while you play over the relay that
+the server also uses, because that could make your game lag.
 
 For Factorio, **Check** sends a UDP ping through the tunnel using your approved
-device. The card shows **Online** when Factorio replies and **Agent online,
+device. The card shows **Online** when Factorio replies and **Host online,
 game status unknown** when the agent answers but the ping is inconclusive.
 
 To get notified after a server comes online, turn on **Settings → Notify me
@@ -226,8 +239,9 @@ when servers come online**. GameLink checks saved servers about every two
 minutes while open. Each check reveals to the host's agent that your device
 is online. The first result establishes a baseline. GameLink sends a local
 OS notification after an observed offline-to-online change, at most once per
-server every ten minutes. For custom UDP games, the check measures whether the
-host agent answers.
+server every ten minutes. For custom games and Java servers that hide their
+status, the check measures whether the host answers, and the notification says
+so.
 
 ## H. Connect from Minecraft Java (friend)
 
@@ -272,7 +286,7 @@ gl invite rotate --game our-minecraft
 
 Rotation ends sessions on the old address after the agent reloads. Existing
 device approvals carry over. Share the new invitation privately and have every
-friend import it.
+friend import it and choose **Replace**.
 
 For a time-limited invitation, use
 `gl invite --game our-minecraft --expires 24h`. This rotates the address
@@ -322,12 +336,18 @@ hardware checks.
 
 | Symptom | Likely cause |
 |---|---|
-| "no response from the server" | Agent not running, not approved, wrong/old invitation, or the host has no outbound internet |
-| Connected, but the game says refused/timeout | The game server itself is down or listens elsewhere. GameLink shows *game not reachable* when the agent cannot reach the destination |
+| **No response** | Agent not running, not approved, wrong/old invitation, or the host has no outbound internet |
+| **No connection to the relay** | Your own internet connection is down, or the relay's name cannot be looked up |
+| **Invitation expired** | Ask the host for a new invitation and import it |
+| Connected, but the game says refused/timeout | The game server itself is down or listens elsewhere. GameLink shows **Game server offline** when the agent cannot reach the destination |
 | Works on Relay only | Strict NAT; normal. Latency will be higher |
 | "stable port was unavailable" | Use the temporary address for this session, or release the stable port and rejoin |
 | Host or `gl status` says "waiting for join requests" | Ask your friend to join, then check **People** on desktop or run `gl requests list --game <id>` on Linux |
 | Friend's PC changed or reinstalled | New device key; approve the new key and revoke the old one |
+
+For connection problems, turn on **Settings → Verbose network logging**, try
+again and look at `gamelink.log` in the storage folder. It applies at once. Keys
+and invitations are left out, but network addresses are not.
 
 Collect a redacted report with **Diagnostics** in the app, or
 `gl status` on the host. Neither contains keys or addresses.

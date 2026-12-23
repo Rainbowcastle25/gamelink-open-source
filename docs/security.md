@@ -69,7 +69,19 @@ opt-in.
 Desktop presence notifications are off by default. With the setting enabled,
 checks go through the same Tailcat probe as **Check** and reveal to the host's
 agent that your device is online. Observations and notification limits are kept
-in memory on the player’s device. The optional Minecraft list stores server
+in memory on the player’s device. A round in which nothing answers is not
+believed until it happens twice, because this PC may have been offline.
+
+Notifications about join requests are a separate setting, also off by default.
+They send nothing. Anyone who knows a game's server key can ask to join with any
+number of device keys, so GameLink shows at most one every ten minutes. It
+contains only a count and the host's own name for the game.
+
+A new invitation for a saved server is matched by the server's key. One with
+another key but the same name is never applied without asking, because its sender
+chooses the name.
+
+The optional Minecraft list stores server
 display names with loopback addresses.
 
 ## Trust boundaries
@@ -261,7 +273,8 @@ See [SECURITY.md](../SECURITY.md).
 - Invitation parsing rejects oversize, malformed, private-IP and unexpected-port
   relays.
 - Redaction removes keys, PSKs, addresses and invitations from logs and
-  diagnostics.
+  diagnostics. The verbose log still contains device public keys and the network
+  addresses of connected devices.
 - Atomic, owner-only writes of key files; crash-safe replacement.
 - Release metadata verification rejects changed bytes, wrong keys, malformed
   manifests and versions older than the last verified release. Automatic
