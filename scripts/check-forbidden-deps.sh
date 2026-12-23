@@ -38,7 +38,8 @@ check windows ./shim/desktop
 
 # The tag list must not drift from Tailcat's own release list. We add exactly
 # ts_omit_ssh and ts_omit_useproxy on top of it: a proxy would resolve relay
-# names itself, which defeats the relay address pinning in shim/transport.
+# names itself, which defeats the relay address pinning in shim/transport. On
+# Windows it would also crash the app, whose manifest does not declare Windows 10.
 EXTRA_TAGS=ts_omit_ssh,ts_omit_useproxy
 TAILCAT_DIR="$(go list -m -f '{{.Dir}}' github.com/tailscale/tailcat)"
 EXPECT="$(tr -d '\r\n' < "$TAILCAT_DIR/build-tags.txt"),$EXTRA_TAGS"
