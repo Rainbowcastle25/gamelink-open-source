@@ -1,4 +1,7 @@
 # Used by .github/workflows/dependency-audit.yml for both Cargo workspaces.
+# Vulnerabilities are reported for every crate. By default cargo-deny reports
+# unmaintained and unsound crates only when GameLink depends on them directly,
+# so "advisories ok" does not cover those notices in Tauri's GTK 3 stack.
 [advisories]
 ignore = [
     # chrono is unmaintained, with no known vulnerability and no fixed version.

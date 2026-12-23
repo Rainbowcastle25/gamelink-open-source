@@ -42,8 +42,17 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-      # Reports only vulnerable code that GameLink's production build can reach.
-      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags "$(cat build-tags.txt)" ./...
+      # Reports only vulnerable code that the production build can reach.
+      - name: Linux
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags "$(cat build-tags.txt)" ./...
+      # The desktop archive needs a Windows C compiler, so check the network
+      # packages it is built from. Android-only code is not covered.
+      - name: Windows
+        if: always()
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          GOOS=windows CGO_ENABLED=0 "$(go env GOPATH)/bin/govulncheck" -tags "$(cat build-tags.txt)" \
+            ./shim/transport ./shim/consolebridge ./shim/bedrock ./shim/hosthttp ./shim/gamehost
 
   npm:
     name: npm advisories

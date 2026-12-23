@@ -219,8 +219,8 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
     also includes pinned Rust/JNI and AndroidX/Kotlin libraries. The desktop
     ships a small React stack. Versions and license notices are in
     [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). `chrono` is marked
-    unmaintained upstream (RUSTSEC-2026-0543). It has no known vulnerability;
-    replacing it is tracked, not hidden.
+    unmaintained upstream (RUSTSEC-2026-0543). It has no known vulnerability,
+    and `deny.toml` records it as an exception to the weekly audit.
 14. **Agent status heartbeat.** `gamelink-agent status` reports "running" for up
     to 20 seconds after a hard kill because it reads a heartbeat file.
 15. **Pending requests.** Each game keeps at most 32 pending keys for 24 hours
