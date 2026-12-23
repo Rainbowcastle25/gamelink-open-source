@@ -329,7 +329,8 @@ impl Cli {
                     .collect();
                 if !left.is_empty() {
                     println!(
-                        "Still shared, but not listed by the Panel at its new address: {}\nIf these servers are gone, stop sharing each one with: gamelink-agent games remove <id>",
+                        "{}: {}\nStop sharing each one that is gone with: gamelink-agent games remove <id>",
+                        host_admin::LEFT_BEHIND,
                         left.join(", ")
                     );
                 }

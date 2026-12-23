@@ -132,10 +132,18 @@ gamelink-agent --dir /var/lib/gamelink-agent/config host refresh \
   --config /var/lib/gamelink-agent/host.json --adopt-origin
 ```
 
-It moves the games that the new address lists and keeps their identities,
-invitations and approvals. Games the new address does not list stay as they
-were. The command prints any that are still shared, so you can remove them with
-`games remove`. The desktop cannot confirm a move.
+It moves the games that the new address lists, along with disabled games from
+the old address, and keeps their identities, invitations and approvals. The
+desktop cannot confirm a move.
+
+Refresh never changes enabled games from another Panel address or node that the
+current one does not list, because one agent may serve two Panels. If the new
+address has no server in common with the old one, for example after a rebuild
+that gave every server a new ID, Refresh does not ask about a move either. Those
+games stay shared at their old destination, which may by now belong to another
+server. Every successful Refresh reports them: the command prints their IDs, `--json` lists
+them in `leftBehind`, and the agent's log and the **Host** screen show them.
+Remove each one that is gone with `games remove <id>`.
 
 Run diagnostics before or after starting the agent:
 

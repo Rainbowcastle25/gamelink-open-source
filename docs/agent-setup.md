@@ -380,6 +380,10 @@ Give the owner:
   Let any running agent CLI commands finish before the swap and wait until the
   service is back up before running another.
   Approvals, invitations and game identities survive.
+- **Going back to 0.2.0**, by hand or after a failed update: 0.2.0 reads the same
+  files, but its Refresh counts disabled games toward the limit of 32 and fails
+  with "too many games" above it. Games that are already registered keep
+  working. Update again, or remove disabled games with `gl games remove <id>`.
 - **Remove a manual install:** if installed, disable `gamelink-agent-update.path` and let any
   running update finish. Then run `sudo systemctl disable --now gamelink-agent`
   and remove the units, binary and `/usr/local/bin/.gamelink-agent-update-helper`.

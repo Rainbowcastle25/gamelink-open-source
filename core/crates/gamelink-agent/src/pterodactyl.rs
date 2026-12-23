@@ -147,16 +147,13 @@ pub fn refresh(
         statuses.push(status);
     }
 
-    let mut result = json!({
+    Ok(json!({
         "origin":origin,
         "discovered":inventory.len(),
         "disabled":inventory.iter().filter(|s|s.suspended).count(),
+        "leftBehind":synced["leftBehind"],
         "statuses":statuses
-    });
-    if adopt_origin {
-        result["leftBehind"] = synced["leftBehind"].clone();
-    }
-    Ok(result)
+    }))
 }
 
 struct Settings {
@@ -656,7 +653,7 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            vec!["disabled", "discovered", "origin", "statuses"]
+            vec!["disabled", "discovered", "leftBehind", "origin", "statuses"]
         );
         assert_eq!(result["statuses"][0]["state"], "running");
         assert_eq!(result["statuses"][0]["disabled"], false);

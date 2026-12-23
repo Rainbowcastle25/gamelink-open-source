@@ -648,6 +648,13 @@ fn sync_managed(dir: &Path, cfg: &mut Value, input: &Value) -> Result<Value, Str
             games.push(game);
         }
     }
+    // Move the disabled games of an adopted address too. Otherwise one of them
+    // returning to the Panel later would fail the whole refresh.
+    for game in games.iter_mut() {
+        if game["disabled"] == true && adopted_from.contains(&text(game, "origin")) {
+            game["origin"] = json!(origin);
+        }
+    }
     let mut suspended = 0;
     let mut missing = Vec::new();
     for game in games.iter_mut().filter(|g| text(g, "origin") == origin) {
@@ -680,9 +687,11 @@ fn sync_managed(dir: &Path, cfg: &mut Value, input: &Value) -> Result<Value, Str
             "too many suspended servers ({suspended}, limit {MAX_DISABLED})"
         ));
     }
+    // This refresh cannot tell whether these servers still exist. They may
+    // belong to a second Panel, so only report them.
     let left_behind: Vec<_> = games
         .iter()
-        .filter(|g| g["disabled"] != true && adopted_from.contains(&text(g, "origin")))
+        .filter(|g| g["disabled"] != true && !["", &origin].contains(&text(g, "origin").as_str()))
         .map(|g| g["id"].clone())
         .collect();
 
@@ -1323,7 +1332,7 @@ mod tests {
 
         let result = moved(true).unwrap();
         // Enabled games the new address does not list are reported, not touched.
-        assert_eq!(result["leftBehind"], json!(["gone"]));
+        assert_eq!(result["leftBehind"], json!(["gone", "foreign"]));
         let after = load_agent(dir.path());
         assert_eq!(after["games"][0]["origin"], "new-url");
         for field in ["devices", "created", "disabled"] {
@@ -1333,6 +1342,71 @@ mod tests {
         assert_eq!(after["games"][2], before["games"][2]);
         assert_eq!(fs::read(dir.path().join("keys/kept.json")).unwrap(), key);
         moved(false).unwrap();
+    }
+
+    #[test]
+    fn games_from_another_address_are_reported_without_any_overlap() {
+        let dir = managed_dir();
+        dispatch(
+            "config.agent_mutate",
+            json!({"path":dir.path().join("agent.json"),"action":"add",
+                "value":{"id":"by-hand","name":"Mine","created":"2026-01-01T00:00:00Z"},"keys":{}}),
+        )
+        .unwrap();
+        sync_servers(dir.path(), "old", 1, 0..3).unwrap();
+        // One server left the old Panel before it was rebuilt with new IDs.
+        assert_eq!(
+            sync_servers(dir.path(), "old", 2, 0..2).unwrap()["leftBehind"],
+            json!([])
+        );
+        let before = load_agent(dir.path());
+        for day in [3, 4] {
+            let result = sync_servers(dir.path(), "rebuilt", day, 0..2).unwrap();
+            assert_eq!(result["leftBehind"], json!(["old-0", "old-1"]));
+        }
+        let after = load_agent(dir.path());
+        for index in 0..4 {
+            assert_eq!(after["games"][index], before["games"][index]);
+        }
+    }
+
+    #[test]
+    fn adopting_an_address_moves_its_disabled_games_too() {
+        let dir = managed_dir();
+        let created = "2026-01-01T00:00:00Z";
+        let game = |id: &str| managed_game(id, "Server", "192.0.2.1:25565", false);
+        let run = |origin: &str, day: u32, ids: &[&str], keys: Value, adopt: bool| {
+            let games: Vec<_> = ids.iter().map(|id| game(id)).collect();
+            sync_with(
+                dir.path(),
+                json!({"origin":origin,"games":games,"keys":keys,"adoptOrigin":adopt,
+                    "now":format!("2026-03-{day:02}T00:00:00Z")}),
+            )
+        };
+        let keys = managed_keys(created);
+        run(
+            "old",
+            1,
+            &["kept", "paused"],
+            json!({"kept":keys,"paused":keys}),
+            false,
+        )
+        .unwrap();
+        run("old", 2, &["kept"], json!({}), false).unwrap();
+        run("other", 2, &["foreign"], json!({"foreign":keys}), false).unwrap();
+        run("other", 3, &[], json!({}), false).unwrap();
+        let key = fs::read(dir.path().join("keys/paused.json")).unwrap();
+
+        run("new", 4, &["kept"], json!({}), true).unwrap();
+        let cfg = load_agent(dir.path());
+        assert_eq!(cfg["games"][1]["origin"], "new");
+        assert_eq!(cfg["games"][1]["disabledAt"], "2026-03-02T00:00:00Z");
+        assert_eq!(cfg["games"][2]["origin"], "other");
+
+        // Weeks later the server is mapped again: no flag, same identity.
+        run("new", 28, &["kept", "paused"], json!({}), false).unwrap();
+        assert_eq!(load_agent(dir.path())["games"][1]["disabled"], false);
+        assert_eq!(fs::read(dir.path().join("keys/paused.json")).unwrap(), key);
     }
 
     #[test]

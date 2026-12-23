@@ -308,6 +308,8 @@ fn game_fingerprint(keys: &Value) -> Result<String> {
     ))
 }
 
+pub const LEFT_BEHIND: &str =
+    "Still shared, but registered from another Panel URL or node ID, so this Refresh did not check them";
 const UNKNOWN_GAME: &str = "unknown or disabled managed game";
 const CHANGED_GAME: &str = "the selected game identity has changed";
 const NOT_PENDING: &str = "request is no longer pending for that device and game";
@@ -381,8 +383,7 @@ impl Host {
             ("POST", "/v1/host/refresh") => {
                 let result = refresh(&self.dir, &self.path, false)
                     .map_err(|error| (502, self.refresh_error(&error)))?;
-                self.statuses = result["statuses"].clone();
-                self.checked_at = now();
+                self.refreshed(&result);
             }
             (
                 "POST",
@@ -425,6 +426,22 @@ impl Host {
         self.snapshot()
             .map(|value| (200, value))
             .map_err(|_| (500, "Could not read host registrations".into()))
+    }
+    fn refreshed(&mut self, result: &Value) {
+        self.statuses = result["statuses"].clone();
+        self.checked_at = now();
+        let left = rows(&result["leftBehind"]);
+        if left.is_empty() {
+            return;
+        }
+        crate::log(&format!("{LEFT_BEHIND}: {}", json!(left)));
+        // The Host screen shows this next to the game.
+        if let Some(statuses) = self.statuses.as_array_mut() {
+            statuses.extend(left.iter().map(|id| {
+                json!({"gameId":id,"state":"unknown",
+                    "detail":"Registered from another Panel URL or node ID; not checked by Refresh"})
+            }));
+        }
     }
     // The causes are already free of URLs and credentials; redact them anyway,
     // because this text reaches the journal and the desktop.
@@ -616,6 +633,32 @@ mod tests {
         let echoed = host.refresh_error(&format!("bad token {token}"));
         assert!(!echoed.contains(&token), "{echoed}");
         assert_eq!(host.checked_at, "");
+    }
+    #[test]
+    fn games_left_at_another_panel_address_are_logged_and_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        storage::write_atomic(
+            &dir.path().join("agent.json"),
+            json!({"version":1,"games":[{"id":"old","name":"Old","origin":"old-panel"}]})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut host = Host {
+            dir: dir.path().to_owned(),
+            path: dir.path().join("host.json"),
+            token: String::new(),
+            checked_at: String::new(),
+            statuses: json!([]),
+        };
+        crate::LOGGED.take();
+        host.refreshed(&json!({"statuses":[],"leftBehind":["old"]}));
+        let logged = crate::LOGGED.take();
+        assert!(logged[0].starts_with(LEFT_BEHIND) && logged[0].contains("old"));
+        let detail = host.snapshot().unwrap()["games"][0]["detail"].clone();
+        assert!(detail.as_str().unwrap().contains("another Panel URL"));
+        host.refreshed(&json!({"statuses":[],"leftBehind":[]}));
+        assert!(crate::LOGGED.take().is_empty());
     }
     #[test]
     fn update_requires_bearer_and_rejects_browser_origins_and_extra_parameters() {
