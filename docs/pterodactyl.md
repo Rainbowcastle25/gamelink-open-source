@@ -187,7 +187,8 @@ In **People**, review the request for that game, confirm the device's public
 key, and approve it, or dismiss it. Dismissal on the node needs the updated
 agent. The desktop manages one connected node at a time. Use **Active saved
 host** in **Host admin** to switch between saved connections. Add a new
-endpoint with its own administrator token.
+endpoint with its own administrator token. **Remove host** forgets the shown
+connection and its token on this PC; it does not contact the server.
 
 If you set up Panel inventory in the 0.1.0-alpha desktop, **Host admin** also
 shows **Pterodactyl inventory** with the saved Panel URL and nodes. Select

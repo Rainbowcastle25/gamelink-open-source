@@ -679,6 +679,13 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       hostEndpoint = endpoint.trim().replace(/\/$/, "");
       return { endpoint: hostEndpoint, configured: true };
     },
+    async removeHost(endpoint): Promise<HostConnection> {
+      await wait();
+      if (endpoint !== hostEndpoint) throw new Error("That host is no longer saved");
+      hostEndpoint = "";
+      hostSnapshot = { games: [], refreshedAt: "" };
+      return { endpoint: "", configured: false };
+    },
     async hostStatus(): Promise<HostSnapshot> {
       await wait();
       return clone(hostSnapshot);

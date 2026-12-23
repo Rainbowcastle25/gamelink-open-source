@@ -150,6 +150,12 @@ export class GameLinkStore {
     return hostConnection;
   }
 
+  async removeHost(endpoint: string): Promise<HostConnection> {
+    const hostConnection = await this.backend.removeHost(endpoint);
+    this.set({ hostConnection });
+    return hostConnection;
+  }
+
   async refreshServers(): Promise<void> {
     // A connected game reports every few seconds. Nobody sees that while the
     // window is hidden, unless Play is waiting to start the game.

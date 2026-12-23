@@ -56,6 +56,7 @@ export const realBackend: Backend = {
   refreshPanelInventory: async () => call("refreshPanelInventory"),
   hostConnection: async () => call("hostConnection"),
   configureHost: async (endpoint, token) => call("configureHost", { endpoint, token }),
+  removeHost: async (endpoint) => call("removeHost", { endpoint }),
   hostStatus: async () => call("hostStatus"),
   refreshHost: async () => call("refreshHost"),
   importHostGame: async (gameID, serverFingerprint) => call("importHostGame", { gameID, serverFingerprint }),

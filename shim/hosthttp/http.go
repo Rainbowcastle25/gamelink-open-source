@@ -5,6 +5,7 @@ package hosthttp
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strings"
 	"time"
+	"unicode"
 )
 
 func Do(input []byte) (any, error) {
@@ -24,6 +27,10 @@ func Do(input []byte) (any, error) {
 		Body           json.RawMessage `json:"body"`
 		TimeoutSeconds int             `json:"timeoutSeconds"`
 		MaxBytes       int64           `json:"maxBytes"`
+		// Explain adds a second line to an error for the caller to show: the
+		// peer's own message for a status, or the kind of connection failure.
+		// The first line never changes.
+		Explain bool `json:"explain"`
 	}
 	if json.Unmarshal(input, &args) != nil {
 		return nil, errors.New("invalid HTTP transport request")
@@ -67,11 +74,15 @@ func Do(input []byte) (any, error) {
 	client := &http.Client{Transport: transport, Timeout: time.Duration(args.TimeoutSeconds) * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("HTTP transport request failed")
+		return nil, explained(args.Explain, "HTTP transport request failed", failureKind(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP transport returned status %d", resp.StatusCode)
+		text := ""
+		if args.Explain {
+			text = peerMessage(resp.Body, args.Token)
+		}
+		return nil, explained(args.Explain, fmt.Sprintf("HTTP transport returned status %d", resp.StatusCode), text)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, args.MaxBytes+1))
 	if err != nil || int64(len(data)) > args.MaxBytes {
@@ -82,4 +93,57 @@ func Do(input []byte) (any, error) {
 		return nil, errors.New("HTTP transport response was not valid JSON")
 	}
 	return value, nil
+}
+
+func explained(explain bool, message, detail string) error {
+	if explain && detail != "" {
+		message += "\n" + detail
+	}
+	return errors.New(message)
+}
+
+func failureKind(err error) string {
+	var certificate *tls.CertificateVerificationError
+	var record tls.RecordHeaderError
+	var alert tls.AlertError
+	var timeout net.Error
+	switch {
+	case errors.As(err, &certificate), errors.As(err, &record), errors.As(err, &alert), errors.Is(err, http.ErrSchemeMismatch):
+		return "tls"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	}
+	return "unreachable"
+}
+
+const maxPeerMessage = 600
+
+// peerMessage reads the "error" text of a GameLink agent's JSON reply. It is
+// shown to the user, so it is cut short and reduced to one line of plain text.
+// Replies in any other form, such as a proxy's error page, are ignored.
+func peerMessage(body io.Reader, token string) string {
+	data, err := io.ReadAll(io.LimitReader(body, 16<<10))
+	var reply struct {
+		Error string `json:"error"`
+	}
+	if err != nil || json.Unmarshal(data, &reply) != nil {
+		return ""
+	}
+	if token != "" && strings.Contains(reply.Error, token) {
+		return ""
+	}
+	text := strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r), unicode.IsControl(r):
+			return ' '
+		case unicode.Is(unicode.Bidi_Control, r):
+			return -1
+		}
+		return r
+	}, reply.Error)
+	runes := []rune(strings.TrimSpace(text))
+	if len(runes) > maxPeerMessage {
+		return string(runes[:maxPeerMessage]) + "…"
+	}
+	return string(runes)
 }

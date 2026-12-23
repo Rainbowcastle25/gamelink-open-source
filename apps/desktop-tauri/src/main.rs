@@ -57,6 +57,7 @@ fn public_method(method: &str) -> bool {
             | "refreshPanelInventory"
             | "hostConnection"
             | "configureHost"
+            | "removeHost"
             | "hostStatus"
             | "refreshHost"
             | "importHostGame"
@@ -107,6 +108,7 @@ fn native_or_manager(app: &tauri::AppHandle, request: Value) -> Result<Value, St
         request["method"].as_str().unwrap_or(""),
         "hostConnection"
             | "configureHost"
+            | "removeHost"
             | "hostStatus"
             | "refreshHost"
             | "importHostGame"
