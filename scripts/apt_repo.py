@@ -22,6 +22,9 @@ from release_tools import NFPM, SIGNERS, install_tool, require_digest, sha256
 APT_SECRET = "GAMELINK_APT_SIGNING_KEY"
 MANIFEST = "release-manifest.json"
 STABLE_TAG = re.compile(rf"v{NUMBER}\.{NUMBER}\.{NUMBER}")
+# Servers update only when their owner asks, and the agent refuses an apt update
+# unless its installed version is still here to roll back to.
+KEPT_VERSIONS = 5
 
 
 def scratch_directory():
@@ -138,7 +141,7 @@ def published_packages(repository, work, minisign, pins, env):
     )
     if not versions:
         raise ValueError("no published stable releases")
-    for version in versions[:2]:
+    for version in versions[:KEPT_VERSIONS]:
         target = work / version
         target.mkdir()
         command = ("gh", "release", "download", f"v{version}", "--repo", repository, "--dir", target)

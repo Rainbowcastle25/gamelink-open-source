@@ -188,12 +188,13 @@ deploy from `master`.
 
 [**Publish apt repository**](../.github/workflows/apt-repo.yml) dispatches
 a build from `master` when the owner publishes a stable release. The build
-downloads the two highest published stable versions and verifies the
+downloads the five highest published stable versions and verifies the
 Minisign signatures, signed manifest digests and package metadata before
 indexing the packages. The first apt publication can contain one version
 if the preceding signed release shipped no Debian packages. Keep the
-Minisign verifier pins for both versions while their packages remain in
-the repository.
+Minisign verifier pins for every version whose packages remain in the
+repository. An apt-installed server can use **Update all** only while its
+installed version is one of them, because a rollback needs that package.
 
 The same workflow runs weekly from `master` to rebuild and re-sign metadata
 from the published releases and republish the apt repository on Pages.
