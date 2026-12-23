@@ -32,14 +32,14 @@ func dialPort(cl *tailcat.Client, port uint16, limit time.Duration) (net.Conn, e
 	return cl.DialTCPPort(ctx, port)
 }
 
-// ended fails unless the other side closes c. A timeout means it is still open.
+// ended reports an error unless the other side closes c. A timeout means it is still open.
 func ended(t *testing.T, c net.Conn, limit time.Duration, what string) {
 	t.Helper()
 	c.SetReadDeadline(time.Now().Add(limit))
 	_, err := io.Copy(io.Discard, c)
 	var timeout net.Error
 	if errors.As(err, &timeout) && timeout.Timeout() {
-		t.Fatalf("%s is still open", what)
+		t.Errorf("%s is still open", what)
 	}
 }
 
@@ -375,4 +375,30 @@ func TestAgentRevocationKeepsOtherSessions(t *testing.T) {
 		tun.Stop()
 		t.Fatal("the revoked device joined again")
 	}
+}
+
+// An invitation can expire, or the app can quit, in the middle of a revocation.
+func TestRevokeWhileTheServerCloses(t *testing.T) {
+	relay := startRelay(t)
+	alice, bob := key.NewNode(), key.NewNode()
+	dest := tcpEcho(t)
+	var wg sync.WaitGroup
+	for round := range 12 {
+		host, _ := startGame(t, relay, games.Custom, games.TCP, 7000, dest, alice.Public(), bob.Public())
+		c, err := dialPort(rawClient(t, host, bob), 7000, 15*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := echoOnce(c, "x", 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() { _ = host.Revoke([]key.NodePublic{bob.Public()}) }) // may refuse, must not crash
+		wg.Go(func() {
+			time.Sleep(time.Duration(round) * 30 * time.Millisecond)
+			host.Close()
+			_ = host.Revoke([]key.NodePublic{bob.Public()})
+		})
+		wg.Go(func() { ended(t, c, 10*time.Second, "a session on a closed server") })
+	}
+	wg.Wait()
 }
