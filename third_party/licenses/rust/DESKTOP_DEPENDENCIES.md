@@ -63,7 +63,7 @@ Resolved by `apps/desktop-tauri/Cargo.lock`; includes build-time and target-spec
 | `clipboard-win-5.4.3` | BSL-1.0 | [texts](clipboard-win-5.4.3/) |
 | `combine-4.6.9` | MIT | [texts](combine-4.6.9/) |
 | `concurrent-queue-2.5.0` | Apache-2.0 OR MIT | [texts](concurrent-queue-2.5.0/) |
-| `cookie-0.18.2` | MIT OR Apache-2.0 | [texts](cookie-0.18.2/) |
+| `cookie-0.18.4` | MIT OR Apache-2.0 | [texts](cookie-0.18.4/) |
 | `core-foundation-0.10.1` | MIT OR Apache-2.0 | [texts](core-foundation-0.10.1/) |
 | `core-foundation-sys-0.8.7` | MIT OR Apache-2.0 | [texts](core-foundation-sys-0.8.7/) |
 | `core-graphics-0.25.0` | MIT OR Apache-2.0 | [texts](core-graphics-0.25.0/) |
@@ -127,7 +127,7 @@ Resolved by `apps/desktop-tauri/Cargo.lock`; includes build-time and target-spec
 | `foreign-types-0.5.0` | MIT/Apache-2.0 | [texts](foreign-types-0.5.0/) |
 | `foreign-types-macros-0.2.4` | MIT/Apache-2.0 | [texts](foreign-types-macros-0.2.4/) |
 | `foreign-types-shared-0.3.1` | MIT/Apache-2.0 | [texts](foreign-types-shared-0.3.1/) |
-| `form_urlencoded-1.2.2` | MIT OR Apache-2.0 | [texts](form_urlencoded-1.2.2/) |
+| `form_urlencoded-1.2.3` | MIT OR Apache-2.0 | [texts](form_urlencoded-1.2.3/) |
 | `futures-channel-0.3.34` | MIT OR Apache-2.0 | [texts](futures-channel-0.3.34/) |
 | `futures-core-0.3.34` | MIT OR Apache-2.0 | [texts](futures-core-0.3.34/) |
 | `futures-executor-0.3.34` | MIT OR Apache-2.0 | [texts](futures-executor-0.3.34/) |
@@ -293,7 +293,7 @@ Resolved by `apps/desktop-tauri/Cargo.lock`; includes build-time and target-spec
 | `phf_macros-0.14.0` | MIT | [texts](phf_macros-0.14.0/) |
 | `phf_shared-0.13.1` | MIT | [texts](phf_shared-0.13.1/) |
 | `phf_shared-0.14.0` | MIT | [texts](phf_shared-0.14.0/) |
-| `pin-project-lite-0.2.17` | Apache-2.0 OR MIT | [texts](pin-project-lite-0.2.17/) |
+| `pin-project-lite-0.2.19` | Apache-2.0 OR MIT | [texts](pin-project-lite-0.2.19/) |
 | `piper-0.2.5` | MIT OR Apache-2.0 | [texts](piper-0.2.5/) |
 | `pkg-config-0.3.34` | MIT OR Apache-2.0 | [texts](pkg-config-0.3.34/) |
 | `plist-1.10.3` | MIT | [texts](plist-1.10.3/) |
@@ -361,7 +361,7 @@ Resolved by `apps/desktop-tauri/Cargo.lock`; includes build-time and target-spec
 | `serde_core-1.0.228` | MIT OR Apache-2.0 | [texts](serde_core-1.0.228/) |
 | `serde_derive-1.0.228` | MIT OR Apache-2.0 | [texts](serde_derive-1.0.228/) |
 | `serde_derive_internals-0.29.1` | MIT OR Apache-2.0 | [texts](serde_derive_internals-0.29.1/) |
-| `serde_json-1.0.149` | MIT OR Apache-2.0 | [texts](serde_json-1.0.149/) |
+| `serde_json-1.0.157` | MIT OR Apache-2.0 | [texts](serde_json-1.0.157/) |
 | `serde_repr-0.1.21` | MIT OR Apache-2.0 | [texts](serde_repr-0.1.21/) |
 | `serde_spanned-0.6.9` | MIT OR Apache-2.0 | [texts](serde_spanned-0.6.9/) |
 | `serde_spanned-1.1.3` | MIT OR Apache-2.0 | [texts](serde_spanned-1.1.3/) |
@@ -462,7 +462,7 @@ Resolved by `apps/desktop-tauri/Cargo.lock`; includes build-time and target-spec
 | `untrusted-0.9.0` | ISC | [texts](untrusted-0.9.0/) |
 | `ureq-3.5.2` | MIT OR Apache-2.0 | [texts](ureq-3.5.2/) |
 | `ureq-proto-0.7.1` | MIT OR Apache-2.0 | [texts](ureq-proto-0.7.1/) |
-| `url-2.5.8` | MIT OR Apache-2.0 | [texts](url-2.5.8/) |
+| `url-2.5.9` | MIT OR Apache-2.0 | [texts](url-2.5.9/) |
 | `urlpattern-0.6.0` | MIT | [texts](urlpattern-0.6.0/) |
 | `utf8-zero-0.8.1` | MIT OR Apache-2.0 | [texts](utf8-zero-0.8.1/) |
 | `utf8_iter-1.1.0` | Apache-2.0 OR MIT | [texts](utf8_iter-1.1.0/) |

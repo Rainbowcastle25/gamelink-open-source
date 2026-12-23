@@ -13,7 +13,7 @@ Keep it aligned with `go.mod`, CI and the existing build scripts when updating.
 
 | Tool | Version / source | Scope |
 | --- | --- | --- |
-| Go | 1.27.4; `go.mod` | Shim builds, vet, tests and race detector |
+| Go | 1.27.5; `go.mod` | Shim builds, vet, tests and race detector |
 | Node / npm | 22.22.2 / bundled npm 10.9.7 | Frontend; CI uses the same Node patch |
 | Rust / Cargo | 1.100.0 | Core, FFI, agent and desktop; rustfmt, clippy, llvm-tools |
 | Zig | 0.15.1 | Static Linux agents and Windows cross-compilation |

@@ -123,7 +123,7 @@ The Compose BOM pins the Compose artifact versions resolved by Gradle.
 | `golang.org/x/mobile` gomobile/bind toolchain | `v0.0.0-20261011034528-197770444867` | BSD-3-Clause; text in `third_party/licenses/golang.org/x/mobile/LICENSE` |
 | Rust `jni` | 0.21.1 | MIT OR Apache-2.0 |
 | Rust `serde`, `serde_core`, `serde_derive` | 1.0.228 | MIT OR Apache-2.0 |
-| Rust `serde_json` | 1.0.149 | MIT OR Apache-2.0 |
+| Rust `serde_json` | 1.0.157 | MIT OR Apache-2.0 |
 | Rust `jni-sys` | 0.3.1 and 0.4.1 | MIT OR Apache-2.0 |
 | Rust transitive crates in `core/Cargo.lock` | pinned by lockfile; see package/version directories in `third_party/licenses/rust/` | MIT, Apache-2.0, BSD-3-Clause, or Unicode-3.0 as declared by each crate |
 | AndroidX Activity Compose | 1.13.0 | Apache-2.0 |

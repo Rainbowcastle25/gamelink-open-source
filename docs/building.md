@@ -11,7 +11,7 @@
 | Desktop Windows GNU | MinGW-w64 gcc/binutils (including windres); Zig remains the Go cgo compiler |
 | Desktop Linux | GTK 3 and WebKitGTK 4.1 development packages |
 | Windows | WebView2 runtime (preinstalled on current Windows 11) |
-| Android Go binding | Go 1.27.4; gomobile version pinned in `scripts/build-android.sh` |
+| Android Go binding | Go 1.27.5; gomobile version pinned in `scripts/build-android.sh` |
 | Android Rust | Rust 1.100; `aarch64-linux-android` and `x86_64-linux-android` targets |
 | Android Java/SDK | JDK 21, Android SDK platform 37, NDK 29.0.14206865 |
 | Android Gradle | Checked-in Gradle 9.9.1 wrapper; Android Gradle Plugin 9.5.1 |

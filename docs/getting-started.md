@@ -71,7 +71,7 @@ You will need:
 
 ## A. Install the agent on the Linux server
 
-Install Rust 1.100, Go 1.27.4 and Zig 0.15.1 as described in
+Install Rust 1.100, Go 1.27.5 and Zig 0.15.1 as described in
 [building](building.md#server-agent-linux), then build it (or download a release
 when one exists):
 

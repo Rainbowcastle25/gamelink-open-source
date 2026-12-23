@@ -37,7 +37,7 @@ Resolved by `core/Cargo.lock`; includes build-time and target-specific crates, s
 | `errno-0.3.15` | MIT OR Apache-2.0 | [texts](errno-0.3.15/) |
 | `fastrand-2.5.0` | Apache-2.0 OR MIT | [texts](fastrand-2.5.0/) |
 | `find-msvc-tools-0.1.15` | MIT OR Apache-2.0 | [texts](find-msvc-tools-0.1.15/) |
-| `form_urlencoded-1.2.2` | MIT OR Apache-2.0 | [texts](form_urlencoded-1.2.2/) |
+| `form_urlencoded-1.2.3` | MIT OR Apache-2.0 | [texts](form_urlencoded-1.2.3/) |
 | `futures-core-0.3.34` | MIT OR Apache-2.0 | [texts](futures-core-0.3.34/) |
 | `futures-task-0.3.34` | MIT OR Apache-2.0 | [texts](futures-task-0.3.34/) |
 | `futures-util-0.3.34` | MIT OR Apache-2.0 | [texts](futures-util-0.3.34/) |
@@ -80,7 +80,7 @@ Resolved by `core/Cargo.lock`; includes build-time and target-specific crates, s
 | `once_cell-1.21.4` | MIT OR Apache-2.0 | [texts](once_cell-1.21.4/) |
 | `pbkdf2-0.12.2` | MIT OR Apache-2.0 | [texts](pbkdf2-0.12.2/) |
 | `percent-encoding-2.3.2` | MIT OR Apache-2.0 | [texts](percent-encoding-2.3.2/) |
-| `pin-project-lite-0.2.17` | Apache-2.0 OR MIT | [texts](pin-project-lite-0.2.17/) |
+| `pin-project-lite-0.2.19` | Apache-2.0 OR MIT | [texts](pin-project-lite-0.2.19/) |
 | `potential_utf-0.1.6` | Unicode-3.0 | [texts](potential_utf-0.1.6/) |
 | `proc-macro2-1.0.107` | MIT OR Apache-2.0 | [texts](proc-macro2-1.0.107/) |
 | `quote-1.0.47` | MIT OR Apache-2.0 | [texts](quote-1.0.47/) |
@@ -104,7 +104,7 @@ Resolved by `core/Cargo.lock`; includes build-time and target-specific crates, s
 | `serde-1.0.228` | MIT OR Apache-2.0 | [texts](serde-1.0.228/) |
 | `serde_core-1.0.228` | MIT OR Apache-2.0 | [texts](serde_core-1.0.228/) |
 | `serde_derive-1.0.228` | MIT OR Apache-2.0 | [texts](serde_derive-1.0.228/) |
-| `serde_json-1.0.149` | MIT OR Apache-2.0 | [texts](serde_json-1.0.149/) |
+| `serde_json-1.0.157` | MIT OR Apache-2.0 | [texts](serde_json-1.0.157/) |
 | `sha2-0.10.9` | MIT OR Apache-2.0 | [texts](sha2-0.10.9/) |
 | `shlex-2.0.1` | MIT OR Apache-2.0 | [texts](shlex-2.0.1/) |
 | `slab-0.4.12` | MIT | [texts](slab-0.4.12/) |
@@ -123,7 +123,7 @@ Resolved by `core/Cargo.lock`; includes build-time and target-specific crates, s
 | `untrusted-0.9.0` | ISC | [texts](untrusted-0.9.0/) |
 | `ureq-3.5.2` | MIT OR Apache-2.0 | [texts](ureq-3.5.2/) |
 | `ureq-proto-0.7.1` | MIT OR Apache-2.0 | [texts](ureq-proto-0.7.1/) |
-| `url-2.5.8` | MIT OR Apache-2.0 | [texts](url-2.5.8/) |
+| `url-2.5.9` | MIT OR Apache-2.0 | [texts](url-2.5.9/) |
 | `utf8-zero-0.8.1` | MIT OR Apache-2.0 | [texts](utf8-zero-0.8.1/) |
 | `utf8_iter-1.1.0` | Apache-2.0 OR MIT | [texts](utf8_iter-1.1.0/) |
 | `utf_types-1.0.0` | Apache-2.0 OR MIT | [texts](utf_types-1.0.0/) |

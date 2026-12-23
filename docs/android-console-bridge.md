@@ -90,7 +90,7 @@ latency. The phone currently has no user-facing direct/relay selector.
 
 ## Build and install the Android app
 
-The supported local build uses Linux x86_64, Go 1.27.4, Rust 1.100, JDK 21,
+The supported local build uses Linux x86_64, Go 1.27.5, Rust 1.100, JDK 21,
 Android SDK platform 37, NDK 29.0.14206865, and the checked-in Gradle 9.9.1
 wrapper (Android Gradle Plugin 9.5.1). The script builds Go and Rust native
 libraries for `arm64-v8a` and `x86_64`, then builds a debug APK and runs lint.
