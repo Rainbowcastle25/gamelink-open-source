@@ -6,4 +6,6 @@ the timestamp, status counters, errors and transition pairs are fixed. No
 networking, keys or addresses other than synthetic loopback endpoints are used.
 
 These files lived in `tests/testsupport/client/testdata/` until the legacy Go
-hosts were deleted; the bytes of the JSON and generator are unchanged.
+hosts were deleted; the move left the bytes of the JSON and generator unchanged.
+One result was changed by hand since: a message that starts with a non-ASCII
+letter is capitalised instead of garbled.

@@ -87,28 +87,6 @@ pub fn clean_display(s: &str, max: usize) -> String {
     // Shortening can cut an emoji sequence after its joiner.
     clean(&clean(s))
 }
-fn quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{b}' => out.push_str("\\v"),
-            '\u{c}' => out.push_str("\\f"),
-            c if c == ' ' || !hidden(c) && !c.is_whitespace() => out.push(c),
-            c if (c as u32) < 32 || c == '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c if (c as u32) < 65536 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
-        }
-    }
-    out.push('"');
-    out
-}
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
@@ -157,8 +135,7 @@ fn slug(s: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{} is not a valid identifier (use 1-32 lowercase letters, digits or dashes)",
-            quote(s)
+            "{s:?} is not a valid identifier (use 1-32 lowercase letters, digits or dashes)"
         ))
     }
 }
@@ -175,7 +152,7 @@ fn hostname(s: &str) -> Result<(), String> {
     {
         Ok(())
     } else {
-        Err(format!("{} is not a valid host name", quote(s)))
+        Err(format!("{s:?} is not a valid host name"))
     }
 }
 fn ip(s: &str) -> Option<(IpAddr, &str)> {
@@ -217,12 +194,8 @@ fn public_ip(s: &str) -> bool {
     }
 }
 fn destination(s: &str) -> Result<String, String> {
-    let malformed = || {
-        format!(
-            "destination {} must look like host:port (for example 127.0.0.1:25565)",
-            quote(s)
-        )
-    };
+    let malformed =
+        || format!("destination {s:?} must look like host:port (for example 127.0.0.1:25565)");
     let t = s.trim();
     let (h, p) = if let Some(t) = t.strip_prefix('[') {
         let Some((h, p)) = t.split_once(']') else {
@@ -251,8 +224,7 @@ fn destination(s: &str) -> Result<String, String> {
     };
     let Some((a, z)) = ip(h) else {
         return Err(format!(
-            "destination host {} must be an IP address (or localhost)",
-            quote(h)
+            "destination host {h:?} must be an IP address (or localhost)"
         ));
     };
     if a.is_unspecified() || a.is_multicast() {
@@ -269,7 +241,7 @@ fn destination(s: &str) -> Result<String, String> {
         None
     };
     let Some(n) = n else {
-        return Err(format!("destination port {} is not a number", quote(p)));
+        return Err(format!("destination port {p:?} is not a number"));
     };
     port(n)?;
     Ok(match a {
@@ -316,10 +288,10 @@ fn games() -> Value {
 fn check_game(g: &str, p: &str) -> Result<(), String> {
     let all = games();
     let Some(g) = all.as_array().unwrap().iter().find(|v| v["type"] == g) else {
-        return Err(format!("unknown game type {}", quote(g)));
+        return Err(format!("unknown game type {g:?}"));
     };
     if p != "tcp" && p != "udp" {
-        return Err(format!("unknown protocol {} (use tcp or udp)", quote(p)));
+        return Err(format!("unknown protocol {p:?} (use tcp or udp)"));
     }
     if g["protocol"] != "" && g["protocol"] != p {
         return Err(format!(
@@ -487,13 +459,11 @@ fn decode_invite(s: &str) -> Result<Value, String> {
     let mut stream = serde_json::Deserializer::from_str(&normalized).into_iter::<InviteEntries>();
     let raw = stream.next().ok_or_else(damaged)?.map_err(|_| damaged())?;
     let tail = &normalized.as_bytes()[stream.byte_offset()..];
-    if let Some(b) = tail
+    if !tail
         .iter()
-        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
     {
-        if !matches!(b, b']' | b'}') {
-            return Err("invitation has unexpected trailing data".into());
-        }
+        return Err("invitation has unexpected trailing data".into());
     }
     let mut v = json!({"v":0,"name":"","game":"","proto":"","port":0,"addr":""});
     {
@@ -853,6 +823,15 @@ mod tests {
                     expected
                 );
             }
+        }
+    }
+
+    // Error messages repeat what was typed, so hidden text must show as escapes.
+    #[test]
+    fn quoted_input_shows_hidden_characters() {
+        for c in ('\0'..=char::MAX).filter(|&c| hidden(c)) {
+            let error = slug(&format!("a{c}b")).unwrap_err();
+            assert!(!error.contains(c), "U+{:04X} is not visible", c as u32);
         }
     }
 

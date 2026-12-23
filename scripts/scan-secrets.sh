@@ -17,7 +17,7 @@ done < <(git ls-files -c -o --exclude-standard -z | sort -zu)
 # public keys. Exempt only the reviewed bytes, so editing the fixture restores
 # normal scanning instead of creating a permanent blind spot for this path.
 fixture=core/fixtures/pure.json
-fixture_sha=14cc54bf848fcf39c326c9b353f7559e0ac443409c92459abe34c78ea4c4016a
+fixture_sha=26692d671f43d1fc5747a9e14f8c10328d6fdc7727e8284fe508b4a4c054c634
 if [ -f "$fixture" ] && [ "$(sha256sum "$fixture" | cut -d ' ' -f 1)" = "$fixture_sha" ]; then
   filtered=()
   for f in "${FILES[@]}"; do

@@ -10,4 +10,6 @@ for this file and never used to authenticate any real service. No private node
 key is retained. Fixtures cover error quoting, IP parsing,
 relay policy, invitation encoding/decoding, game metadata, public-key formats,
 and redaction. Rust's pure module tests read this exact JSON. The display-name cases were removed when the Rust rules stopped
-copying Go's `unicode.IsPrint`; `pure.rs` now tests them directly.
+copying Go's `unicode.IsPrint`; `pure.rs` now tests them directly. Two groups of results were changed by
+hand: hidden characters in error messages use Rust's escapes, and an invitation
+followed by a stray `}` or `]` is refused like any other trailing data.
