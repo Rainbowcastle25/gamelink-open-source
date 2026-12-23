@@ -549,6 +549,36 @@ fn print_table(table: Vec<Vec<String>>) {
         println!();
     }
 }
+/// The user who must be able to read the configuration, if root is about to
+/// replace files that belong to them. The service could not read root's copy,
+/// and an unreadable configuration stops every game.
+fn root_would_lock_out(euid: u32, owner: Option<u32>) -> Option<u32> {
+    owner.filter(|owner| euid == 0 && *owner != 0)
+}
+fn check_owner(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata(dir.join("agent.json"))
+        .or_else(|_| std::fs::metadata(dir))
+        .ok()
+        .map(|meta| meta.uid());
+    // SAFETY: geteuid has no arguments or memory requirements.
+    let Some(uid) = root_would_lock_out(unsafe { libc::geteuid() }, owner) else {
+        return Ok(());
+    };
+    // SAFETY: no other thread runs yet, and the name is copied at once.
+    let user = unsafe {
+        libc::getpwuid(uid)
+            .as_ref()
+            .map(|entry| std::ffi::CStr::from_ptr(entry.pw_name))
+    }
+    .and_then(|name| name.to_str().ok())
+    .map_or_else(|| format!("'#{uid}'"), str::to_owned);
+    Err(format!(
+        "{} belongs to another user, and changing it as root would stop every game. Run the same command as that user: sudo -u {user} gamelink-agent --dir {} ...",
+        dir.display(),
+        dir.display()
+    ))
+}
 fn main() {
     std::process::exit(run());
 }
@@ -671,6 +701,25 @@ fn run() -> i32 {
         Err(code) => return code,
     };
     let dir = PathBuf::from(dir);
+    if matches!(
+        cmd.as_str(),
+        "init"
+            | "games add"
+            | "games remove"
+            | "devices approve"
+            | "devices revoke"
+            | "requests approve"
+            | "requests dismiss"
+            | "invite"
+            | "invite rotate"
+            | "host refresh"
+            | "update check"
+    ) {
+        if let Err(error) = check_owner(&dir) {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    }
     let _cli_lock = if matches!(
         cmd.as_str(),
         "serve" | "update stage" | "update install-staged" | "update install-apt"
@@ -903,6 +952,16 @@ mod cli_tests {
         assert_eq!(result["games"][0]["disabled"], true);
         assert_eq!(result["games"][0]["state"], "inactive");
         assert_eq!(result["games"][0]["detail"], "no approved devices");
+    }
+
+    #[test]
+    fn root_may_only_change_its_own_configuration() {
+        assert_eq!(root_would_lock_out(0, Some(998)), Some(998));
+        assert_eq!(root_would_lock_out(0, Some(0)), None);
+        assert_eq!(root_would_lock_out(0, None), None);
+        assert_eq!(root_would_lock_out(998, Some(998)), None);
+        // Other users are stopped by the 0700 directory.
+        assert_eq!(root_would_lock_out(1000, Some(998)), None);
     }
 
     #[test]
