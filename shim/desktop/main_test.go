@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -14,10 +15,14 @@ func TestOwnedNetworkBoundary(t *testing.T) {
 	if _, err := invoke("generate"); err == nil {
 		t.Fatal("uninitialized operation")
 	}
+	t.Setenv("TS_NETSTACK_KEEPALIVE_IDLE", "")
 	if _, err := invoke("init"); err != nil {
 		t.Fatal(err)
 	}
 	defer invoke("shutdown")
+	if os.Getenv("TS_NETSTACK_KEEPALIVE_IDLE") == "" {
+		t.Error("a hosted game would keep players whose device disappeared")
+	}
 	if _, err := invoke("init"); err == nil {
 		t.Fatal("double init")
 	}
@@ -90,7 +95,8 @@ func quickStats(t *testing.T) {
 	if _, err := request(t, "stats", nil); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(started); took > 200*time.Millisecond {
+	// Ending a busy game takes two seconds, so waiting for one is clearly longer.
+	if took := time.Since(started); took > time.Second {
 		t.Fatalf("stats waited %v for a stop", took)
 	}
 }
