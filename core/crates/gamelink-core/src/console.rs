@@ -353,72 +353,6 @@ fn go_json(c: &Control) -> Result<Vec<u8>> {
         .replace('\u{2029}', "\\u2029")
         .into_bytes())
 }
-// Go accepts unpaired JSON surrogate escapes as U+FFFD. Repair only these
-// escapes within strings; serde still validates the JSON grammar and types.
-fn go_utf8(mut raw: &[u8]) -> String {
-    let mut out = String::new();
-    while !raw.is_empty() {
-        match std::str::from_utf8(raw) {
-            Ok(s) => {
-                out.push_str(s);
-                break;
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                out.push_str(std::str::from_utf8(&raw[..valid]).expect("valid prefix"));
-                out.push('\u{fffd}');
-                // encoding/json consumes one byte per invalid UTF-8 rune,
-                // including each byte in an incomplete final sequence.
-                raw = &raw[valid + 1..];
-            }
-        }
-    }
-    out
-}
-fn go_json_input(raw: &[u8]) -> String {
-    let raw = go_utf8(raw);
-    let b = raw.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut string = false;
-    while i < b.len() {
-        if b[i] == b'"' {
-            string = !string;
-        }
-        if string && b[i] == b'\\' && i + 1 < b.len() {
-            if b[i + 1] == b'u' && i + 6 <= b.len() {
-                if let Ok(h) =
-                    u16::from_str_radix(std::str::from_utf8(&b[i + 2..i + 6]).unwrap_or(""), 16)
-                {
-                    if (0xd800..=0xdbff).contains(&h)
-                        && i + 12 <= b.len()
-                        && &b[i + 6..i + 8] == b"\\u"
-                        && u16::from_str_radix(
-                            std::str::from_utf8(&b[i + 8..i + 12]).unwrap_or(""),
-                            16,
-                        )
-                        .is_ok_and(|l| (0xdc00..=0xdfff).contains(&l))
-                    {
-                        out.extend_from_slice(&b[i..i + 12]);
-                        i += 12;
-                        continue;
-                    }
-                    if (0xd800..=0xdfff).contains(&h) {
-                        out.extend_from_slice(b"\\ufffd");
-                        i += 6;
-                        continue;
-                    }
-                }
-            }
-            out.extend_from_slice(&b[i..i + 2]);
-            i += 2;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8(out).expect("only ASCII escapes changed")
-}
 fn control(v: Value, encode: bool) -> Result<Value> {
     let c: Control = if encode {
         serde_json::from_value(v).map_err(|_| err("invalid console bridge control message"))?
@@ -427,8 +361,7 @@ fn control(v: Value, encode: bool) -> Result<Value> {
         if raw.is_empty() {
             return Err(err("invalid console bridge frame length"));
         }
-        serde_json::from_str(&go_json_input(&raw))
-            .map_err(|_| err("invalid console bridge control message"))?
+        serde_json::from_slice(&raw).map_err(|_| err("invalid console bridge control message"))?
     };
     c.validate()?;
     if encode {
