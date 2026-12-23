@@ -101,7 +101,7 @@ four hours while GameLink is open. You can turn checks off under
 **Settings → About → Check for updates**. When a release is available,
 **Update** in the app header downloads, verifies and installs it, then
 restarts GameLink. The Windows installer and Linux AppImage support this
-flow. Other builds with a release verification key show a release notes link.
+flow. Keep the AppImage in a folder that only you can change. Other builds with a release verification key show a release notes link.
 Checks use HTTPS GETs with a generic `GameLink` User-Agent.
 
 On Linux, `gamelink-agent update check [--json]` checks for a release and
