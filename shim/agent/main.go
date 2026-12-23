@@ -105,11 +105,7 @@ func dispatch(data []byte) (any, error) {
 		return nil, nil
 	}
 	if r.Method == "shutdown" {
-		for id, server := range owner.running {
-			server.Close()
-			delete(owner.running, id)
-		}
-
+		stopAll()
 		owner.initialized = false
 		return nil, nil
 	}
@@ -194,6 +190,9 @@ func dispatch(data []byte) (any, error) {
 			delete(owner.running, id)
 		}
 		return nil, nil
+	case "stop_all":
+		stopAll()
+		return nil, nil
 	case "logs":
 		logs.Lock()
 		defer logs.Unlock()
@@ -218,6 +217,17 @@ func dispatch(data []byte) (any, error) {
 	default:
 		return nil, errors.New("unknown agent operation")
 	}
+}
+
+// stopAll waits until every game's sessions have ended. Each busy game needs
+// seconds for that, so they close at once. The caller holds the owner lock.
+func stopAll() {
+	var closing sync.WaitGroup
+	for _, server := range owner.running {
+		closing.Go(server.Close)
+	}
+	closing.Wait()
+	clear(owner.running)
 }
 func response(data []byte) (out []byte) {
 	defer func() {

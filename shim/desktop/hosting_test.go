@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -25,11 +26,15 @@ import (
 	"tailscale.com/types/logger"
 )
 
-func TestDesktopHostAccessAndRevocation(t *testing.T) {
+func TestMain(m *testing.M) {
 	envknob.Setenv("IN_TS_TEST", "true")
 	netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
 		return syncs.ClosedChan(), func() {}
 	})
+	os.Exit(m.Run())
+}
+
+func TestDesktopHostAccessAndRevocation(t *testing.T) {
 	relay := integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1").Regions[1]
 	echo, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -276,4 +281,112 @@ func TestDesktopHostAccessAndRevocation(t *testing.T) {
 			t.Fatal("the first poll after suspend still reported the stale world")
 		}
 	})
+}
+
+// Ending the sessions of a busy game takes about two seconds. The app must stay
+// usable meanwhile, and quitting must not add those up for every game.
+func TestStoppingBusyGames(t *testing.T) {
+	relay := integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1").Regions[1]
+	echo, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
+		}
+	}()
+	if _, err := request(t, "init", nil); err != nil {
+		t.Fatal(err)
+	}
+	defer request(t, "shutdown", nil)
+	player := key.NewNode()
+	start := func(game string, generation int, keys gamehost.Keys) error {
+		_, err := request(t, "host_start", map[string]any{
+			"id": game, "generation": generation, "keys": keys, "approved": []key.NodePublic{player.Public()},
+			"game": hostedGame{Type: games.Custom, Protocol: games.TCP, TunnelPort: 7000, Dest: echo.Addr().String()},
+		})
+		return err
+	}
+	names := []string{"a", "b", "c", "d", "e", "f"}
+	keys := map[string]gamehost.Keys{}
+	sessions := map[string]net.Conn{}
+	for _, name := range names {
+		out, err := request(t, "host_generate", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		generated := out.(map[string]string)
+		keys[name] = gamehost.Keys{PrivateKey: generated["privateKey"], PresharedKey: generated["presharedKey"], Region: relay}
+		if err := start(name, 1, keys[name]); err != nil {
+			t.Fatal(err)
+		}
+		addr, err := keys[name].Address(true)
+		if err != nil {
+			t.Fatal("failed to build relay address")
+		}
+		tun, err := transport.Join(context.Background(), transport.TunnelOptions{
+			Identity: player, Game: games.Custom, Proto: games.TCP, TunnelPort: 7000, Addr: tailcat.Addr(addr), AllowLocalRelay: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tun.Stop)
+		c, err := net.Dial("tcp", tun.Status().LocalAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetDeadline(time.Now().Add(20 * time.Second))
+		if _, err := c.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		sessions[name] = c
+	}
+
+	stopped := make(chan error, 1)
+	go func() {
+		_, err := request(t, "host_stop", map[string]any{"id": "a", "generation": 1})
+		stopped <- err
+	}()
+	waitClosing(t, func() bool { return owner.hosts[resourceID{"a", 1}].closed != nil })
+	quickStats(t)
+	if err := start("a", 2, keys["a"]); err == nil {
+		t.Fatal("a replacement started while the old game was closing")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("this test needs a stop that is still running")
+	default:
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sessions["a"].Read(make([]byte, 1)); err == nil {
+		t.Fatal("host_stop returned while the player's session was open")
+	}
+	if err := start("a", 2, keys["a"]); err != nil {
+		t.Fatalf("no replacement after the stop: %v", err)
+	}
+
+	started := time.Now()
+	if _, err := request(t, "shutdown", nil); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 6*time.Second {
+		t.Fatalf("shutdown of %d games took %v", len(names), took)
+	}
+	for _, name := range names[1:] {
+		if _, err := sessions[name].Read(make([]byte, 1)); err == nil {
+			t.Fatalf("game %s still had a player after shutdown", name)
+		}
+	}
 }

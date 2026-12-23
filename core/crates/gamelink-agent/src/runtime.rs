@@ -84,6 +84,9 @@ impl Runtime<'_> {
         let _ = drain_logs();
         self.publish_requests();
         let out = self.reduce(Event::Shutdown)?;
+        // Ending a busy game's sessions takes seconds, so end them all at once.
+        // The stops below then find nothing left to wait for.
+        bridge::call(json!({"method":"stop_all"}))?;
         self.finish_effects(&out.effects).map(|_| ())
     }
     fn observe_config(&mut self) -> Result<(Event, BTreeMap<String, Value>)> {
@@ -398,7 +401,7 @@ mod tests {
                 return Err(error.clone());
             }
             match method.as_str() {
-                "start" | "allow" | "shutdown" | "init" => Ok(Value::Null),
+                "start" | "allow" | "stop_all" | "shutdown" | "init" => Ok(Value::Null),
                 "stop" => {
                     if let Some(f) = s.on_stop.take() {
                         f();

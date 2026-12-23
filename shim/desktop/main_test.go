@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestOwnedNetworkBoundary(t *testing.T) {
@@ -67,4 +68,89 @@ func TestMailboxRetainsCompletionAndLatestStatus(t *testing.T) {
 	if !live {
 		t.Fatal("stale stop released newer generation")
 	}
+}
+
+func request(t *testing.T, method string, fields map[string]any) (any, error) {
+	t.Helper()
+	r := map[string]any{"method": method}
+	for k, v := range fields {
+		r[k] = v
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dispatch(raw)
+}
+
+// quickStats checks that an unrelated command does not wait for a stop.
+func quickStats(t *testing.T) {
+	t.Helper()
+	started := time.Now()
+	if _, err := request(t, "stats", nil); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 200*time.Millisecond {
+		t.Fatalf("stats waited %v for a stop", took)
+	}
+}
+
+// A disconnect can take seconds when the host is gone. Everything else must go
+// on, but the same server must not start again until it has finished.
+func TestStopDoesNotHoldUpOtherCommands(t *testing.T) {
+	request(t, "init", nil)
+	defer request(t, "shutdown", nil)
+	id := resourceID{"server", 1}
+	joined := make(chan struct{}) // closed when the pending join has ended
+	owner.Lock()
+	owner.resources[id] = &resource{cancel: func() {}, done: joined}
+	owner.Unlock()
+	mailbox.Lock()
+	mailbox.events[id] = map[string]any{"status": 1}
+	mailbox.Unlock()
+
+	stop := map[string]any{"id": "server", "generation": 1}
+	stopped := make(chan error, 3)
+	for range 2 { // a repeated stop waits for the first one
+		go func() { _, err := request(t, "stop", stop); stopped <- err }()
+	}
+	waitClosing(t, func() bool { return owner.resources[id].closed != nil })
+	quickStats(t)
+	if _, err := request(t, "check", map[string]any{"id": "server", "generation": 2}); err == nil {
+		t.Fatal("a replacement started while the old connection was closing")
+	}
+	event(id, "status", 2)
+	if out, err := request(t, "events", nil); err != nil || len(out.([]map[string]any)) != 0 {
+		t.Fatalf("a stopping connection still reported events: %v, %v", out, err)
+	}
+	go func() { _, err := request(t, "shutdown", nil); stopped <- err }()
+	select {
+	case <-stopped:
+		t.Fatal("returned before the connection had closed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(joined)
+	for range 3 {
+		select {
+		case err := <-stopped:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a stop never finished")
+		}
+	}
+}
+
+func waitClosing(t *testing.T, closing func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		owner.Lock()
+		ok := closing()
+		owner.Unlock()
+		if ok {
+			return
+		}
+	}
+	t.Fatal("the stop never began")
 }

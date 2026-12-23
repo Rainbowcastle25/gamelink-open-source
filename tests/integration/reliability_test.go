@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -218,4 +219,46 @@ func waitIdle(t *testing.T, host *transport.GameServer, limit time.Duration) {
 		}
 	}
 	t.Fatalf("the host still holds %d sessions", host.Stats().Active)
+}
+
+// Stopping the agent waits for every game, but not for one after the other.
+func TestAgentShutdownWithBusyGames(t *testing.T) {
+	env := newAgentEnv(t, startRelay(t))
+	identity, pub := newKey()
+	dest := tcpEcho(t)
+	names := []string{"a", "b", "c", "d", "e"}
+	for _, name := range names {
+		env.addGame(name, games.Custom, games.TCP, 7000, dest)
+		env.approve(name, pub, "player")
+	}
+	env.serve()
+	var sessions []net.Conn
+	for _, name := range names {
+		tun, err := transport.Join(context.Background(), desktopOpts(env.addr(name), games.TCP, 7000, identity, true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tun.Stop()
+		c, err := net.Dial("tcp", tun.Status().LocalAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if err := echoOnce(c, "playing", 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		sessions = append(sessions, c)
+	}
+	started := time.Now()
+	env.stop()
+	if took := time.Since(started); took > 6*time.Second {
+		t.Fatalf("stopping %d busy games took %v", len(names), took)
+	}
+	for _, c := range sessions {
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var timeout net.Error
+		if _, err := c.Read(make([]byte, 1)); err == nil || (errors.As(err, &timeout) && timeout.Timeout()) {
+			t.Fatal("a session survived the agent")
+		}
+	}
 }

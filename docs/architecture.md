@@ -144,9 +144,11 @@ Go owns generation-indexed tunnels, bounded probes and their cancellation/
 closure barriers. Callback producers write into a coalesced mailbox, never call
 back into Rust, and retain a terminal result separately from latest status.
 Rust drains statuses before completions every 100 ms, rejects stale generations,
-and explicitly releases each completed probe. A stop cancels and joins an
-outstanding start, closes its returned tunnel, then removes its mailbox slot;
-a stale stop cannot touch another generation. No application mutex is needed
+and explicitly releases each completed probe. A stop removes the generation's
+mailbox slot, cancels and joins an outstanding start, then closes its returned
+tunnel. Other commands continue meanwhile, but a replacement is refused until
+the stop has finished. Shutdown closes everything at once and waits for all of
+it. A stale stop cannot touch another generation. No application mutex is needed
 by Go callbacks. Replacement starts occur only after the old resource closes.
 A 15-second frontend poll remains for counters and missed events. The
 five-second tunnel health check and reconnect behavior remain in the Go
