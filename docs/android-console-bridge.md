@@ -139,8 +139,8 @@ Android foreground-service behavior cannot be assumed to transfer to iOS.
 - Up to 32 Bedrock sessions per phone and 256 sessions total on the host.
 - Control frames up to 128 KiB; control data/SDP to 64 KiB.
 - At most 32 SDP candidates per message, each at most 2,048 bytes.
-- 64 incomplete datagram assemblies per peer; fragments expire after five
-  seconds.
+- 64 incomplete datagram assemblies per peer; fragments expire after one
+  second, and the oldest makes room for a new one.
 - Maximum IPv4 UDP datagram 65,507 bytes, split into at most 55 Tailcat packets
   with 1,208 bytes of media payload each.
 - Discovery and media sources, selected phone interface/subnet, BDS address,

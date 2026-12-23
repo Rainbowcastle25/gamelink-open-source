@@ -504,6 +504,7 @@ func (h *Host) HandleUDP(c tailcat.ConnPacketConn) {
 		p.mu.Unlock()
 	}()
 	buf := make([]byte, MaxPacket+1)
+	var destinations []netip.AddrPort
 	for {
 		n, err := c.Read(buf)
 		if err != nil {
@@ -524,10 +525,9 @@ func (h *Host) HandleUDP(c tailcat.ConnPacketConn) {
 			p.mu.Unlock()
 			continue
 		}
-		dst := s.selected
-		var destinations []netip.AddrPort
-		if s.active && dst.IsValid() {
-			destinations = append(destinations, dst)
+		destinations = destinations[:0]
+		if s.active && s.selected.IsValid() {
+			destinations = append(destinations, s.selected)
 		} else {
 			for target := range s.targets {
 				destinations = append(destinations, target)
@@ -547,6 +547,7 @@ func (h *Host) HandleUDP(c tailcat.ConnPacketConn) {
 }
 func (s *hostSession) readMedia() {
 	buf := make([]byte, MaxDatagram+1)
+	var packet [MaxPacket]byte
 	p := s.peer
 	for {
 		n, src, err := s.socket.ReadFromUDPAddrPort(buf)
@@ -566,19 +567,16 @@ func (s *hostSession) readMedia() {
 		s.active = true
 		flow := p.flow
 		p.mu.Unlock()
-		packets, err := Fragment(s.id, s.seq.Add(1), buf[:n])
-		if err == nil {
-			p.flowWriteMu.Lock()
-			flow.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			for _, b := range packets {
-				if !p.mediaRate.allow(5000) {
-					break
-				}
-				if _, err = flow.Write(b); err != nil {
-					break
-				}
+		p.flowWriteMu.Lock()
+		flow.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		for b := range Fragment(&packet, s.id, s.seq.Add(1), buf[:n]) {
+			if !p.mediaRate.allow(5000) {
+				break
 			}
-			p.flowWriteMu.Unlock()
+			if _, err = flow.Write(b); err != nil {
+				break
+			}
 		}
+		p.flowWriteMu.Unlock()
 	}
 }

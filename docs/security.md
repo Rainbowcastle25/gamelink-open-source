@@ -213,7 +213,7 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
 9. **UDP limits differ by path.** The legacy UDP tunnel drops datagrams over
    1232 bytes and counts them. The opt-in Console Bridge fragments and
    reassembles IPv4 UDP datagrams up to 65,507 bytes in at most 55 Tailcat
-   packets; it permits 64 incomplete reassemblies per peer for five seconds.
+   packets; it permits 64 incomplete reassemblies per peer for one second.
    Neither path has yet been validated with Xbox or PlayStation hardware.
 10. **Android lifecycle and battery.** The bridge requires explicit foreground
     service start and local-network consent. A network/interface change stops

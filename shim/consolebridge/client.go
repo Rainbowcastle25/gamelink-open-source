@@ -316,6 +316,7 @@ func (c *Client) deliverSignal(msg ControlMessage) {
 func (c *Client) readConsole(s *clientSession) {
 	defer c.drop(s.id)
 	buf := make([]byte, 65535)
+	var packet [MaxPacket]byte
 	for {
 		n, src, err := s.socket.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -342,16 +343,12 @@ func (c *Client) readConsole(s *clientSession) {
 		if !allowed {
 			continue
 		}
-		seq := s.sequence.Add(1)
-		parts, err := Fragment(s.id, seq, buf[:n])
-		if err != nil {
-			continue
-		}
-		if !s.packets.AllowN(time.Now(), len(parts)) || !c.packets.AllowN(time.Now(), len(parts)) {
+		count := packetCount(n)
+		if !s.packets.AllowN(time.Now(), count) || !c.packets.AllowN(time.Now(), count) {
 			continue
 		}
 		c.mediaMu.Lock()
-		for _, p := range parts {
+		for p := range Fragment(&packet, s.id, s.sequence.Add(1), buf[:n]) {
 			if _, err = c.media.Write(p); err != nil {
 				break
 			}
@@ -366,6 +363,7 @@ func (c *Client) readConsole(s *clientSession) {
 
 func (c *Client) mediaLoop() {
 	buf := make([]byte, MaxPacket+1)
+	var targets []netip.AddrPort
 	for {
 		n, err := c.media.Read(buf)
 		if err != nil {
@@ -387,9 +385,10 @@ func (c *Client) mediaLoop() {
 			continue
 		}
 		c.mu.Lock()
-		targets := append([]netip.AddrPort(nil), s.targets...)
 		if s.selected.IsValid() {
-			targets = []netip.AddrPort{s.selected}
+			targets = append(targets[:0], s.selected)
+		} else {
+			targets = append(targets[:0], s.targets...)
 		}
 		s.last = time.Now()
 		s.active = true

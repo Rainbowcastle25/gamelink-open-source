@@ -285,7 +285,7 @@ func TestHostDiscoveryAndSignaling(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	payload := bytes.Repeat([]byte("x"), 3000)
-	packets, _ := Fragment(33, 1, payload)
+	packets := fragments(33, 1, payload)
 	for _, packet := range packets {
 		if _, err = b.Write(packet); err != nil {
 			t.Fatal(err)

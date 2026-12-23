@@ -88,8 +88,8 @@ created.
 
 Bridge limits are 8 phone peers, 32 sessions per phone, and 256 sessions total
 on the host. Control frames are limited to 128 KiB and control data/SDP to
-64 KiB. Reassembly allows 64 incomplete datagrams per peer for up to five
-seconds. IPv4 UDP datagrams up to 65,507 bytes are split into at most 55
+64 KiB. Reassembly allows 64 incomplete datagrams per peer for up to one
+second, and the oldest makes room for a new one. IPv4 UDP datagrams up to 65,507 bytes are split into at most 55
 Tailcat packets of 1,208 payload bytes each. These bridge limits do not change
 the legacy UDP 1232-byte drop behavior.
 
