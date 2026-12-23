@@ -79,7 +79,6 @@ struct Device {
     public_key: String,
 }
 
-// Field order and omission match config.ConsoleBridge's Go JSON encoding.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bridge {
@@ -335,7 +334,7 @@ pub fn reduce(mut state: State, event: Event) -> Result<Reduction, String> {
                         // only matters when there are no approved devices.
                         fingerprint: format!(
                             "{}|{}",
-                            fingerprint(g, observed.key_mtime_ns, "")?,
+                            fingerprint(g, observed.key_mtime_ns)?,
                             observed.key_identity
                         ),
                         approved: None,
@@ -559,11 +558,11 @@ fn set_running_state(st: &mut GameState) {
     }
 }
 
-fn fingerprint(game: &Game, key_mtime_ns: i64, keys: &str) -> Result<String, String> {
+fn fingerprint(game: &Game, key_mtime_ns: i64) -> Result<String, String> {
     let bridge = serde_json::to_string(&game.console_bridge).map_err(|_| "cannot encode bridge")?;
     let mut material = format!(
-        "{}|{}|{}|{}|{}|{}",
-        game.protocol, game.tunnel_port, game.dest, key_mtime_ns, keys, bridge
+        "{}|{}|{}|{}|{}",
+        game.protocol, game.tunnel_port, game.dest, key_mtime_ns, bridge
     );
     if !game.game_type.is_empty() {
         material.push_str("|type=");
@@ -627,21 +626,32 @@ mod tests {
     }
 
     #[test]
-    fn original_go_fingerprint_fixtures() {
-        let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../../fixtures/supervisor-fingerprints.json"
-        ))
-        .unwrap();
-        for fixture in fixtures {
-            let g: Game = serde_json::from_value(fixture["game"].clone()).unwrap();
-            let mut keys: Vec<_> = g.devices.iter().map(|d| d.public_key.as_str()).collect();
-            keys.sort_unstable();
-            assert_eq!(
-                fingerprint(&g, fixture["keyMtimeNs"].as_i64().unwrap(), &keys.join(",")).unwrap(),
-                fixture["fingerprint"].as_str().unwrap(),
-                "{}",
-                fixture["name"]
-            );
+    fn only_tunnel_changes_alter_the_fingerprint() {
+        let print = |g: &serde_json::Value| {
+            fingerprint(&serde_json::from_value(g.clone()).unwrap(), 1).unwrap()
+        };
+        let mut base = game();
+        base["consoleBridge"] = json!({"serverIp":"192.0.2.1","bindIp":"192.0.2.2","mediaPortFirst":1,"mediaPortLast":2});
+        for (field, value) in [("/name", json!("Renamed")), ("/devices", json!([]))] {
+            let mut g = base.clone();
+            *g.pointer_mut(field).unwrap() = value;
+            assert_eq!(print(&g), print(&base), "{field}");
+        }
+        base["consoleBridge"]["discoveryPort"] = json!(7551);
+        for (field, value) in [
+            ("/protocol", json!("udp")),
+            ("/tunnelPort", json!(1)),
+            ("/dest", json!("127.0.0.1:1")),
+            ("/consoleBridge", json!(null)),
+            ("/consoleBridge/serverIp", json!("192.0.2.3")),
+            ("/consoleBridge/bindIp", json!("192.0.2.3")),
+            ("/consoleBridge/discoveryPort", json!(7552)),
+            ("/consoleBridge/mediaPortFirst", json!(2)),
+            ("/consoleBridge/mediaPortLast", json!(3)),
+        ] {
+            let mut g = base.clone();
+            *g.pointer_mut(field).unwrap() = value;
+            assert_ne!(print(&g), print(&base), "{field}");
         }
     }
 
