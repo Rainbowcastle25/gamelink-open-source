@@ -574,7 +574,7 @@ func (t *Tunnel) healthLoop() {
 				var probeErr error
 				m.gameReachable, probeErr = probeEndpoint(t.ctx, cl, t.opts, &t.factorio)
 				probed = time.Now()
-				if probeErr == nil && t.opts.dialsGamePort() {
+				if (probeErr == nil || refusedByHost(probeErr)) && t.opts.dialsGamePort() {
 					t.dialFails.Store(0) // the tunnel carries new connections again
 				}
 			}
@@ -656,7 +656,7 @@ func (t *Tunnel) revive(cl *tailcat.Client) bool {
 func (t *Tunnel) carriesTraffic(ctx context.Context, cl *tailcat.Client, received int64) bool {
 	if t.opts.dialsGamePort() {
 		reachable, err := probeEndpoint(ctx, cl, t.opts, &t.factorio)
-		if err != nil {
+		if err != nil && !refusedByHost(err) {
 			return false
 		}
 		t.setStatus(func(s *Status) { s.GameReachable = reachable })

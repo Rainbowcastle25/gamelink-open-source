@@ -2,12 +2,16 @@ package integration
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -401,4 +405,177 @@ func TestRevokeWhileTheServerCloses(t *testing.T) {
 		wg.Go(func() { ended(t, c, 10*time.Second, "a session on a closed server") })
 	}
 	wg.Wait()
+}
+
+// A game may open new connections at any moment, also while the host revokes
+// somebody else. They must work, and must not cost the player the old ones.
+func TestRevokeDoesNotDisturbOthersConnecting(t *testing.T) {
+	alice, bob := key.NewNode(), key.NewNode()
+	host, _ := startGame(t, startRelay(t), games.Custom, games.TCP, 7000, tcpEcho(t), alice.Public(), bob.Public())
+	bobClient := rawClient(t, host, bob)
+	bobConn, err := dialPort(bobClient, 7000, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := echoOnce(bobConn, "playing", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	tun, err := transport.Join(context.Background(), desktopOpts(host.Addr(), games.TCP, 7000, alice, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Stop()
+	original, err := net.Dial("tcp", tun.Status().LocalAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	if err := echoOnce(original, "before", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	revoked := make(chan error, 1)
+	go func() { revoked <- host.Revoke([]key.NodePublic{bob.Public()}) }()
+	ended(t, bobConn, 5*time.Second, "the revoked device's session") // the revocation is now under way
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			c, err := net.Dial("tcp", tun.Status().LocalAddr)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer c.Close()
+			if err := echoOnce(c, "new", 10*time.Second); err != nil {
+				t.Errorf("a new connection during the revocation failed: %v", err)
+			}
+		})
+	}
+	wg.Go(func() {
+		if c, err := dialPort(bobClient, 7000, 2*time.Second); err == nil {
+			c.Close()
+			t.Error("the revoked device got a connection that looks accepted")
+		}
+	})
+	if err := <-revoked; err != nil {
+		t.Error(err)
+	}
+	wg.Wait()
+	time.Sleep(2 * time.Second) // a replaced client would have ended the session by now
+	if err := echoOnce(original, "after", 5*time.Second); err != nil {
+		t.Fatalf("revoking bob ended alice's session: %v", err)
+	}
+	if n := tun.Status().Reconnects; n != 0 {
+		t.Errorf("alice reconnected %d times", n)
+	}
+}
+
+func TestRevokeForgetsWhenTheDevicePlayed(t *testing.T) {
+	alice, bob := key.NewNode(), key.NewNode()
+	host, peers := startGame(t, startRelay(t), games.Custom, games.TCP, 7000, tcpEcho(t), alice.Public(), bob.Public())
+	for _, identity := range []key.NodePrivate{alice, bob} {
+		c, err := dialPort(rawClient(t, host, identity), 7000, 15*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := echoOnce(c, "playing", 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(peers.Snapshot()) != 2 {
+		t.Fatal("both devices should count as having played")
+	}
+	if err := host.Revoke([]key.NodePublic{bob.Public()}); err != nil {
+		t.Fatal(err)
+	}
+	if got := peers.Snapshot(); len(got) != 1 || got[alice.Public().String()].IsZero() {
+		t.Fatalf("%d devices listed after the revocation, want only alice", len(got))
+	}
+}
+
+// silentDest is an address that never answers a connection attempt, like a game
+// machine that is switched off: a listener whose backlog is full.
+func silentDest(t *testing.T) netip.AddrPort {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Close(fd) })
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Listen(fd, 0); err != nil {
+		t.Fatal(err)
+	}
+	name, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(name.(*syscall.SockaddrInet4).Port))
+	for range 8 {
+		c, err := net.DialTimeout("tcp4", addr.String(), 300*time.Millisecond)
+		if err != nil {
+			return addr
+		}
+		t.Cleanup(func() { c.Close() })
+	}
+	t.Fatal("the listener never filled up")
+	return addr
+}
+
+// A device can be waiting on a game that does not answer. Revoking it must not
+// wait too, because giving up restarts the game for everyone.
+func TestRevokeCancelsWorkForAnUnresponsiveGame(t *testing.T) {
+	relay := startRelay(t)
+	quick := func(t *testing.T, host *transport.GameServer, device key.NodePrivate) {
+		t.Helper()
+		if host.Stats().Active != 1 {
+			t.Fatalf("active = %d, want one connection waiting for the game", host.Stats().Active)
+		}
+		started := time.Now()
+		if err := host.Revoke([]key.NodePublic{device.Public()}); err != nil {
+			t.Fatalf("after %v: %v", time.Since(started), err)
+		}
+	}
+	t.Run("dial", func(t *testing.T) {
+		alice, bob := key.NewNode(), key.NewNode()
+		host, _ := startGame(t, relay, games.Custom, games.TCP, 7000, silentDest(t), alice.Public(), bob.Public())
+		c, err := dialPort(rawClient(t, host, bob), 7000, 15*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(300 * time.Millisecond)
+		quick(t, host, bob)
+		ended(t, c, 3*time.Second, "the revoked device's connection")
+	})
+	t.Run("bedrock signaling", func(t *testing.T) {
+		asked := make(chan struct{}, 1)
+		release := make(chan struct{})
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			asked <- struct{}{}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer upstream.Close()
+		defer close(release)
+		alice, bob := key.NewNode(), key.NewNode()
+		host, _ := startGame(t, relay, games.MinecraftBedrock, games.UDP, 19132, upstream.Listener.Addr().(*net.TCPAddr).AddrPort(), alice.Public(), bob.Public())
+		c, err := dialPort(rawClient(t, host, bob), 19132, 15*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := []byte(`{"Method":"GET","URI":"/v1/join"}`)
+		if _, err := c.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(request))), request...)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-asked:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the request never reached the game")
+		}
+		quick(t, host, bob)
+	})
 }

@@ -262,3 +262,61 @@ func TestAgentShutdownWithBusyGames(t *testing.T) {
 		}
 	}
 }
+
+// refusingHost is an echo host that can be told to refuse new connections.
+func refusingHost(t *testing.T, identity key.NodePrivate) (tailcat.Addr, *atomic.Bool) {
+	t.Helper()
+	var refusing atomic.Bool
+	host := &tailcat.Server{
+		Key: key.NewNode(), Region: startRelay(t), Logf: quietLogf(t),
+		AllowClient: func(k key.NodePublic) bool { return k == identity.Public() },
+		OnTCP: func(uint16) func(net.Conn) {
+			if refusing.Load() {
+				return nil
+			}
+			return func(c net.Conn) { defer c.Close(); io.Copy(c, c) }
+		},
+	}
+	if err := host.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { host.Close() })
+	return host.TailcatAddr(), &refusing
+}
+
+// A host can refuse a new connection for a moment, as 0.2.0 does while it
+// stops. The refusal itself crossed the tunnel, so the tunnel works, and
+// replacing it would end the sessions that are still open.
+func TestRefusedConnectionsKeepTheOpenSession(t *testing.T) {
+	identity := key.NewNode()
+	addr, refusing := refusingHost(t, identity)
+	tun, err := transport.Join(context.Background(), desktopOpts(addr, games.TCP, 7000, identity, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Stop()
+	open, err := net.Dial("tcp", tun.Status().LocalAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+	if err := echoOnce(open, "before", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	refusing.Store(true)
+	for range 4 {
+		c, err := net.Dial("tcp", tun.Status().LocalAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ended(t, c, 5*time.Second, "a refused connection")
+		c.Close()
+	}
+	time.Sleep(3 * time.Second) // time to notice, probe and replace the client
+	if err := echoOnce(open, "after", 5*time.Second); err != nil {
+		t.Fatalf("refused connections ended the open session: %v", err)
+	}
+	if st := tun.Status(); st.Reconnects != 0 || st.State != transport.StateConnected {
+		t.Fatalf("state %s after %d reconnects", st.State, st.Reconnects)
+	}
+}

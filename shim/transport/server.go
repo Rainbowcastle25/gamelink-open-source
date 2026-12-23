@@ -100,7 +100,11 @@ type GameServer struct {
 	oversize   atomic.Int64
 	overloaded atomic.Int64
 	probes     atomic.Int64
-	revoking   atomic.Int64 // revocations in progress
+	held       atomic.Int64 // new TCP connections waiting for a revocation
+
+	revokeMu     sync.Mutex    // one revocation at a time
+	revoking     chan struct{} // closed when the current one finishes; guarded by allowMu
+	revokeFailed bool          // the server must be replaced; guarded by allowMu
 
 	wg          sync.WaitGroup
 	closeOnce   sync.Once
@@ -305,7 +309,9 @@ func (g *GameServer) AddApproved(keys []key.NodePublic) error {
 // sessions alone. It returns nil only when every session of the revoked devices
 // has ended and Tailcat has dropped them. After an error the caller must Close
 // this server and start a new one, which is also how the last device is removed.
-func (g *GameServer) Revoke(keys []key.NodePublic) error {
+func (g *GameServer) Revoke(keys []key.NodePublic) (err error) {
+	g.revokeMu.Lock()
+	defer g.revokeMu.Unlock()
 	g.allowMu.Lock()
 	select {
 	case <-g.stopping:
@@ -326,14 +332,18 @@ func (g *GameServer) Revoke(keys []key.NodePublic) error {
 		return errors.New("a game without approved devices needs a new server")
 	}
 	// From here on nothing new is admitted for these devices, and claim has
-	// registered everything that was admitted before. Tailcat still completes
-	// their TCP handshakes until it drops them, which would look like a
-	// connection. It does not say who is calling, so refuse every new one for
-	// this moment, a fraction of a second. Open sessions carry on.
-	g.revoking.Add(1)
-	defer g.revoking.Add(-1)
+	// registered everything that was admitted before. awaitRevocation holds
+	// all new TCP connections until Tailcat has dropped the devices.
+	done := make(chan struct{})
+	g.revoking = done
 	g.allowed = remaining
 	g.allowMu.Unlock()
+	defer func() {
+		g.allowMu.Lock()
+		g.revoking, g.revokeFailed = nil, err != nil
+		g.allowMu.Unlock()
+		close(done)
+	}()
 
 	open := 0
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
@@ -349,6 +359,7 @@ func (g *GameServer) Revoke(keys []key.NodePublic) error {
 			return errors.New("a revoked device's sessions did not end in time")
 		}
 	}
+	g.opts.Peers.forget(keys)
 	if open > 0 {
 		// Let the device hear that its sessions ended, with time for one
 		// retransmission. Nothing can be delivered once Tailcat drops it.
@@ -358,6 +369,56 @@ func (g *GameServer) Revoke(keys []key.NodePublic) error {
 		g.srv.DisconnectClient(k)
 	}
 	return nil
+}
+
+// maxHeldConnections bounds how many connections wait for a revocation, so that
+// a revoked device cannot pile them up. Others wait a third of a second.
+const maxHeldConnections = 32
+
+// awaitRevocation holds a new TCP connection while a device is being revoked.
+// Tailcat completes the handshakes of a connected device without saying who is
+// calling, so answering one now could look like access to the revoked device.
+// Its handshake is unanswered until Tailcat has dropped it, and any other
+// device just connects a moment later. It reports false to refuse.
+func (g *GameServer) awaitRevocation() bool {
+	if g.held.Add(1) > maxHeldConnections {
+		g.held.Add(-1)
+		return false
+	}
+	defer g.held.Add(-1)
+	for {
+		g.allowMu.RLock()
+		done, failed := g.revoking, g.revokeFailed
+		g.allowMu.RUnlock()
+		if failed {
+			return false
+		}
+		if done == nil {
+			return true
+		}
+		select {
+		case <-done:
+		case <-g.stopping:
+			return false
+		}
+	}
+}
+
+// peerWork is work done for a device that closing its connection does not
+// interrupt, such as reaching the game.
+type peerWork struct{ cancel context.CancelFunc }
+
+func (w *peerWork) Close() error { w.cancel(); return nil }
+
+// peerContext returns a context that ends when the device is revoked or the
+// server closes. It reports false if the device has already been revoked.
+func (g *GameServer) peerContext(remote net.Addr) (ctx context.Context, release func(), ok bool) {
+	ctx, cancel := context.WithCancel(context.Background())
+	work := &peerWork{cancel}
+	if !g.claim(work, remote) {
+		return nil, nil, false
+	}
+	return ctx, func() { g.conns.remove(work); cancel() }, true
 }
 
 // claim ties a connection to its device, so that a revocation can end it. It
@@ -462,11 +523,12 @@ func (g *GameServer) onTCP(port uint16) func(net.Conn) {
 		return nil // reject new handshakes while existing TCP FINs drain
 	default:
 	}
-	if g.revoking.Load() > 0 {
-		return nil
-	}
 	if port != g.opts.TunnelPort || (g.opts.ConsoleBridge == nil && g.bedrockHost == nil && g.opts.Protocol != games.TCP) {
 		return nil // Tailcat answers with a reset
+	}
+	// Netstack asks on a goroutine of its own, before it answers the handshake.
+	if !g.awaitRevocation() {
+		return nil
 	}
 	return func(c net.Conn) {
 		g.wg.Add(1)
@@ -489,8 +551,14 @@ func (g *GameServer) onTCP(port uint16) func(net.Conn) {
 			g.opts.ConsoleBridge.HandleTCP(c)
 			return
 		}
+		ctx, release, ok := g.peerContext(c.RemoteAddr())
+		if !ok {
+			c.Close()
+			return
+		}
+		defer release()
 		if g.bedrockHost != nil {
-			g.bedrockHost.Handle(c, func() { g.recordSession(c.RemoteAddr()) })
+			g.bedrockHost.Handle(ctx, c, func() { g.recordSession(c.RemoteAddr()) })
 			return
 		}
 		if g.opts.AllowTCPDial != nil && !g.opts.AllowTCPDial() {
@@ -498,7 +566,14 @@ func (g *GameServer) onTCP(port uint16) func(net.Conn) {
 			return
 		}
 		d := net.Dialer{Timeout: g.opts.DialTimeout}
-		dst, err := d.Dial("tcp", g.opts.Dest.String())
+		dst, err := d.DialContext(ctx, "tcp", g.opts.Dest.String())
+		if ctx.Err() != nil {
+			if err == nil {
+				dst.Close()
+			}
+			c.Close()
+			return
+		}
 		if err != nil {
 			g.dialFails.Add(1)
 			g.dialLog.do(func() { g.logf("warning", "cannot reach the game server at "+g.opts.Dest.String()+": "+err.Error()) })

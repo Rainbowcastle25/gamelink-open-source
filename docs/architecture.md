@@ -39,8 +39,9 @@ ports.
 Revoking a device takes its key out of the approved set first, so it can open
 nothing new. The server then closes that device's sessions, waits until their
 handlers have finished and makes Tailcat forget the device. Other devices keep
-their sessions, but for about a third of a second the game accepts no new TCP
-connections. If any step fails, and when the last device is removed, the
+their sessions. New TCP connections from any device wait until this is done,
+about a third of a second, because a handshake does not say who is calling and
+the revoked device must not see one succeed. If any step fails, and when the last device is removed, the
 supervisor closes the whole server and starts a replacement with the remaining
 keys, or in knock-only mode.
 

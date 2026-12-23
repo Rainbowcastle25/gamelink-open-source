@@ -145,9 +145,13 @@ func throughLink(t *testing.T, addr tailcat.Addr) (tailcat.Addr, *flakyLink) {
 	return ci.Addr(), link
 }
 
-// dropLength is long enough for the tunnel to miss two checks, which takes up
-// to 15 seconds, and within what games such as Minecraft tolerate.
-const dropLength = 17 * time.Second
+// waitNoticed keeps the network down for 15 seconds and until the tunnel has
+// noticed. That takes up to 15 seconds as well, and longer on a busy machine.
+func waitNoticed(t *testing.T, tun *transport.Tunnel) {
+	t.Helper()
+	time.Sleep(15 * time.Second)
+	waitTunnel(t, tun, transport.StateReconnecting, 15*time.Second)
+}
 
 // A short network drop must not end the game: the connection that was open
 // before it carries on afterwards, whether or not the app may reconnect.
@@ -187,13 +191,10 @@ func TestShortNetworkDropKeepsTheGameSession(t *testing.T) {
 			if _, err := io.WriteString(c, "during"); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(dropLength)
-			if state := tun.Status().State; state != transport.StateReconnecting {
-				t.Errorf("state during the drop = %q", state)
-			}
+			waitNoticed(t, tun)
 			link.restore()
 			restored := time.Now()
-			c.SetReadDeadline(time.Now().Add(30 * time.Second))
+			c.SetReadDeadline(time.Now().Add(40 * time.Second))
 			got := make([]byte, 6)
 			if _, err := io.ReadFull(c, got); err != nil || string(got) != "during" {
 				t.Fatalf("the drop ended the game session: %q, %v", got, err)
@@ -212,6 +213,37 @@ func TestShortNetworkDropKeepsTheGameSession(t *testing.T) {
 		})
 	}
 	t.Run("UDP source address", testDropKeepsTheUDPSource)
+	t.Run("host refuses new connections", testDropWhileTheHostRefuses)
+}
+
+// After a drop the tunnel proves itself with a new connection. A host that
+// refuses it has answered, which is proof enough to keep the open session.
+func testDropWhileTheHostRefuses(t *testing.T) {
+	t.Parallel()
+	identity := key.NewNode()
+	hostAddr, refusing := refusingHost(t, identity)
+	addr, link := throughLink(t, hostAddr)
+	tun, err := transport.Join(context.Background(), desktopOpts(addr, games.TCP, 7000, identity, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Stop()
+	c, err := net.Dial("tcp", tun.Status().LocalAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := echoOnce(c, "before", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	refusing.Store(true)
+	link.interrupt(false)
+	waitNoticed(t, tun)
+	link.restore()
+	waitTunnel(t, tun, transport.StateConnected, 30*time.Second)
+	if err := echoOnce(c, "after", 10*time.Second); err != nil {
+		t.Fatalf("the open session ended: %v", err)
+	}
 }
 
 // UDP games identify a player by address, so the game server must keep seeing
@@ -230,7 +262,7 @@ func testDropKeepsTheUDPSource(t *testing.T) {
 	player := newUDPPlayer(t, tun.Status().LocalAddr)
 	player.waitReply(t, 10*time.Second)
 	link.interrupt(true)
-	time.Sleep(dropLength)
+	waitNoticed(t, tun)
 	link.restore()
 	waitTunnel(t, tun, transport.StateConnected, 30*time.Second)
 	player.waitReply(t, 10*time.Second)

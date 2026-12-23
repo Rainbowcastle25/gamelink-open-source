@@ -323,8 +323,9 @@ func NewHost(dest netip.AddrPort, first, last uint16) (*Host, error) {
 func (h *Host) Close() { h.cancel(); h.http.CloseIdleConnections() }
 
 // Handle serves one signaling stream. It calls offered when the player asks to
-// join, which a capability check does not.
-func (h *Host) Handle(stream net.Conn, offered func()) {
+// join, which a capability check does not. Cancelling ctx ends the stream and
+// any request to the game.
+func (h *Host) Handle(ctx context.Context, stream net.Conn, offered func()) {
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(signalingTimeout))
 	var req request
@@ -356,9 +357,12 @@ func (h *Host) Handle(stream net.Conn, offered func()) {
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(h.ctx, signalingTimeout)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	up, err := http.NewRequestWithContext(ctx, req.Method, "http://"+h.dest.String()+req.URI, bytes.NewReader(req.Body))
+	defer context.AfterFunc(h.ctx, cancel)()
+	requestCtx, requestDone := context.WithTimeout(ctx, signalingTimeout)
+	defer requestDone()
+	up, err := http.NewRequestWithContext(requestCtx, req.Method, "http://"+h.dest.String()+req.URI, bytes.NewReader(req.Body))
 	if err != nil {
 		return
 	}
@@ -387,7 +391,7 @@ func (h *Host) Handle(stream net.Conn, offered func()) {
 	}
 	if len(targets) > 0 {
 		_ = stream.SetDeadline(time.Time{})
-		relay(h.ctx, stream, socket, targets)
+		relay(ctx, stream, socket, targets)
 	}
 }
 
