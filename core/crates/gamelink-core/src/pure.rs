@@ -7,14 +7,15 @@ use base64::{
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{net::IpAddr, sync::OnceLock};
-/// Characters that are invisible, reorder text or have no agreed appearance.
-/// Names are shown to other people, so these could disguise one.
+/// Characters a name may not contain, because they reorder text, have no agreed
+/// appearance or are invisible. This is not every invisible character: variation
+/// selectors, Hangul fillers and U+034F have always been accepted and still are.
 fn hidden(c: char) -> bool {
     c.is_control()
         || c as u32 & 0xfffe == 0xfffe
         || matches!(c,
-            // Format characters, including every bidirectional control. The
-            // two joiners are in this range; `joiner_allowed` excepts them.
+            // Format characters, including every bidirectional control.
+            // `checked_chars` tests the joiners U+200C and U+200D separately.
             '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
             | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
@@ -26,15 +27,38 @@ fn hidden(c: char) -> bool {
             // Private use and the noncharacter block.
             | '\u{e000}'..='\u{f8ff}' | '\u{fdd0}'..='\u{fdef}' | '\u{f0000}'..)
 }
-/// Persian and Indic spelling and many emoji need an invisible joiner. Anywhere
-/// else it would make two different names look the same.
+/// Persian and Indic spelling and many emoji need an invisible joiner. It must
+/// stand between two characters that can use one: anywhere else it would make
+/// two different names look the same.
 fn joiner_allowed(before: Option<char>, joiner: char, after: Option<char>) -> bool {
-    let script = |c| matches!(c, '\u{600}'..='\u{109f}' | '\u{1780}'..='\u{18af}');
-    let emoji = |c| matches!(c, '\u{2190}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}');
-    before.is_some_and(script)
-        || joiner == '\u{200d}'
-            && before.is_some_and(|c| emoji(c) || c == '\u{fe0f}')
-            && after.is_some_and(emoji)
+    let (Some(before), Some(after)) = (before, after) else {
+        return false;
+    };
+    // Blocks of the scripts that use joiners. Each Indic script has its own.
+    let script = |c: char| match c as u32 {
+        0x600..=0x6ff | 0x750..=0x77f | 0x870..=0x8ff => Some(0x600),
+        0x700..=0x74f => Some(0x700),
+        c @ 0x900..=0xdff => Some(c & !0x7f),
+        _ => None,
+    };
+    // The Indic sign that joins consonants, at the same place in each block
+    // except Sinhala.
+    let virama = |c: char| script(c) >= Some(0x900) && c as u32 & 0x7f == 0x4d || c == '\u{dca}';
+    let letter = |c: char| c.is_alphabetic() || virama(c);
+    if script(before).is_some()
+        && script(before) == script(after)
+        && letter(before)
+        && letter(after)
+    {
+        // An Indic joiner only has a meaning next to that sign.
+        return script(before) < Some(0x900) || virama(before) || virama(after);
+    }
+    // Every emoji sequence has a pictograph or an emoji selector at the join.
+    let pictograph = |c| matches!(c, '\u{1f000}'..='\u{1faff}');
+    let emoji = |c| pictograph(c) || matches!(c, '\u{2190}'..='\u{2bff}');
+    joiner == '\u{200d}'
+        && emoji(after)
+        && (before == '\u{fe0f}' || emoji(before) && (pictograph(before) || pictograph(after)))
 }
 /// Pairs each character with whether a name may contain it at that position.
 fn checked_chars(s: &str) -> impl Iterator<Item = (char, bool)> + '_ {
@@ -726,6 +750,10 @@ mod tests {
             "👩🏽\u{200d}💻",
             "\u{2764}\u{fe0f}\u{200d}🔥",
             "क\u{94d}\u{200d}ष",
+            "র\u{200d}\u{9cd}যাব",
+            "ශ\u{dca}\u{200d}ර\u{dd3}",
+            "کار\u{200c}ها",
+            "\u{26f9}\u{fe0f}\u{200d}\u{2642}\u{fe0f}",
             "a\u{a0}b",
             "\u{a0}hi\u{85}",
             "é".repeat(10).as_str(),
@@ -766,6 +794,17 @@ mod tests {
             ("🏴\u{200d}", "U+200D"),
             ("🏴\u{200c}\u{2620}", "U+200C"),
             ("می\u{200c}\u{200c}شود", "U+200C"),
+            ("علی\u{200c}", "U+200C"),
+            ("علی\u{200c} a", "U+200C"),
+            ("علی\u{200c}a", "U+200C"),
+            ("علی\u{200c}،", "U+200C"),
+            ("علی\u{200c}क", "U+200C"),
+            ("ก\u{200c}ข", "U+200C"),
+            ("က\u{200d}ခ", "U+200D"),
+            ("क\u{200d}ष", "U+200D"),
+            ("क\u{94d}\u{200d}", "U+200D"),
+            ("क\u{94d}\u{200d}ষ", "U+200D"),
+            ("\u{2605}\u{200d}\u{2605}", "U+200D"),
         ] {
             let error = name(text).unwrap_err();
             assert!(error.ends_with(&format!("safely ({code})")), "{error}");
