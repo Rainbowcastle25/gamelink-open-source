@@ -281,9 +281,9 @@ pub fn write_log(dir: &Path, line: &str) {
 
 /// Held while this process uses the profile folder. Two processes would each
 /// write their own copy of the whole configuration.
-struct ProfileLock(std::fs::File);
+pub(crate) struct ProfileLock(std::fs::File);
 impl ProfileLock {
-    fn acquire(dir: &Path) -> std::result::Result<Option<Self>, Failure> {
+    pub(crate) fn acquire(dir: &Path) -> std::result::Result<Option<Self>, Failure> {
         let path = dir.join("gamelink.lock");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(false);

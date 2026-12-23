@@ -813,15 +813,18 @@ impl Hosting {
             .ok_or_else(|| "Hosted game was removed".into())
     }
 
-    fn mutate(&mut self, action: &str, mut input: Value) -> Result<()> {
+    fn write_config(&mut self, action: &str, mut input: Value) -> Result<Value> {
         input["action"] = json!(action);
         input["path"] = json!(self.path());
+        let result = config::dispatch("config.agent_mutate", input)?;
+        // The last read is out of date. A revocation must not wait for it.
+        self.last_read = None;
+        Ok(result)
+    }
+
+    fn mutate(&mut self, action: &str, input: Value) -> Result<()> {
         let approval_id = (action == "approve").then(|| text(&input, "id").to_owned());
-        let result = config::dispatch("config.agent_mutate", input);
-        if result.is_ok() {
-            // The last read is out of date. A revocation must not wait for it.
-            self.last_read = None;
-        }
+        let result = self.write_config(action, input);
         // Observe even a failed write. The key file or config may have changed.
         self.refresh();
         result?;
@@ -1830,6 +1833,19 @@ mod tests {
         assert!(h.calls.borrow().iter().any(|m| m == "host_stop"));
         assert_eq!(h.state(), "inactive");
         assert_eq!(h.hosting.view()[0]["approved"], json!([]));
+
+        // The saved revocation cannot be read back, and the file looks the same
+        // as before it, as it can where time stamps are coarse.
+        let mut h = Hosted::new();
+        let path = h.hosting.path();
+        let revoke = json!({"id":h.id,"publicKey":h.device});
+        h.hosting.write_config("revoke", revoke).unwrap();
+        if let Some(last) = &mut h.hosting.last_read {
+            last.stamp = stamp(&path).unwrap();
+        }
+        set_readable(&path, false);
+        assert_eq!(h.refresh(), ["host_stop"]);
+        set_readable(&path, true);
     }
 
     #[test]

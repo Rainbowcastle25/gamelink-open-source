@@ -1,5 +1,6 @@
 //! Say why GameLink cannot start. Nothing else can: there is no window yet, and
 //! a Windows release build has no console.
+use crate::host::ProfileLock;
 use std::path::{Path, PathBuf};
 
 pub const TITLE: &str = "GameLink could not start";
@@ -81,27 +82,41 @@ pub fn open<T>(
         {
             crate::host::write_log(dir, &format!("[error] could not start: {error}"));
         }
+        let refused = failure
+            .dir
+            .as_ref()
+            .and_then(|dir| std::fs::read(dir.join("identity.json")).ok());
         let message = failure.message();
         if !show(&message) || message.action.is_none() {
             return None;
         }
         let dir = failure.dir.as_deref()?;
-        if let Err(error) = set_aside_identity(dir) {
-            let reason = format!("Could not rename the old identity.json: {error}");
-            show(&Failure::other(reason, Some(dir)).message());
+        if let Err(failure) = set_aside_identity(dir, refused) {
+            show(&failure.message());
             return None;
         }
     }
 }
 
-/// Keeps the file under a new name, in case its account becomes available.
-fn set_aside_identity(dir: &Path) -> std::io::Result<()> {
+/// Keeps the refused file under a new name, in case its account becomes
+/// available. The question can stay open for a long time, so another instance
+/// may have created a new identity since, and hosts may have approved it. That
+/// one is left alone and the caller tries to open it.
+fn set_aside_identity(dir: &Path, refused: Option<Vec<u8>>) -> Result<(), Failure> {
+    let _profile = ProfileLock::acquire(dir)?;
+    let path = dir.join("identity.json");
+    if std::fs::read(&path).ok() != refused {
+        return Ok(());
+    }
     let day = chrono::Local::now().format("%Y-%m-%d");
     let target = (1..)
         .map(|n| dir.join(format!("identity-old-{day}-{n}.json")))
         .find(|path| path.symlink_metadata().is_err())
         .expect("unbounded names");
-    std::fs::rename(dir.join("identity.json"), target)
+    std::fs::rename(path, target).map_err(|error| {
+        let reason = format!("Could not rename the old identity.json: {error}");
+        Failure::other(reason, Some(dir))
+    })
 }
 
 #[cfg(not(windows))]
@@ -234,6 +249,41 @@ mod tests {
             for path in kept {
                 assert_eq!(std::fs::read_to_string(path).unwrap(), "locked");
             }
+        }
+    }
+
+    #[test]
+    fn an_identity_created_while_the_question_was_open_is_not_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("identity.json");
+        let attempt = || match std::fs::read_to_string(&identity).unwrap().as_str() {
+            "locked" => Err(Failure {
+                reason: Reason::LockedIdentity("wrong account".into()),
+                dir: Some(dir.path().to_owned()),
+            }),
+            _ => Ok("opened"),
+        };
+        for still_running in [false, true] {
+            std::fs::write(&identity, "locked").unwrap();
+            let mut other = None;
+            let mut shown = Vec::new();
+            let opened = open(attempt, |message| {
+                shown.push(message.text.clone());
+                if message.action.is_some() {
+                    std::fs::write(&identity, "approved by hosts").unwrap();
+                    if still_running {
+                        other = ProfileLock::acquire(dir.path()).unwrap();
+                    }
+                }
+                true
+            });
+            assert_eq!(opened, (!still_running).then_some("opened"));
+            assert_eq!(shown.len(), if still_running { 2 } else { 1 });
+            if still_running {
+                assert!(shown[1].starts_with("GameLink is already running."));
+            }
+            let kept = std::fs::read_to_string(&identity).unwrap();
+            assert_eq!(kept, "approved by hosts");
         }
     }
 }
