@@ -432,8 +432,8 @@ sudo install -m 0644 packaging/systemd/gamelink-agent-update.path /etc/systemd/s
 The chain only enables the watcher once the helper exists, is root-owned and
 runs. If it stops, fix the helper before enabling the path unit. Otherwise
 staged requests would wait for a helper that can't start. If you later replace
-the agent by hand, the helper keeps the previous trusted version until the next
-signed update advances it.
+the agent by hand, relink the helper as described under **Manual replacement**
+above. Until then the helper refuses signed updates and reports why.
 
 Stage the latest signed release with `gl update stage`. Add
 `--version <expected>` to require an exact match with the latest signed
@@ -473,7 +473,10 @@ and service restarts. The host update endpoint returns HTTP 429 during cooldown.
 | Egg names are null | The key lacks Eggs read; see step 4b. |
 | "requires owner-only permissions (0600)" | `chmod 600` the file and `chown gamelink:gamelink` it. |
 | "wildcard allocation requires a configured node address" | Set `nodeAddress` in `host.json` to the node's IP. |
-| `host check` admin_api warns "not listening" | `ExecStart` lacks `--host-config`. |
+| `host check` admin_api warns "start serve with --host-config" | `ExecStart` lacks `--host-config`, or the journal says "host administration is off" and why. Fix that and restart the agent. |
+| "registered under a different Panel URL or node ID" | `panelUrl` or `nodeId` changed. See [moving the Panel](pterodactyl.md#moving-the-panel-to-a-new-address). |
+| "belongs to another user, and changing it as root would stop every game" | Run the command through `gl`, which uses the `gamelink` account. |
+| Every game stops and the journal says "configuration problem" with "Permission denied" | Something replaced the files as root. Run `sudo chown -R gamelink:gamelink /var/lib/gamelink-agent/config`. |
 | The service starts but the game never comes up | `AF_NETLINK` was removed from `RestrictAddressFamilies`. |
 | A friend's GameLink shows "no response" | Check that the agent is running, the invitation is current, and the friend's request appears in `gl requests list --game <id>`. |
 
@@ -492,6 +495,12 @@ and service restarts. The host update endpoint returns HTTP 429 during cooldown.
   run the root helper manually to finish the recorded transaction.
   Use the manual stop-replace-start procedure above if the helper itself
   cannot run.
+- If the path unit is `failed` with `unit-start-limit-hit`, fix the cause first,
+  then run `sudo systemctl reset-failed gamelink-agent-update.path gamelink-agent-update.service`
+  and `sudo systemctl start gamelink-agent-update.path`.
+- "is too old for this update" means the apt repository no longer has your
+  installed version to roll back to. Run
+  `sudo apt update && sudo apt install gamelink-agent` once.
 
 ### Apt update needs manual repair
 

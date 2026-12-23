@@ -958,13 +958,15 @@ where
 {
     let staging_lock = paths.update_dir()?;
     let _run = installer_lock(paths)?;
-    verify_helper()?;
+    let helper = verify_helper();
 
     if let Some(transaction) = paths.transaction(PENDING)? {
+        helper?;
         return service.recover(paths, staged_owner, transaction, &checkpoint);
     }
     paths.staging_dir(staged_owner)?;
     if !present(&paths.marker())? {
+        helper?;
         return Err("no staged agent update request".into());
     }
     if present(&paths.backup())? {
@@ -984,6 +986,9 @@ where
         // Claim first so a busy staging process or malformed request cannot
         // leave the unprivileged trigger in place.
         claim_request(paths, staged_owner)?;
+        // Refuse only now: a request left in place would restart the path unit
+        // until systemd gives up on it, and nobody would see the reason.
+        helper?;
         read_file(&paths.update.join(CLAIMED_REQUEST), 0, staged_owner)
             .map_err(|error| format!("invalid staged update request: {error}"))?;
         // The path unit can wake before the staging process releases its lock.
@@ -1155,7 +1160,11 @@ fn verify_running_helper(paths: &Paths) -> Result<()> {
         let installed =
             fs::symlink_metadata(&paths.installed).map_err(|error| error.to_string())?;
         if !same_file(&helper, &installed) {
-            return Err("relink the update helper to the current installed agent".into());
+            return Err(format!(
+                "the update helper does not match the installed agent; on the server, run: sudo ln -f {} {}",
+                paths.installed.display(),
+                paths.helper().display()
+            ));
         }
     }
     Ok(())
