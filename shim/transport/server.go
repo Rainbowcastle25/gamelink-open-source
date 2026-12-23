@@ -22,7 +22,7 @@ import (
 )
 
 // ErrNoApprovedDevices is returned when a game has no approved devices and
-// knock-only mode is disabled. Tailcat never receives an empty allowlist.
+// knock-only mode is disabled.
 var ErrNoApprovedDevices = errors.New("game has no approved devices; refusing to start it")
 
 // ServerOptions configures one exposed game.
@@ -176,19 +176,14 @@ func StartGameServer(opts ServerOptions) (*GameServer, error) {
 	}
 
 	port := filter.PortRange{First: opts.TunnelPort, Last: opts.TunnelPort}
-	approved := append([]key.NodePublic(nil), opts.Approved...)
-	if knockOnly {
-		// Tailcat interprets an empty list as allow-all. Use a disposable
-		// public key whose private key is never retained or shared.
-		approved = []key.NodePublic{key.NewNode().Public()}
-	}
 	s := &tailcat.Server{
 		Key:          opts.Private,
 		PresharedKey: opts.PSK,
 		Region:       opts.Region,
-		Logf:         g.tailcatLog,
-		// Layer 1: Tailcat itself ignores every key not in this list.
-		AllowedClients: approved,
+		Logf:         orDiscard(opts.Logf),
+		// Layer 1: Tailcat itself ignores every key this hook refuses. In
+		// knock-only mode the approved set is empty, so it refuses everyone.
+		AllowClient: g.allowClient,
 		// Layer 2: the packet filter admits only the one served port, for one
 		// protocol. The other protocol gets an empty (non-nil) list = none.
 		ServedTCPPorts: []filter.PortRange{},
@@ -209,7 +204,7 @@ func StartGameServer(opts ServerOptions) (*GameServer, error) {
 			s.OnUDP = g.onUDP
 		}
 	}
-	if err := s.Start(); err != nil {
+	if err := startTailcat(s); err != nil {
 		if g.bedrockHost != nil {
 			g.bedrockHost.Close()
 		}
@@ -228,6 +223,41 @@ func StartGameServer(opts ServerOptions) (*GameServer, error) {
 		}()
 	}
 	return g, nil
+}
+
+// startTailcat is the only place a Tailcat server is started. Tailcat admits
+// every client when AllowClient is nil, so a server without one never starts.
+func startTailcat(s *tailcat.Server) error {
+	if s.AllowClient == nil {
+		return errors.New("refusing to start without an access check")
+	}
+	return s.Start()
+}
+
+// allowClient decides whether Tailcat answers a device at all. The relay has
+// authenticated the key, but no WireGuard peer exists yet and a refused device
+// gets no reply. Refusals are also how a device asks to join.
+func (g *GameServer) allowClient(peer key.NodePublic) bool {
+	select {
+	case <-g.stopping:
+		return false
+	default:
+	}
+	if peer.IsZero() || g.expired() {
+		return false
+	}
+	g.allowMu.RLock()
+	approved := g.allowed[PeerAddr(peer)] == peer
+	g.allowMu.RUnlock()
+	if approved {
+		return true
+	}
+	g.denied.Add(1)
+	if g.requests.newKeys != nil {
+		g.requests.record(peer, time.Now().UTC())
+	}
+	g.logRefusal()
+	return false
 }
 
 func (g *GameServer) expired() bool {
@@ -265,14 +295,13 @@ func (g *GameServer) AddApproved(keys []key.NodePublic) error {
 	}
 	for _, k := range keys {
 		g.allowed[PeerAddr(k)] = k
-		g.srv.AddAllowedClient(k)
 	}
 	return nil
 }
 
 // Close shuts the Tailcat server down and terminates every live session.
-// Removing an approved device requires a new GameServer; Tailcat has no way to
-// remove a client from a running server, and Close is what makes a revocation
+// Removing an approved device requires a new GameServer: AllowClient is not
+// asked again about a connected client, so Close is what makes a revocation
 // take effect on sessions that are already open.
 func (g *GameServer) Close() {
 	g.closeOnce.Do(func() {
@@ -292,7 +321,11 @@ func (g *GameServer) Close() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = g.srv.DrainTCP(ctx)
 		cancel()
-		_ = g.srv.Close()
+		// Closing must never hold up the revocation of another game. This server
+		// already refuses every device and its sessions are closed.
+		if !closeWithin(tailcatCloseTimeout, g.srv) {
+			g.logf("warning", "the tunnel did not shut down in time; leaving it to finish in the background")
+		}
 		done := make(chan struct{})
 		go func() { g.wg.Wait(); close(done) }()
 		select {
@@ -303,7 +336,7 @@ func (g *GameServer) Close() {
 }
 
 // authorize checks the tunnel-authenticated peer of a connection against the
-// approved set (defence in depth on top of Tailcat's AllowedClients).
+// approved set (defence in depth on top of Tailcat's AllowClient).
 func (g *GameServer) authorize(remote net.Addr) bool {
 	if g.expired() {
 		return false

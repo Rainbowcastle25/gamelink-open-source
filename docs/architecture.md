@@ -24,7 +24,7 @@ tests/integration/         End-to-end tests: shipped Rust agent (subprocess) + r
 
 ## Tailcat transport
 
-[Tailcat](https://github.com/tailscale/tailcat) (v0.7.0) supplies encrypted,
+[Tailcat](https://github.com/tailscale/tailcat) (v0.8.0) supplies encrypted,
 authenticated WireGuard tunnels, direct UDP traversal and DERP relay fallback.
 The server's Tailcat address contains its public key, pre-shared key and home
 relay region. Treat the address as a secret capability. A peer must also hold a
@@ -32,13 +32,15 @@ device key in that game's allowlist.
 
 Each hosted game has its own Tailcat identity. A game with zero approvals can
 run in knock-only mode. The Linux agent enables it when it issues an invitation
-and the desktop enables it for each active share. Tailcat gets a disposable
-allowlist key, admits no devices, sends no handshake reply and serves no game
+and the desktop enables it for each active share. The approved set is empty, so
+the server admits no devices, sends no handshake reply and serves no game
 ports. Revocation closes the game's listeners and live sessions, then starts a
 replacement with the remaining approved keys or returns to knock-only mode.
 
-The shared Go game server uses one exact Tailcat log call at the DERP allowlist
-decision to collect refused source keys, with a rate limit on new keys. Both
+Tailcat asks the shared Go game server about each device before it answers
+(`Server.AllowClient`). Tailcat admits everyone when that hook is missing, so
+the server refuses to start without it. The hook also collects the keys it
+refuses, with a rate limit on new keys. Both
 hosts drain the same bounded batches and use the Rust core request store to
 deduplicate by game identity and key, cap pending requests at 32 per game, and
 expire them 24 hours after first sighting. The Linux CLI and desktop People
@@ -205,8 +207,9 @@ Non-Windows development builds use owner-only files instead of DPAPI.
 ## Production build tags
 
 Production Go binaries use `build-tags.txt`, which removes unused Tailscale
-features including port mapping, and `ts_omit_ssh`, which removes Tailcat SSH
-and SFTP. Tests run without those tags because the hermetic relay depends on
+features including port mapping, and adds `ts_omit_ssh`, which removes Tailcat
+SSH and SFTP, and `ts_omit_useproxy`, which keeps relay connections off system
+proxies. Tests run without those tags because the hermetic relay depends on
 code they remove. Android's build script uses the production tags for its Go
 mobile AAR.
 

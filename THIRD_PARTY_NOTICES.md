@@ -38,17 +38,18 @@ linked into the binaries. Regenerate it whenever dependencies change:
 
 ```sh
 export GOFLAGS="-tags=$(cat build-tags.txt)"
-GOOS=linux   go-licenses report ./apps/server-agent
+GOOS=linux   go-licenses report ./shim/agent
 GOOS=windows go-licenses report ./shim/desktop
 # license texts: `go-licenses save <pkg> --save_path=<dir>` for each, merged into third_party/licenses/
 ```
 
 ## Server agent (`gamelink-agent`, Linux)
 
-28 Go packages: 6 x Apache-2.0, 1 x BSD-2-Clause, 15 x BSD-3-Clause, 10 x MIT.
+29 Go packages: 6 x Apache-2.0, 1 x BSD-2-Clause, 15 x BSD-3-Clause, 1 x ISC, 10 x MIT.
 
 | Package | License |
 |---|---|
+| `github.com/coder/websocket` | ISC |
 | `github.com/fxamacker/cbor/v2` | MIT |
 | `github.com/gaissmai/bart` | MIT |
 | `github.com/go-json-experiment/json` | BSD-3-Clause |
@@ -85,8 +86,8 @@ list above.
 
 | Package | License |
 |---|---|
+| `github.com/alexbrainman/sspi` | BSD-3-Clause |
 | `github.com/dblohm7/wingoes` | BSD-3-Clause |
-| `github.com/go-ole/go-ole` | MIT |
 | `github.com/tailscale/certstore` | MIT |
 | `github.com/tailscale/go-winio` | MIT |
 | `golang.zx2c4.com/wintun` | MIT |

@@ -106,6 +106,23 @@ func (s *connSet) len() int {
 	return len(s.conns)
 }
 
+// tailcatCloseTimeout bounds how long closing a Tailcat client or server may
+// hold up its caller.
+const tailcatCloseTimeout = 5 * time.Second
+
+// closeWithin closes c and reports whether that finished in time. A close that
+// takes longer keeps running in the background.
+func closeWithin(limit time.Duration, c closer) bool {
+	done := make(chan struct{})
+	go func() { _ = c.Close(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
 // closeAll closes every tracked connection and refuses new ones.
 func (s *connSet) closeAll() {
 	s.mu.Lock()

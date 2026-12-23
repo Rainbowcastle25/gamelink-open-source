@@ -36,15 +36,17 @@ check linux   ./shim/agent
 check linux   ./shim/desktop
 check windows ./shim/desktop
 
-# The tag list must not drift from Tailcat's own release list (we add exactly
-# ts_omit_ssh on top of it).
+# The tag list must not drift from Tailcat's own release list. We add exactly
+# ts_omit_ssh and ts_omit_useproxy on top of it: a proxy would resolve relay
+# names itself, which defeats the relay address pinning in shim/transport.
+EXTRA_TAGS=ts_omit_ssh,ts_omit_useproxy
 TAILCAT_DIR="$(go list -m -f '{{.Dir}}' github.com/tailscale/tailcat)"
-EXPECT="$(tr -d '\r\n' < "$TAILCAT_DIR/build-tags.txt"),ts_omit_ssh"
+EXPECT="$(tr -d '\r\n' < "$TAILCAT_DIR/build-tags.txt"),$EXTRA_TAGS"
 if [ "$TAGS" != "$EXPECT" ]; then
-  echo "build-tags.txt is out of sync with Tailcat's build-tags.txt (+ts_omit_ssh)." >&2
-  echo "Regenerate: printf '%s,ts_omit_ssh' \"\$(cat \"$TAILCAT_DIR/build-tags.txt\")\" > build-tags.txt" >&2
+  echo "build-tags.txt is out of sync with Tailcat's build-tags.txt (+$EXTRA_TAGS)." >&2
+  echo "Regenerate: printf '%s,$EXTRA_TAGS' \"\$(cat \"$TAILCAT_DIR/build-tags.txt\")\" > build-tags.txt" >&2
   status=1
 else
-  echo "ok: build-tags.txt matches Tailcat's list plus ts_omit_ssh"
+  echo "ok: build-tags.txt matches Tailcat's list plus $EXTRA_TAGS"
 fi
 exit $status
