@@ -186,6 +186,7 @@ fn canonical_fields(kind: &str) -> &'static [&'static str] {
             "minecraftServerList",
             "prismInstancesDir",
             "presenceNotifications",
+            "joinRequestNotifications",
         ],
         _ => &[],
     }
@@ -319,7 +320,8 @@ fn schema(v: &Value, kind: &str) -> Result<(), String> {
                 | "verboseLogging"
                 | "allowLocalRelay"
                 | "minecraftServerList"
-                | "presenceNotifications",
+                | "presenceNotifications"
+                | "joinRequestNotifications",
             )
             | ("game", "disabled" | "knockEnabled") => "bool",
             ("settings", "gameExecutables" | "gameLaunchArgs") => "map",
@@ -903,7 +905,7 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                     servers.push(server.clone());
                     result = server;
                 }
-                "update" | "remove" => {
+                "update" | "remove" | "readdress" => {
                     let servers = array(&mut cfg["servers"]);
                     let index = servers
                         .iter()
@@ -914,7 +916,14 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                         result = Value::Null
                     } else {
                         let mut sv = servers[index].clone();
-                        for k in ["name", "description", "localPort"] {
+                        // A new invitation for a saved server changes where it is
+                        // and leaves alone what the player chose.
+                        let changed: &[&str] = if action == "readdress" {
+                            &["addr", "expiresAt", "game", "proto", "port"]
+                        } else {
+                            &["name", "description", "localPort"]
+                        };
+                        for &k in changed {
                             sv[k] = v[k].clone()
                         }
                         fields(&sv)?;
@@ -1908,6 +1917,22 @@ mod behaviour {
         // Update leaves everything but the three editable fields alone.
         assert_eq!(updated["result"]["addr"], reopened["servers"][0]["addr"]);
         assert_eq!(updated["result"]["port"], 25565);
+
+        // A new address for the same entry is the reverse of that.
+        let mut expected = updated["result"].clone();
+        expected["addr"] = json!(storage::seal("tcANOTHERADDRESS").unwrap());
+        expected["expiresAt"] = json!("2030-01-01T00:00:00Z");
+        expected["port"] = json!(25570);
+        let mut value = expected.clone();
+        value["name"] = json!("Sender's name");
+        value["localPort"] = json!(0);
+        value["id"] = json!("other");
+        let moved =
+            client_mutate(dir.path(), &updated["config"], "readdress", "s1", value).unwrap();
+        assert_eq!(moved["result"], expected);
+        assert_eq!(open_client(dir.path()).unwrap(), moved["config"]);
+        let bad = json!({"addr":"x","game":"minecraft-java","proto":"udp","port":1});
+        assert!(client_mutate(dir.path(), &moved["config"], "readdress", "s1", bad).is_err());
 
         let removed =
             client_mutate(dir.path(), &updated["config"], "remove", "s1", Value::Null).unwrap();

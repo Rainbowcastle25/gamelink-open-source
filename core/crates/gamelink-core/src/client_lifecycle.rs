@@ -5,6 +5,9 @@ use serde_json::{json, Value};
 
 const LIMIT: usize = 32 * 1024;
 const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+const EXPIRED: &str = "Invitation expired. Ask the host for a new one.";
+const NO_RELAY: &str =
+    "Could not reach the relay server. Check your internet connection, then try again.";
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct State {
@@ -14,6 +17,8 @@ struct State {
     tunnel: bool,
     demo: bool,
     closed: bool,
+    /// A repeated attempt, which must not fill the activity list.
+    quiet: bool,
     name: String,
     phase: String,
     message: String,
@@ -197,6 +202,7 @@ pub fn reduce(input: Value) -> Result<Value, String> {
                 s.active = Some(generation);
                 s.pending = true;
                 s.demo = demo;
+                s.quiet = event["quiet"] == true;
                 s.name = name.to_owned();
                 s.phase = "connecting".into();
                 s.message = if demo {
@@ -206,7 +212,7 @@ pub fn reduce(input: Value) -> Result<Value, String> {
                 }
                 .into();
                 effects.push(json!({"type":if demo {"start_timer"} else {"start_join"},"generation":generation}));
-                if !demo {
+                if !demo && !s.quiet {
                     logs.push(json!({"kind":"info","message":format!("Connecting to “{name}”…")}));
                 }
                 notify = true;
@@ -229,11 +235,17 @@ pub fn reduce(input: Value) -> Result<Value, String> {
                             "error"
                         }
                         .into();
-                        s.message = friendly(text(&event, "error"));
-                        logs.push(
-                            json!({"kind":if event["noResponse"] == true {"warning"} else {"error"},
-                            "message":format!("Could not connect to “{}”: {}",s.name,s.message)}),
-                        );
+                        s.message = if event["networkError"] == true {
+                            NO_RELAY.into()
+                        } else {
+                            friendly(text(&event, "error"))
+                        };
+                        if !s.quiet || event["noResponse"] != true {
+                            logs.push(
+                                json!({"kind":if event["noResponse"] == true {"warning"} else {"error"},
+                                "message":format!("Could not connect to “{}”: {}",s.name,s.message)}),
+                            );
+                        }
                     }
                 } else {
                     s.tunnel = true;
@@ -320,7 +332,13 @@ pub fn reduce(input: Value) -> Result<Value, String> {
                 s.check = match text(&event, "outcome") {
                     "cancelled" => previous,
                     "address_error" => {
-                        json!({"state":"unreachable","message":"Cannot read the saved address","checkedAt":event["now"]})
+                        json!({"state":"failed","message":"GameLink cannot read this server's saved address. Import its invitation again.","checkedAt":event["now"]})
+                    }
+                    "network_error" => {
+                        json!({"state":"network_error","message":NO_RELAY,"checkedAt":event["now"]})
+                    }
+                    "failed" => {
+                        json!({"state":"failed","message":friendly(text(&event, "error")),"checkedAt":event["now"]})
                     }
                     "start_error" => {
                         json!({"state":"unknown","message":"Could not start the server check","checkedAt":event["now"]})
@@ -344,6 +362,23 @@ pub fn reduce(input: Value) -> Result<Value, String> {
             }
             result = check(&s);
         }
+        "expired" => {
+            // A live connection says more than the date on the invitation.
+            if !s.pending && !s.tunnel {
+                clear_active(&mut s, &mut effects);
+                cancel_probe(&mut s, &mut effects);
+                s.check = json!({"state":"expired","message":EXPIRED,"checkedAt":event["now"]});
+                notify = true;
+            }
+            result = check(&s);
+        }
+        // The saved address changed, so nothing known about the old one applies.
+        "readdressed" => {
+            clear_active(&mut s, &mut effects);
+            cancel_probe(&mut s, &mut effects);
+            s.check = Value::Null;
+            notify = true;
+        }
         "cancel_check" => {
             if s.probe
                 .as_ref()
@@ -366,7 +401,11 @@ pub fn reduce(input: Value) -> Result<Value, String> {
         }
         _ => return Err("unknown client lifecycle event".into()),
     }
-    let connection = view(&s);
+    let mut connection = view(&s);
+    if s.tunnel && connection["state"] == "unreachable" {
+        // It was connected before, and the tunnel keeps trying by itself.
+        connection["retrying"] = json!(true);
+    }
     let check = check(&s);
     let busy = s.pending || s.tunnel;
     let state = serde_json::to_value(s).map_err(|_| "invalid client state")?;
@@ -561,6 +600,68 @@ mod tests {
         assert_eq!(friendly(""), "unknown error");
     }
 
+    #[test]
+    fn a_failed_relay_lookup_blames_the_network_and_not_the_server() {
+        let joining = step(&Value::Null, json!({"type":"join","name":"World"}));
+        let failed = step(
+            &joining["state"],
+            json!({"type":"join_end","generation":1,"failed":true,"networkError":true,"error":"could not resolve relay host"}),
+        );
+        assert_eq!(failed["connection"]["state"], "error");
+        assert_eq!(failed["connection"]["message"], NO_RELAY);
+    }
+
+    #[test]
+    fn an_expired_invitation_is_a_check_result_that_a_new_address_clears() {
+        let now = "2026-01-01T00:00:00Z";
+        let probing = step(&Value::Null, json!({"type":"check","name":"World"}));
+        let expired = step(&probing["state"], json!({"type":"expired","now":now}));
+        assert_eq!(expired["check"]["state"], "expired");
+        assert_eq!(expired["check"]["message"], EXPIRED);
+        assert_eq!(expired["effects"][0]["type"], "cancel_probe");
+        let renewed = step(&expired["state"], json!({"type":"readdressed"}));
+        assert_eq!(renewed["check"], unknown_check());
+
+        let live = json!({"active":1,"tunnel":true,"status":{"state":"connected"}});
+        let kept = step(&live, json!({"type":"expired","now":now}));
+        assert_eq!(kept["connection"]["state"], "connected");
+        assert_eq!(kept["check"], unknown_check());
+    }
+
+    #[test]
+    fn only_a_tunnel_that_was_connected_is_retrying() {
+        let joining = step(&Value::Null, json!({"type":"join","name":"World"}));
+        let refused = step(
+            &joining["state"],
+            json!({"type":"join_end","generation":1,"failed":true,"noResponse":true,"error":"no response"}),
+        );
+        assert!(refused["connection"].get("retrying").is_none());
+        let dropped = step(
+            &json!({"active":1,"tunnel":true}),
+            json!({"type":"status","generation":1,"status":{"state":"unreachable"}}),
+        );
+        assert_eq!(dropped["connection"]["retrying"], true);
+    }
+
+    #[test]
+    fn repeated_attempts_stay_out_of_the_activity_list_until_something_changes() {
+        let joining = step(
+            &Value::Null,
+            json!({"type":"join","name":"World","quiet":true}),
+        );
+        assert_eq!(joining["logs"], json!([]));
+        let end = |event: Value| {
+            let mut event = event;
+            event["type"] = json!("join_end");
+            event["generation"] = json!(1);
+            step(&joining["state"], event)["logs"].clone()
+        };
+        assert_eq!(end(json!({"failed":true,"noResponse":true})), json!([]));
+        assert_eq!(end(json!({"failed":true,"error":"x"}))[0]["kind"], "error");
+        let connected = json!({"hasTunnel":true,"status":{"state":"connected"}});
+        assert_eq!(end(connected)[0]["kind"], "connect");
+    }
+
     // TestRetryRetainsBusyPortGuardUntilTunnelClosed
     #[test]
     fn local_port_edits_are_refused_while_a_resource_is_alive() {
@@ -623,14 +724,19 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("not approved for \u{201c}World\u{201d}"));
-        let address = step(
-            &probing["state"],
-            json!({"type":"check_end","generation":1,"outcome":"address_error","now":"2026-01-01T00:00:00Z"}),
-        );
-        assert_eq!(
-            address["result"]["message"],
-            "Cannot read the saved address"
-        );
+        for (outcome, state, message) in [
+            ("address_error", "failed", "saved address"),
+            ("network_error", "network_error", "internet connection"),
+            ("failed", "failed", "Relay host is private"),
+        ] {
+            let ended = step(
+                &probing["state"],
+                json!({"type":"check_end","generation":1,"outcome":outcome,"error":"relay host is private","now":"2026-01-01T00:00:00Z"}),
+            );
+            assert_eq!(ended["result"]["state"], state);
+            let shown = ended["result"]["message"].as_str().unwrap();
+            assert!(shown.contains(message), "{shown}");
+        }
         // Removing a server cancels its probe and closes the entry until restored.
         let removed = step(&probing["state"], json!({"type":"remove"}));
         assert_eq!(
