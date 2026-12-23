@@ -250,7 +250,7 @@ func dispatch(input []byte) (any, error) {
 		mailbox.logBytes = 0
 		return out, nil
 	case "stats":
-		out := map[string]transport.Status{}
+		out := map[string]liveStatus{}
 		for id, res := range owner.resources {
 			if res.closed != nil {
 				continue
@@ -258,7 +258,7 @@ func dispatch(input []byte) (any, error) {
 			select {
 			case <-res.done:
 				if res.tun != nil {
-					out[id.ID] = res.tun.Status()
+					out[id.ID] = liveStatus{res.tun.Status(), id.Generation}
 				}
 			default:
 			}
@@ -314,7 +314,13 @@ func dispatch(input []byte) (any, error) {
 				defer close(res.done)
 				timeout, stop := context.WithTimeout(ctx, 20*time.Second)
 				defer stop()
-				latency, path, reachable, err := transport.CheckEndpoint(timeout, opts)
+				var latency time.Duration
+				var path transport.Path
+				var reachable string
+				err := lookUpRelay(timeout, opts)
+				if err == nil {
+					latency, path, reachable, err = transport.CheckEndpoint(timeout, opts)
+				}
 				result := map[string]any{"outcome": checkOutcome(err), "latencyMs": float64(latency) / float64(time.Millisecond), "path": string(path), "gameReachable": reachable}
 				if result["outcome"] == "failed" {
 					result["error"] = err.Error()
@@ -328,15 +334,41 @@ func dispatch(input []byte) (any, error) {
 	}
 }
 
+// liveStatus says which connection a status belongs to. One that is closing
+// still has a status, and must not pass for its successor's.
+type liveStatus struct {
+	transport.Status
+	Generation uint64 `json:"generation"`
+}
+
+// relayLookupTimeout leaves a check enough time to ask the server afterwards.
+var relayLookupTimeout = 10 * time.Second
+
+var errRelayLookupTimeout = errors.New("looking up the relay host took too long")
+
+// lookUpRelay finds out whether this PC can look up the relay's name, before a
+// check asks the server. The check's own lookup shares its time limit with the
+// question to the server, so its timeout does not say which of them was silent.
+func lookUpRelay(ctx context.Context, opts transport.TunnelOptions) error {
+	limited, cancel := context.WithTimeout(ctx, relayLookupTimeout)
+	defer cancel()
+	_, err := transport.PinRelayAddress(limited, opts.Addr, opts.AllowLocalRelay)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errRelayLookupTimeout
+	}
+	return err
+}
+
 // relayNotFound reports whether the relay's name could not be looked up. That
 // happens before anything is sent, so it says nothing about the server. Usually
 // this PC has no internet connection.
 func relayNotFound(err error) bool {
-	return err != nil && err.Error() == "could not resolve relay host"
+	return err != nil && (errors.Is(err, errRelayLookupTimeout) || err.Error() == "could not resolve relay host")
 }
 
 // checkOutcome keeps "the server did not answer" apart from failures that never
-// got as far as asking it.
+// got as far as asking it. lookUpRelay reports its own timeout, so a plain one
+// means that the relay was found and the server stayed silent.
 func checkOutcome(err error) string {
 	switch {
 	case err == nil:

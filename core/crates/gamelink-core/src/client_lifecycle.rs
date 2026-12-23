@@ -168,7 +168,11 @@ pub fn reduce(input: Value) -> Result<Value, String> {
     let mut notify = false;
     let mut result = Value::Null;
     let generation = event["generation"].as_u64();
-    if let Some(status) = event.get("liveStatus").filter(|v| !v.is_null()) {
+    // A connection that is closing still has a status. Only the one this server
+    // has now counts: nothing would correct the display afterwards.
+    if let Some(status) = event.get("liveStatus").filter(|status| {
+        s.tunnel && s.active.is_some() && status["generation"].as_u64() == s.active
+    }) {
         s.status = status.clone();
     }
     let name = text(&event, "name");
@@ -626,6 +630,20 @@ mod tests {
         let kept = step(&live, json!({"type":"expired","now":now}));
         assert_eq!(kept["connection"]["state"], "connected");
         assert_eq!(kept["check"], unknown_check());
+    }
+
+    #[test]
+    fn a_live_status_counts_only_for_the_connection_it_belongs_to() {
+        let view = |state: Value, generation: Value| {
+            let live = json!({"state":"connected","generation":generation});
+            step(&state, json!({"type":"view","liveStatus":live}))["connection"]["state"].clone()
+        };
+        let live = json!({"active":2,"tunnel":true,"status":{"state":"reconnecting"}});
+        assert_eq!(view(live.clone(), json!(2)), "connected");
+        assert_eq!(view(live.clone(), json!(1)), "reconnecting");
+        assert_eq!(view(live, Value::Null), "reconnecting");
+        assert_eq!(view(json!({"serial":2}), json!(2)), "disconnected");
+        assert_eq!(view(json!({"serial":2}), Value::Null), "disconnected");
     }
 
     #[test]

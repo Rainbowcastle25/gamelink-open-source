@@ -464,6 +464,26 @@ func TestGameThatDoesNotAnswerIsReported(t *testing.T) {
 	if again := peers().DialFailed; again == nil || !again.Equal(*failed) {
 		t.Fatal("an old failure was reported as a new one")
 	}
+	// The app tells an old connection's status from the current one's by this.
+	must("stop", map[string]any{"id": "saved", "generation": 1})
+	must("join", map[string]any{
+		"id": "saved", "generation": 2, "address": addr, "allowLocalRelay": true,
+		"options": map[string]any{"Game": "minecraft-java", "Proto": "tcp", "TunnelPort": 25565},
+	})
+	var stats struct {
+		OK map[string]struct {
+			State      string
+			Generation uint64
+		}
+	}
+	for deadline := time.Now().Add(20 * time.Second); stats.OK["saved"].State == "" && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if err := json.Unmarshal(response([]byte(`{"method":"stats"}`)), &stats); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := stats.OK["saved"]; got.State != "connected" || got.Generation != 2 {
+		t.Fatalf("live status: %+v", got)
+	}
 	text := strings.Join(lines, "\n")
 	for _, want := range []string{"[saved] ", "[host/game] ", "cannot reach the game server"} {
 		if !strings.Contains(text, want) {

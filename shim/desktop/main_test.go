@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -236,15 +237,39 @@ func TestCheckOutcomes(t *testing.T) {
 		"online":        nil,
 		"cancelled":     context.Canceled,
 		"error":         fmt.Errorf("asked: %w", transport.ErrNoResponse),
-		"network_error": errors.New("could not resolve relay host"),
+		"network_error": errRelayLookupTimeout,
 		"failed":        errors.New("relay host is private or invalid"),
 	} {
 		if got := checkOutcome(err); got != want {
 			t.Errorf("%v is %q, want %q", err, got, want)
 		}
 	}
-	if got := checkOutcome(context.DeadlineExceeded); got != "error" {
-		t.Errorf("a timeout is %q", got)
+	if got := checkOutcome(errors.New("could not resolve relay host")); got != "network_error" {
+		t.Errorf("an unknown relay is %q", got)
+	}
+}
+
+// Wi-Fi can be up while nothing answers name lookups. That is no reason to say
+// that the server is offline.
+func TestSilentNameLookupIsANetworkError(t *testing.T) {
+	resolver, limit := net.DefaultResolver, relayLookupTimeout
+	defer func() { net.DefaultResolver, relayLookupTimeout = resolver, limit }()
+	relayLookupTimeout = 200 * time.Millisecond
+	asked := make(chan struct{}, 100)
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		asked <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	request(t, "init", nil)
+	defer request(t, "shutdown", nil)
+	start := unknownRelay(t)
+	started := time.Now()
+	if got := start("check"); got["outcome"] != "network_error" {
+		t.Errorf("a lookup without an answer is %v", got["outcome"])
+	}
+	if took := time.Since(started); len(asked) == 0 || took < relayLookupTimeout || took > 5*time.Second {
+		t.Errorf("the lookup was asked %d times and took %v", len(asked), took)
 	}
 }
 
@@ -253,6 +278,19 @@ func TestCheckOutcomes(t *testing.T) {
 func TestUnknownRelayNameIsANetworkError(t *testing.T) {
 	request(t, "init", nil)
 	defer request(t, "shutdown", nil)
+	start := unknownRelay(t)
+	if got := start("check"); got["outcome"] != "network_error" {
+		t.Errorf("check reported %v", got)
+	}
+	if got := start("join"); got["networkError"] != true {
+		t.Errorf("join reported %v", got)
+	}
+}
+
+// unknownRelay returns a function that runs one check or join of a server whose
+// relay does not exist, and returns its result.
+func unknownRelay(t *testing.T) func(method string) map[string]any {
+	t.Helper()
 	generated := gamehost.Generate()
 	keys := gamehost.Keys{PrivateKey: generated["privateKey"], PresharedKey: generated["presharedKey"], Region: &tailcfg.DERPRegion{
 		RegionID: 1, RegionCode: "none", RegionName: "None", Nodes: []*tailcfg.DERPNode{{Name: "1a", RegionID: 1, HostName: "relay.invalid"}},
@@ -263,22 +301,21 @@ func TestUnknownRelayNameIsANetworkError(t *testing.T) {
 	}
 	device, _ := request(t, "generate", nil)
 	request(t, "identity", map[string]any{"privateKey": device.(map[string]any)["privateKey"]})
-	for method, field := range map[string]string{"check": "outcome", "join": "networkError"} {
+	return func(method string) map[string]any {
+		t.Helper()
 		options := map[string]any{"Game": "custom", "Proto": "tcp", "TunnelPort": 7000}
 		if _, err := request(t, method, map[string]any{"id": method, "generation": 1, "address": addr, "options": options}); err != nil {
 			t.Fatal(err)
 		}
-		var got any
-		for deadline := time.Now().Add(30 * time.Second); got == nil && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 			events, _ := request(t, "events", nil)
 			for _, event := range events.([]map[string]any) {
 				if event["kind"] == method+"_end" {
-					got = event["value"].(map[string]any)[field]
+					return event["value"].(map[string]any)
 				}
 			}
 		}
-		if got != "network_error" && got != true {
-			t.Errorf("%s reported %v", method, got)
-		}
+		t.Fatalf("%s did not end", method)
+		return nil
 	}
 }
