@@ -54,13 +54,11 @@ fn ended(status: &str) -> bool {
     matches!(status, "error" | "unreachable" | "stopped")
 }
 fn friendly(s: &str) -> String {
-    if s.is_empty() {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
         return "unknown error".into();
-    }
-    // Preserve the original Go byte-prefix capitalization, even for a UTF-8
-    // error beginning with a multibyte character.
-    String::from_utf8_lossy(&s.as_bytes()[..1]).to_uppercase()
-        + &String::from_utf8_lossy(&s.as_bytes()[1..])
+    };
+    first.to_uppercase().chain(chars).collect()
 }
 fn describe_path(status: &Value) -> String {
     let mut parts = Vec::new();

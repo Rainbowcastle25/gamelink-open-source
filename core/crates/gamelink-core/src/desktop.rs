@@ -54,10 +54,6 @@ fn executable(p: &str) -> Result<(), String> {
 const BRIDGE: &str = "this invitation requires the Android Console Bridge; use a standard game invitation with the desktop app";
 pub fn dispatch(method: &str, v: Value) -> Result<Value, String> {
     match method {
-        "desktop.executable" => {
-            executable(text(&v, "path"))?;
-            Ok(Value::Null)
-        }
         "desktop.settings_view" => {
             let mut out = v["settings"].clone();
             out["checkForUpdates"] = json!(out["checkForUpdates"] == true);
@@ -394,7 +390,7 @@ mod policy_tests {
 
     #[test]
     fn executable_validation_messages() {
-        let call = |p: &str| dispatch("desktop.executable", json!({"path":p}));
+        let call = executable;
         assert_eq!(
             call("relative/game").unwrap_err(),
             "use a full path to the game's executable"
@@ -414,7 +410,7 @@ mod policy_tests {
             "that file does not exist"
         );
         let file = exe_file();
-        assert_eq!(call(file.path().to_str().unwrap()).unwrap(), Value::Null);
+        call(file.path().to_str().unwrap()).unwrap();
         assert_eq!(
             dispatch("desktop.nope", json!({})).unwrap_err(),
             "unknown desktop policy method"

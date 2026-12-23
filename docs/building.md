@@ -180,10 +180,12 @@ and battery/thermal effects remain hardware checks, not build checks.
   exports the Android JNI entrypoint (Android loads it as `gamelink_ffi`) and a
   C ABI for Go: `gamelink_call(method, input) -> GamelinkBuffer` (JSON in, a
   `{"ok": ...}` or `{"error": {"code", "message"}}` envelope out) and
-  `gamelink_buffer_free`. Inputs are limited to 32 KiB and method names to 64
-  bytes. Error messages never echo the input.
-- `shim/rustcore`: the Go cgo binding (`rustcore.Call`). The migrated Go
-  invite, identity, config and security packages call it, alongside `mobile.CoreABIVersion` (Android diagnostics).
+  `gamelink_buffer_free`. It holds only the
+  [methods Go calls](core-boundary.md#c-abi-and-bounds). Error messages never
+  echo the input.
+- `shim/rustcore`: the Go cgo binding (`rustcore.Call`). The Go invite, games,
+  security, Bedrock and console bridge packages call it, alongside
+  `mobile.CoreABIVersion` (Android diagnostics).
 
 Build the static library before building or testing anything that links
 `shim/rustcore`:

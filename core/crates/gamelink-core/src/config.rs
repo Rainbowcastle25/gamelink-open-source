@@ -794,11 +794,6 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()))
         }
-        "config.bridge" => {
-            bridge(&input["bridge"])?;
-            Ok(Value::Null)
-        }
-        "config.default_settings" => Ok(default_client()["settings"].clone()),
         "config.client_open" => read(&path, true),
         "config.agent_load" => read(&path, false),
         "config.agent_decode" => {
@@ -849,10 +844,6 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                 return Err(format!("keys for {id:?} have no pinned relay region"));
             }
             Ok(json!({"keys":v,"missing":false}))
-        }
-        "config.save" => {
-            save(&path, &input["config"])?;
-            Ok(Value::Null)
         }
         "config.client_mutate" => {
             let mut cfg = input["config"].clone();
@@ -1832,7 +1823,7 @@ mod behaviour {
     // TestConsoleBridgePortRange
     #[test]
     fn console_bridge_validation() {
-        let ok = |b: Value| dispatch("config.bridge", json!({"bridge": b}));
+        let ok = |b: Value| super::bridge(&b);
         let bridge = |first: u64, last: u64| json!({"serverIp":"127.0.0.1","bindIp":"127.0.0.1","mediaPortFirst":first,"mediaPortLast":last});
         assert!(ok(bridge(1000, 1255)).is_ok());
         assert!(ok(bridge(1000, 1256)).is_err(), "257 ports accepted");
@@ -1856,7 +1847,7 @@ mod behaviour {
         assert_eq!(a.as_str().unwrap().len(), 12);
         assert!(a.as_str().unwrap().bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
-        let s = dispatch("config.default_settings", json!({})).unwrap();
+        let s = &default_client()["settings"];
         assert_eq!(s["autoReconnect"], true);
         assert_eq!(s["demoMode"], false);
         assert_eq!(s["checkOnStartup"], true);
@@ -2750,7 +2741,7 @@ mod behaviour {
     fn save_writes_the_exact_document() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub").join("out.json");
-        dispatch("config.save", json!({"path":path,"config":{"a":1}})).unwrap();
+        save(path.to_str().unwrap(), &json!({"a":1})).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
             json!({"a":1})

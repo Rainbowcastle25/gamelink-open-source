@@ -235,7 +235,7 @@
       "text": "\u0000"
     },
     "value": null,
-    "error": "\"\\x00\" is not a valid identifier (use 1-32 lowercase letters, digits or dashes)"
+    "error": "\"\\0\" is not a valid identifier (use 1-32 lowercase letters, digits or dashes)"
   },
   {
     "method": "security.slug",
@@ -243,7 +243,7 @@
       "text": ""
     },
     "value": null,
-    "error": "\"\\u0085\" is not a valid identifier (use 1-32 lowercase letters, digits or dashes)"
+    "error": "\"\\u{85}\" is not a valid identifier (use 1-32 lowercase letters, digits or dashes)"
   },
   {
     "method": "security.slug",
@@ -251,7 +251,7 @@
       "text": "­"
     },
     "value": null,
-    "error": "\"\\u00ad\" is not a valid identifier (use 1-32 lowercase letters, digits or dashes)"
+    "error": "\"\\u{ad}\" is not a valid identifier (use 1-32 lowercase letters, digits or dashes)"
   },
   {
     "method": "security.slug",
@@ -259,7 +259,7 @@
       "text": "\u2028"
     },
     "value": null,
-    "error": "\"\\u2028\" is not a valid identifier (use 1-32 lowercase letters, digits or dashes)"
+    "error": "\"\\u{2028}\" is not a valid identifier (use 1-32 lowercase letters, digits or dashes)"
   },
   {
     "method": "security.slug",
@@ -2018,30 +2018,16 @@
     "input": {
       "text": "glink1.eyJ2IjoxLCJuYW1lIjoiU3ludGhldGljIGZpeHR1cmUiLCJnYW1lIjoibWluZWNyYWZ0LWphdmEiLCJwcm90byI6InRjcCIsInBvcnQiOjI1NTY1LCJhZGRyIjoidGNwR0Z3V0NET3pmODN3LV9DR3FWUm5ZNi03U013R1NWS2s3ZkV5QVRDd2pvUXlKdThRbUZyV0NBM28wTnpJLUwtT2ZoQXE1ZFc4VlJfNmd3VE1iSGRaaF8yc1Fod1F2THBJR0Z4V0NEcHNwTHVFdXdwa2Z0NWZ3VXVNMEE4dTZocVVhVFI1MDc5SmZDTnEwZkt6V0Z5Z2FGaFRvR2hZV2h3WkdWeWNDNWxlR0Z0Y0d4bExtTnZiUSJ9fQ"
     },
-    "value": {
-      "v": 1,
-      "name": "Synthetic fixture",
-      "game": "minecraft-java",
-      "proto": "tcp",
-      "port": 25565,
-      "addr": "tcpGFwWCDOzf83w-_CGqVRnY6-7SMwGSVKk7fEyATCwjoQyJu8QmFrWCA3o0NzI-L-OfhAq5dW8VR_6gwTMbHdZh_2sQhwQvLpIGFxWCDpspLuEuwpkft5fwUuM0A8u6hqUaTR5079JfCNq0fKzWFygaFhToGhYWhwZGVycC5leGFtcGxlLmNvbQ"
-    },
-    "error": ""
+    "value": null,
+    "error": "invitation has unexpected trailing data"
   },
   {
     "method": "invite.decode",
     "input": {
       "text": "glink1.eyJ2IjoxLCJuYW1lIjoiU3ludGhldGljIGZpeHR1cmUiLCJnYW1lIjoibWluZWNyYWZ0LWphdmEiLCJwcm90byI6InRjcCIsInBvcnQiOjI1NTY1LCJhZGRyIjoidGNwR0Z3V0NET3pmODN3LV9DR3FWUm5ZNi03U013R1NWS2s3ZkV5QVRDd2pvUXlKdThRbUZyV0NBM28wTnpJLUwtT2ZoQXE1ZFc4VlJfNmd3VE1iSGRaaF8yc1Fod1F2THBJR0Z4V0NEcHNwTHVFdXdwa2Z0NWZ3VXVNMEE4dTZocVVhVFI1MDc5SmZDTnEwZkt6V0Z5Z2FGaFRvR2hZV2h3WkdWeWNDNWxlR0Z0Y0d4bExtTnZiUSJ9XQ"
     },
-    "value": {
-      "v": 1,
-      "name": "Synthetic fixture",
-      "game": "minecraft-java",
-      "proto": "tcp",
-      "port": 25565,
-      "addr": "tcpGFwWCDOzf83w-_CGqVRnY6-7SMwGSVKk7fEyATCwjoQyJu8QmFrWCA3o0NzI-L-OfhAq5dW8VR_6gwTMbHdZh_2sQhwQvLpIGFxWCDpspLuEuwpkft5fwUuM0A8u6hqUaTR5079JfCNq0fKzWFygaFhToGhYWhwZGVycC5leGFtcGxlLmNvbQ"
-    },
-    "error": ""
+    "value": null,
+    "error": "invitation has unexpected trailing data"
   },
   {
     "method": "invite.decode",

@@ -5,34 +5,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 pub struct State {
-    #[serde(default)]
     states: BTreeMap<String, GameState>,
-    #[serde(default)]
     active: BTreeMap<String, Active>,
-    #[serde(default)]
     pending: BTreeMap<String, Active>,
-    #[serde(default)]
     retry_at: BTreeMap<String, i64>,
-    #[serde(default)]
     generation: u64,
-    #[serde(default)]
     published: BTreeMap<String, GameState>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug)]
 struct Active {
     generation: u64,
     fingerprint: String,
     // None means the running allowlist is unconfirmed and must be replaced
     // unless the in-flight Allow effect completes successfully.
-    #[serde(default)]
     approved: Option<BTreeMap<String, usize>>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameState {
     id: String,
@@ -42,7 +34,7 @@ pub struct GameState {
     dest: String,
     approved: usize,
     state: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     detail: String,
 }
 
@@ -87,7 +79,6 @@ struct Device {
     public_key: String,
 }
 
-// Field order and omission match config.ConsoleBridge's Go JSON encoding.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bridge {
@@ -145,12 +136,7 @@ pub enum Event {
     Shutdown,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Serialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Debug, PartialEq)]
 pub enum Effect {
     Stop {
         id: String,
@@ -183,7 +169,7 @@ impl Effect {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub struct Reduction {
     pub state: State,
     pub effects: Vec<Effect>,
@@ -256,19 +242,6 @@ impl State {
         }
         Ok(change.effects)
     }
-}
-
-#[derive(Deserialize)]
-struct Input {
-    #[serde(default)]
-    state: State,
-    event: Event,
-}
-
-pub fn reduce_json(input: &str) -> Result<String, String> {
-    let input: Input = serde_json::from_str(input).map_err(|_| "invalid supervisor input")?;
-    let result = reduce(input.state, input.event)?;
-    serde_json::to_string(&result).map_err(|_| "cannot encode supervisor result".into())
 }
 
 fn log(effects: &mut Vec<Effect>, message: String) {
@@ -361,7 +334,7 @@ pub fn reduce(mut state: State, event: Event) -> Result<Reduction, String> {
                         // only matters when there are no approved devices.
                         fingerprint: format!(
                             "{}|{}",
-                            fingerprint(g, observed.key_mtime_ns, "")?,
+                            fingerprint(g, observed.key_mtime_ns)?,
                             observed.key_identity
                         ),
                         approved: None,
@@ -585,11 +558,11 @@ fn set_running_state(st: &mut GameState) {
     }
 }
 
-fn fingerprint(game: &Game, key_mtime_ns: i64, keys: &str) -> Result<String, String> {
+fn fingerprint(game: &Game, key_mtime_ns: i64) -> Result<String, String> {
     let bridge = serde_json::to_string(&game.console_bridge).map_err(|_| "cannot encode bridge")?;
     let mut material = format!(
-        "{}|{}|{}|{}|{}|{}",
-        game.protocol, game.tunnel_port, game.dest, key_mtime_ns, keys, bridge
+        "{}|{}|{}|{}|{}",
+        game.protocol, game.tunnel_port, game.dest, key_mtime_ns, bridge
     );
     if !game.game_type.is_empty() {
         material.push_str("|type=");
@@ -653,21 +626,32 @@ mod tests {
     }
 
     #[test]
-    fn original_go_fingerprint_fixtures() {
-        let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../../fixtures/supervisor-fingerprints.json"
-        ))
-        .unwrap();
-        for fixture in fixtures {
-            let g: Game = serde_json::from_value(fixture["game"].clone()).unwrap();
-            let mut keys: Vec<_> = g.devices.iter().map(|d| d.public_key.as_str()).collect();
-            keys.sort_unstable();
-            assert_eq!(
-                fingerprint(&g, fixture["keyMtimeNs"].as_i64().unwrap(), &keys.join(",")).unwrap(),
-                fixture["fingerprint"].as_str().unwrap(),
-                "{}",
-                fixture["name"]
-            );
+    fn only_tunnel_changes_alter_the_fingerprint() {
+        let print = |g: &serde_json::Value| {
+            fingerprint(&serde_json::from_value(g.clone()).unwrap(), 1).unwrap()
+        };
+        let mut base = game();
+        base["consoleBridge"] = json!({"serverIp":"192.0.2.1","bindIp":"192.0.2.2","mediaPortFirst":1,"mediaPortLast":2});
+        for (field, value) in [("/name", json!("Renamed")), ("/devices", json!([]))] {
+            let mut g = base.clone();
+            *g.pointer_mut(field).unwrap() = value;
+            assert_eq!(print(&g), print(&base), "{field}");
+        }
+        base["consoleBridge"]["discoveryPort"] = json!(7551);
+        for (field, value) in [
+            ("/protocol", json!("udp")),
+            ("/tunnelPort", json!(1)),
+            ("/dest", json!("127.0.0.1:1")),
+            ("/consoleBridge", json!(null)),
+            ("/consoleBridge/serverIp", json!("192.0.2.3")),
+            ("/consoleBridge/bindIp", json!("192.0.2.3")),
+            ("/consoleBridge/discoveryPort", json!(7552)),
+            ("/consoleBridge/mediaPortFirst", json!(2)),
+            ("/consoleBridge/mediaPortLast", json!(3)),
+        ] {
+            let mut g = base.clone();
+            *g.pointer_mut(field).unwrap() = value;
+            assert_ne!(print(&g), print(&base), "{field}");
         }
     }
 
@@ -1150,29 +1134,6 @@ mod tests {
             out.effects[2],
             Effect::Start { generation: 2, .. }
         ));
-    }
-
-    #[test]
-    fn reduce_json_round_trips_state_and_rejects_bad_input() {
-        let input =
-            json!({"event":{"type":"observe","nowNs":0,"games":[{"game":game(),"keyMtimeNs":0}]}});
-        let out: serde_json::Value =
-            serde_json::from_str(&reduce_json(&input.to_string()).unwrap()).unwrap();
-        assert_eq!(out["effects"][0]["type"], "start");
-        assert_eq!(out["effects"][0]["generation"], 1);
-        // The returned state feeds the next call, as the original hosts did.
-        let next = json!({"state":out["state"],"event":{"type":"start_completed","id":"x","generation":1,"nowNs":0}});
-        let out: serde_json::Value =
-            serde_json::from_str(&reduce_json(&next.to_string()).unwrap()).unwrap();
-        assert_eq!(out["games"][0]["state"], "serving");
-        assert_eq!(
-            reduce_json("not json").unwrap_err(),
-            "invalid supervisor input"
-        );
-        assert_eq!(
-            reduce_json(r#"{"event":{"type":"nope"}}"#).unwrap_err(),
-            "invalid supervisor input"
-        );
     }
 
     #[test]

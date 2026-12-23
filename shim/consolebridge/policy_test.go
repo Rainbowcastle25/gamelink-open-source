@@ -60,12 +60,21 @@ func TestRustControlLimitsAndMalformedFields(t *testing.T) {
 	if err := WriteControl(&out, ControlMessage{Version: 1, Type: "offer", Session: 1, Data: strings.Repeat("\x00", 30000)}); err == nil || out.Len() != 0 {
 		t.Fatal("oversized escaped frame wrote data")
 	}
-	raw := append([]byte(`{"version":1,"type":"hello","data":"`), 0xe2, 0x82)
-	raw = append(raw, []byte(`"}`)...)
-	wire := append(binary.BigEndian.AppendUint32(nil, uint32(len(raw))), raw...)
-	got, err := ReadControl(bytes.NewReader(wire))
+	// WriteControl sends only valid UTF-8, whatever the console put in its signal.
+	out.Reset()
+	if err := WriteControl(&out, ControlMessage{Version: 1, Type: "hello", Data: "\xe2\x82"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadControl(&out)
 	if err != nil || got.Data != "\ufffd\ufffd" {
-		t.Fatalf("invalid UTF-8 decode parity: %#v %v", got, err)
+		t.Fatalf("invalid UTF-8 signal: %#v %v", got, err)
+	}
+	for _, data := range []string{"\xe2\x82", `\ud800`} {
+		raw := `{"version":1,"type":"hello","data":"` + data + `"}`
+		wire := append(binary.BigEndian.AppendUint32(nil, uint32(len(raw))), raw...)
+		if _, err := ReadControl(bytes.NewReader(wire)); err == nil {
+			t.Fatal("accepted text that is not valid Unicode")
+		}
 	}
 }
 

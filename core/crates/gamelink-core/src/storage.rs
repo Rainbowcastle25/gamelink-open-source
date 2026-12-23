@@ -166,24 +166,6 @@ mod windows_dpapi {
 pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
     let path = Path::new(input["path"].as_str().unwrap_or(""));
     match method {
-        "storage.ensure_dir" => {
-            ensure_dir(path)?;
-            Ok(Value::Null)
-        }
-        "storage.write" => {
-            let data = STANDARD
-                .decode(input["data"].as_str().unwrap_or(""))
-                .map_err(|_| "invalid file data")?;
-            write_atomic(path, &data)?;
-            Ok(Value::Null)
-        }
-        "storage.read" => match read_bounded(path) {
-            Ok(data) => Ok(json!({"data": STANDARD.encode(data), "missing":false})),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({"missing":true})),
-            Err(e) => Err(e.to_string()),
-        },
-        "storage.seal" => Ok(json!(seal(input["value"].as_str().unwrap_or(""))?)),
-        "storage.unseal" => Ok(json!(unseal(input["value"].as_str().unwrap_or(""))?)),
         "storage.identity_load" => {
             let data = match read_bounded(path) {
                 Ok(data) => data,
@@ -392,60 +374,6 @@ mod tests {
         assert_eq!(
             unseal(&format!("gls1:{}", b64(&[0xff, 0xfe]))).unwrap_err(),
             "protected data is corrupt"
-        );
-    }
-
-    #[test]
-    fn dispatch_ensure_dir_write_and_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("x").join("y");
-        assert_eq!(
-            call("storage.ensure_dir", json!({"path": sub})).unwrap(),
-            Value::Null
-        );
-        assert!(sub.is_dir());
-
-        let file = sub.join("data.bin");
-        assert_eq!(
-            call("storage.read", json!({"path": file})).unwrap(),
-            json!({"missing": true})
-        );
-        call(
-            "storage.write",
-            json!({"path": file, "data": b64(b"\x00\x01hello")}),
-        )
-        .unwrap();
-        assert_eq!(
-            call("storage.read", json!({"path": file})).unwrap(),
-            json!({"data": b64(b"\x00\x01hello"), "missing": false})
-        );
-        assert_eq!(
-            call("storage.write", json!({"path": file, "data": "!!!"})).unwrap_err(),
-            "invalid file data"
-        );
-        // Missing data decodes as empty and truncates, as Go's nil slice did.
-        call("storage.write", json!({"path": file})).unwrap();
-        assert_eq!(fs::read(&file).unwrap(), b"");
-        // A directory cannot be read as a file: not NotFound, so it is an error.
-        assert!(call("storage.read", json!({"path": sub})).is_err());
-        assert_eq!(
-            call("storage.nope", json!({})).unwrap_err(),
-            "unknown storage method"
-        );
-    }
-
-    #[test]
-    fn dispatch_seal_and_unseal() {
-        let sealed = call("storage.seal", json!({"value": "tcSECRET"})).unwrap();
-        let sealed = sealed.as_str().unwrap();
-        assert!(sealed.starts_with("gls1:"));
-        assert_eq!(
-            call("storage.unseal", json!({"value": sealed})).unwrap(),
-            json!("tcSECRET")
-        );
-        assert_eq!(
-            call("storage.unseal", json!({"value": "plain"})).unwrap_err(),
-            "unrecognised secret format"
         );
     }
 
