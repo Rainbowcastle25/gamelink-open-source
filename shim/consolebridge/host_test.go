@@ -77,6 +77,126 @@ func TestHostDisconnectsPeerWhenUpstreamNetworkIDChanges(t *testing.T) {
 	}
 }
 
+// testHost is a host whose Bedrock server is the returned loopback socket.
+func testHost(t *testing.T) (*Host, *net.UDPConn) {
+	t.Helper()
+	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { upstream.Close() })
+	ip := netip.MustParseAddr("127.0.0.1")
+	h, err := NewHost(HostConfig{ServerIP: ip, BindIP: ip,
+		DiscoveryPort: uint16(upstream.LocalAddr().(*net.UDPAddr).Port), MediaPortFirst: 19132, MediaPortLast: 19132})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { h.Close() })
+	return h, upstream
+}
+
+// connectPhone completes the control handshake from a tunnel address. The
+// channel closes when the host has finished with the connection.
+func connectPhone(t *testing.T, h *Host, tunnelIP string) (net.Conn, <-chan struct{}) {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { b.Close() })
+	done := make(chan struct{})
+	go func() {
+		h.HandleTCP(remoteConn{a, &net.TCPAddr{IP: net.ParseIP(tunnelIP), Port: 12}})
+		close(done)
+	}()
+	b.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := WriteControl(b, ControlMessage{Version: 1, Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := ReadControl(b); err != nil || m.Type != "hello" {
+		t.Fatalf("no hello from the host: %+v %v", m, err)
+	}
+	return b, done
+}
+
+// answerAs waits for the host's next request and answers it with data.
+func answerAs(t *testing.T, upstream *net.UDPConn, data []byte) {
+	t.Helper()
+	buf := make([]byte, 4096)
+	upstream.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, peer, err := upstream.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream.WriteToUDP(discovery.Marshal(&discovery.ResponsePacket{ApplicationData: data}, 42), peer)
+}
+
+func advertisement(t *testing.T) []byte {
+	t.Helper()
+	data, err := (&discovery.ServerData{Nonce: "test", AcceptsOnlineAuth: true}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// A phone that lost its path comes back while the host still holds its old
+// connection. The newer one replaces it.
+//
+// Another device cannot use this to push a phone off. The host knows a phone
+// only by the source address of its tunnel connection. That address is derived
+// from the device's public key, WireGuard drops packets from any other source,
+// and GameServer.authorize has already checked it against the approved devices.
+// The hello message names no device, so there is nothing in it to forge.
+func TestReturningPhoneReplacesItsOldConnection(t *testing.T) {
+	h, upstream := testHost(t)
+	old, oldDone := connectPhone(t, h, "fd00::123")
+	other, otherDone := connectPhone(t, h, "fd00::456")
+	for range 2 {
+		answerAs(t, upstream, advertisement(t))
+	}
+	for _, c := range []net.Conn{old, other} {
+		if m, err := ReadControl(c); err != nil || m.Type != "advertisement" {
+			t.Fatalf("advertisement: %+v %v", m, err)
+		}
+	}
+	if err := WriteControl(old, ControlMessage{Version: 1, Type: "offer", Session: 7, PeerIP: "10.0.0.2", Data: "v=0\r\n"}); err != nil {
+		t.Fatal(err)
+	}
+	sessions := func() int { h.mu.Lock(); defer h.mu.Unlock(); return h.sessions }
+	waitUntil(t, "the first session", func() bool { return sessions() == 1 })
+
+	// The replacement also works at the limit of eight phones.
+	for i := range 6 {
+		connectPhone(t, h, fmt.Sprintf("fd00::%d", i+1))
+	}
+	_, newDone := connectPhone(t, h, "fd00::123")
+	select {
+	case <-oldDone:
+	case <-time.After(time.Second):
+		t.Fatal("the old connection is still open")
+	}
+	waitUntil(t, "the old session to end", func() bool { return sessions() == 0 })
+	select {
+	case <-newDone:
+		t.Fatal("closing the old connection ended the new one")
+	case <-otherDone:
+		t.Fatal("a returning phone ended another phone's connection")
+	default:
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.peers) != 8 || h.peers[netip.MustParseAddr("fd00::123")] == nil {
+		t.Fatalf("host kept %d phones, want 8", len(h.peers))
+	}
+}
+
+func waitUntil(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
 func TestHostDiscoveryAndSignaling(t *testing.T) {
 	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

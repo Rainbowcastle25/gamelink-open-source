@@ -176,13 +176,19 @@ func (h *Host) HandleTCP(c net.Conn) {
 	}
 	p := &hostPeer{h: h, ip: ip, tcp: c, disc: disc, id: id, sessions: make(map[uint64]*hostSession), done: make(chan struct{})}
 	h.mu.Lock()
-	if h.closed || len(h.peers) >= 8 || h.peers[ip] != nil {
+	// The tunnel ties this address to the device's key, so an existing peer is
+	// the same phone, back before the host noticed that it had gone.
+	old := h.peers[ip]
+	if h.closed || (old == nil && len(h.peers) >= 8) {
 		h.mu.Unlock()
 		disc.Close()
 		return
 	}
 	h.peers[ip] = p
 	h.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
 	defer func() { p.close(); p.wg.Wait() }()
 	if p.send(ControlMessage{Version: 1, Type: "hello", Data: "console-v1"}) != nil {
 		return
