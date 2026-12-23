@@ -332,10 +332,15 @@ def require_one_passed_test(output, name=VERIFIER_TEST):
 
 
 def run_ignored_test(name, package, *options, env):
-    result = run("cargo", "test", "--manifest-path", "core/Cargo.toml", "--locked", "-p", package,
-                 *options, name, "--", "--ignored", "--exact",
-                 env=env, stdout=subprocess.PIPE, text=True)
+    result = subprocess.run(
+        ("cargo", "test", "--manifest-path", "core/Cargo.toml", "--locked", "-p", package,
+         *options, name, "--", "--ignored", "--exact"),
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True,
+    )
+    # Print before checking the exit code, so a failure shows its assertion.
     sys.stdout.write(result.stdout)
+    sys.stdout.flush()
+    result.check_returncode()
     require_one_passed_test(result.stdout, name)
 
 
