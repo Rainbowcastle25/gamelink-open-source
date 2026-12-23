@@ -208,6 +208,11 @@ address (normally `127.0.0.1:25565`). Each saved server keeps the same local
 port between sessions. If that port is busy, GameLink shows the temporary
 address for this connection and keeps the stable port for the next join. ✅
 
+For Minecraft Java, **Check** asks the server for its status, as the game's own
+server list does. The card shows **Online** when it answers. A server with
+`enable-status=false` never answers, so its card shows **Agent online, game
+status unknown** although players can join.
+
 For Factorio, **Check** sends a UDP ping through the tunnel using your approved
 device. The card shows **Online** when Factorio replies and **Agent online,
 game status unknown** when the agent answers but the ping is inconclusive.
@@ -249,9 +254,9 @@ using Minecraft's whitelist.
 gl devices revoke --game our-minecraft --key nodekey:<the key>
 ```
 
-A running agent applies it within a few seconds: that game's listener restarts,
-the revoked device's open sessions end, and it can no longer connect. Other
-approved devices reconnect automatically after the brief restart. ✅
+A running agent applies it within a few seconds: the revoked device's open
+sessions end and it can no longer connect. Other approved devices stay in the
+game. ✅
 
 If the invitation leaked, issue a replacement:
 

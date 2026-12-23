@@ -133,3 +133,139 @@ func TestServerRejectsNewHandlersWhileDraining(t *testing.T) {
 		t.Fatal("new UDP flow accepted during shutdown drain")
 	}
 }
+
+// While a device is being revoked, no handshake may be answered: the host
+// cannot tell whose it is. Everyone else's must work afterwards.
+func TestNewConnectionsWaitForARevocation(t *testing.T) {
+	for _, outcome := range []string{"revoked", "failed", "server closed"} {
+		t.Run(outcome, func(t *testing.T) {
+			g := &GameServer{opts: ServerOptions{Protocol: games.TCP, TunnelPort: 25565},
+				stopping: make(chan struct{}), revoking: make(chan struct{})}
+			if g.onTCP(1) != nil {
+				t.Fatal("served another port")
+			}
+			// The revoked device may open many. They must not use up a limit
+			// that then refuses somebody else.
+			const waiting = 500
+			answers := make(chan bool, waiting)
+			for range waiting {
+				go func() { answers <- g.onTCP(25565) != nil }()
+			}
+			select {
+			case accepted := <-answers:
+				t.Fatalf("a handshake did not wait for the revocation: accepted = %v", accepted)
+			case <-time.After(100 * time.Millisecond):
+			}
+			if outcome == "server closed" {
+				close(g.stopping)
+			} else {
+				g.allowMu.Lock()
+				done := g.revoking
+				g.revoking, g.revokeFailed = nil, outcome == "failed"
+				g.allowMu.Unlock()
+				close(done)
+			}
+			for range waiting {
+				select {
+				case accepted := <-answers:
+					if accepted != (outcome == "revoked") {
+						t.Fatalf("accepted = %v", accepted)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("a waiting connection was not released")
+				}
+			}
+		})
+	}
+}
+
+// After a failed revocation the server refuses everyone until it is replaced. A
+// second revocation that was queued behind it must not open it again.
+func TestFailedRevocationIsFinal(t *testing.T) {
+	alice, bob := key.NewNode().Public(), key.NewNode().Public()
+	g := &GameServer{opts: ServerOptions{Protocol: games.TCP, TunnelPort: 25565},
+		allowed:  map[netip.Addr]key.NodePublic{PeerAddr(alice): alice, PeerAddr(bob): bob},
+		stopping: make(chan struct{}), revokeFailed: true}
+	if err := g.Revoke([]key.NodePublic{bob}); err == nil {
+		t.Fatal("a server that must be replaced accepted another revocation")
+	}
+	if g.onTCP(25565) != nil {
+		t.Fatal("answered a handshake after a failed revocation")
+	}
+}
+
+// revokedOnCall is a connection whose device is revoked at the nth look at its
+// address, which places the revocation between two steps of the handler.
+type revokedOnCall struct {
+	net.Conn
+	peer   net.Addr
+	calls  int
+	at     int
+	revoke func()
+}
+
+func (c *revokedOnCall) RemoteAddr() net.Addr {
+	if c.calls++; c.calls == c.at {
+		c.revoke()
+	}
+	return c.peer
+}
+
+// The access check and the registration that lets Revoke end a session are
+// separate steps, so registration has to check again.
+func TestRevocationBetweenTheStepsOfAdmission(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.WriteString(c, "game")
+		}
+	}()
+	device := key.NewNode().Public()
+	peer := &net.TCPAddr{IP: net.IP(PeerAddr(device).AsSlice()), Port: 12345}
+	for name, at := range map[string]int{"never": 0, "after authorization": 2, "before the dial": 3, "after the dial": 4} {
+		t.Run(name, func(t *testing.T) {
+			g := &GameServer{
+				opts: ServerOptions{Protocol: games.TCP, TunnelPort: 25565,
+					Dest: ln.Addr().(*net.TCPAddr).AddrPort(), MaxSessions: 1, DialTimeout: time.Second},
+				allowed: map[netip.Addr]key.NodePublic{PeerAddr(device): device},
+				conns:   newConnSet(), stopping: make(chan struct{}), logf: func(string, string) {},
+			}
+			server, client := net.Pipe()
+			defer client.Close()
+			c := &revokedOnCall{Conn: server, peer: peer, at: at, revoke: func() {
+				g.allowMu.Lock()
+				g.allowed = map[netip.Addr]key.NodePublic{}
+				g.allowMu.Unlock()
+			}}
+			done := make(chan struct{})
+			go func() { defer close(done); g.onTCP(25565)(c) }()
+			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+			n, err := io.ReadFull(client, make([]byte, 4))
+			if at == 0 {
+				if err != nil {
+					t.Fatalf("an approved device was not served: %v", err)
+				}
+				client.Close()
+				g.conns.closeAll()
+			} else if n != 0 || err != io.EOF {
+				t.Fatalf("a revoked device was served: %d bytes, %v", n, err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the handler kept the revoked device's session")
+			}
+			if c.calls < at {
+				t.Fatalf("the handler looked %d times, so step %d was not tested", c.calls, at)
+			}
+		})
+	}
+}

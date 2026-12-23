@@ -22,6 +22,7 @@ type hostedGame struct {
 type hostedResource struct {
 	server *transport.GameServer
 	peers  *transport.PeerActivity
+	stopping
 }
 
 type hostSnapshot struct {
@@ -78,15 +79,48 @@ func startHost(id resourceID, game hostedGame, keys gamehost.Keys, approved []st
 	if err != nil {
 		return err
 	}
-	owner.hosts[id] = hostedResource{server: server, peers: activity}
+	owner.hosts[id] = &hostedResource{server: server, peers: activity}
 	return nil
 }
 
-func stopHost(id resourceID) (any, error) {
-	if host, ok := owner.hosts[id]; ok {
-		host.server.Close()
-		delete(owner.hosts, id)
-		return hostSnapshot{Connected: host.peers.Snapshot()}, nil
+// revokeHosted ends the access of some devices without disturbing the others.
+// After an error the caller must stop the game.
+func revokeHosted(id resourceID, revoked []string) error {
+	keys, err := gamehost.ParseApproved(revoked)
+	if err != nil {
+		return err
 	}
-	return nil, nil
+	owner.Lock()
+	host := owner.hosts[id]
+	if !owner.initialized || host == nil || host.closed != nil {
+		owner.Unlock()
+		return errors.New("host resource is unavailable")
+	}
+	owner.Unlock()
+	return host.server.Revoke(keys)
+}
+
+// stopHost returns once every session of the game has ended. Revocation relies
+// on that, and on startHost refusing a replacement until then.
+func stopHost(id resourceID) (any, error) {
+	owner.Lock()
+	if !owner.initialized {
+		owner.Unlock()
+		return nil, errNotInitialized
+	}
+	host := owner.hosts[id]
+	if host == nil {
+		owner.Unlock()
+		return nil, nil
+	}
+	finish := host.begin(host.server.Close)
+	owner.Unlock()
+
+	finish()
+	owner.Lock()
+	defer owner.Unlock()
+	if owner.hosts[id] == host {
+		delete(owner.hosts, id)
+	}
+	return hostSnapshot{Connected: host.peers.Snapshot()}, nil
 }

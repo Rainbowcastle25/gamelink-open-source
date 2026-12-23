@@ -171,16 +171,22 @@ func (r *Runtime) runSession(parent context.Context, inv invite.Invite, priv key
 		_ = cl.Close()
 		return false, context.Canceled
 	}
+	connected := false
 	defer func() {
 		dialCancel()
 		r.clear(clientResources{client: cl})
-		_ = cl.Close()
+		if connected {
+			transport.CloseClient(cl)
+		} else {
+			_ = cl.Close()
+		}
 	}()
 	r.setStage("tailcat_tcp")
 	control, err := cl.DialTCPPort(dialCtx, inv.Port)
 	if err != nil {
 		return false, err
 	}
+	connected = true
 	if !r.install(clientResources{control: control}) {
 		_ = control.Close()
 		return false, context.Canceled
@@ -378,7 +384,9 @@ func (r *Runtime) Stop() {
 		if media != nil {
 			_ = media.Close()
 		}
-		if client != nil {
+		if client != nil && control != nil {
+			transport.CloseClient(client) // tell the host the phone is leaving
+		} else if client != nil {
 			_ = client.Close()
 		}
 	})

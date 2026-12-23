@@ -274,7 +274,7 @@ impl Hosting {
         loop {
             if !change.has_grants() {
                 self.stop_generations(&change.effects)?;
-                self.state = change.state;
+                self.state.adopt(change.state, &change.effects);
                 break;
             }
             let Some(lock) = config::try_lock_mutations(&self.dir)? else {
@@ -351,7 +351,7 @@ impl Hosting {
                         error,
                     }
                 }
-                Effect::Stop { .. } | Effect::Log { .. } => continue,
+                Effect::Stop { .. } | Effect::Revoke { .. } | Effect::Log { .. } => continue,
             };
             followups.extend(self.state.complete_grant(completed)?);
         }
@@ -361,14 +361,31 @@ impl Hosting {
     fn stop_generations(&mut self, effects: &[Effect]) -> Result<bool> {
         let mut stopped = false;
         for effect in effects {
-            if let Effect::Stop { id, generation } = effect {
-                let peers =
-                    bridge::call(json!({"method":"host_stop","id":id,"generation":generation}))?;
-                self.record_connections(id, &peers["connected"]);
-                self.running_identities.remove(id);
-                self.state.record_stop(id, *generation);
-                stopped = true;
-            }
+            let (id, generation) = match effect {
+                Effect::Stop { id, generation } => (id, generation),
+                Effect::Revoke {
+                    id,
+                    generation,
+                    revoked,
+                } => {
+                    let request = json!({"method":"host_revoke","id":id,"generation":generation,"approved":revoked});
+                    if bridge::call(request).is_ok() {
+                        self.state.record_revoke(id, *generation, revoked);
+                        stopped = true;
+                        continue;
+                    }
+                    // Could not end one device's access alone: stop the game.
+                    // It restarts with the remaining devices.
+                    (id, generation)
+                }
+                _ => continue,
+            };
+            let peers =
+                bridge::call(json!({"method":"host_stop","id":id,"generation":generation}))?;
+            self.record_connections(id, &peers["connected"]);
+            self.running_identities.remove(id);
+            self.state.record_stop(id, *generation);
+            stopped = true;
         }
         Ok(stopped)
     }
@@ -1119,6 +1136,62 @@ mod tests {
         let scans = count("lan_scan");
         assert_eq!(snapshot(&mut hosting)["enabled"], false);
         assert_eq!(count("lan_scan"), scans, "nothing shared and Host closed");
+    }
+
+    #[test]
+    fn revoking_one_device_keeps_the_game_running_and_falls_back_to_a_restart() {
+        for fails in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut hosting = Hosting::new(dir.path().join("hosting"));
+            let requests = Rc::new(RefCell::new(Vec::new()));
+            let calls = requests.clone();
+            let _fake = bridge::fake::install(move |request| {
+                let method = text(request, "method");
+                if matches!(method, "host_start" | "host_stop" | "host_revoke") {
+                    calls.borrow_mut().push(request.clone());
+                }
+                Ok(match method {
+                    "host_generate" => {
+                        let secret = config::dispatch("config.new_id", Value::Null)?;
+                        json!({"privateKey":secret,"presharedKey":secret})
+                    }
+                    "host_revoke" if fails => return Err("sessions did not end".into()),
+                    _ => Value::Null,
+                })
+            });
+            let game = hosting.command(
+                &json!({"method":"createHostedGame","game":"minecraft-java","name":"Game","port":25565}),
+                Some(&json!({"RegionID":1,"Nodes":[{}]})),
+            ).unwrap();
+            let id = text(&game, "id");
+            let (alice, bob) = (generated_public_key(), generated_public_key());
+            for key in [&alice, &bob] {
+                let approve = json!({"method":"approveHostedDevice","id":id,"publicKey":key,"label":"Friend"});
+                hosting.command(&approve, None).unwrap();
+            }
+            requests.borrow_mut().clear();
+            let revoke = json!({"method":"revokeHostedDevice","id":id,"publicKey":alice});
+            hosting.command(&revoke, None).unwrap();
+            hosting.reconcile().unwrap();
+            hosting.reconcile().unwrap();
+            assert_eq!(hosting.view()[0]["state"], "serving");
+            let observed = requests.borrow();
+            assert_eq!(
+                observed[0],
+                json!({"method":"host_revoke","id":id,"generation":2,"approved":[alice]})
+            );
+            if fails {
+                assert_eq!(observed.len(), 3);
+                assert_eq!(
+                    observed[1],
+                    json!({"method":"host_stop","id":id,"generation":2})
+                );
+                assert_eq!(observed[2]["method"], "host_start");
+                assert_eq!(observed[2]["approved"], json!([bob]));
+            } else {
+                assert_eq!(observed.len(), 1, "revoking one device ended every session");
+            }
+        }
     }
 
     #[test]

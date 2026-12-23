@@ -6,6 +6,7 @@ import (
 	"net"
 
 	"github.com/tailscale/tailcat"
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 // countingConn counts bytes in each direction and forwards CloseWrite so TCP
@@ -78,6 +79,14 @@ func (t *Tunnel) reserveTCP() bool {
 }
 
 func (t *Tunnel) releaseTCP() { <-t.tcpSlots }
+
+// refusedByHost reports whether the host answered a connection attempt with a
+// refusal. That proves the tunnel works, so it is no reason to replace a client
+// that may carry other sessions.
+func refusedByHost(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Err != nil && op.Err.Error() == (&tcpip.ErrConnectionRefused{}).String()
+}
 
 func (t *Tunnel) handleTCP(local net.Conn) {
 	if !t.conns.add(local) {

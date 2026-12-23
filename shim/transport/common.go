@@ -10,12 +10,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/tailscale/tailcat"
+	"tailscale.com/envknob"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 )
@@ -71,26 +73,45 @@ func orDiscard(l logger.Logf) logger.Logf {
 	return l
 }
 
+// EnableKeepalive makes a host notice within about two minutes that the device
+// behind a quiet connection went to sleep or crashed. Netstack's default is
+// over two hours, during which the game keeps a ghost player. While data is
+// waiting to be acknowledged, TCP's retransmission limit applies instead. Call
+// it once, before starting a server.
+func EnableKeepalive() {
+	for name, value := range map[string]string{
+		"TS_NETSTACK_KEEPALIVE_IDLE":     "30s",
+		"TS_NETSTACK_KEEPALIVE_INTERVAL": "10s",
+	} {
+		if os.Getenv(name) == "" {
+			envknob.Setenv(name, value)
+		}
+	}
+}
+
 // connSet tracks live connections so they can all be torn down at once.
 type connSet struct {
 	mu     sync.Mutex
-	conns  map[closer]struct{}
+	conns  map[closer]netip.Addr // the approved device each belongs to, if known
 	closed bool
 }
 
 type closer = interface{ Close() error }
 
-func newConnSet() *connSet { return &connSet{conns: map[closer]struct{}{}} }
+func newConnSet() *connSet { return &connSet{conns: map[closer]netip.Addr{}} }
 
 // add registers c; it reports false (and closes c) if the set is closed.
-func (s *connSet) add(c closer) bool {
+func (s *connSet) add(c closer) bool { return s.addFor(c, netip.Addr{}) }
+
+// addFor is add for a connection that belongs to peer.
+func (s *connSet) addFor(c closer, peer netip.Addr) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		_ = c.Close()
 		return false
 	}
-	s.conns[c] = struct{}{}
+	s.conns[c] = peer
 	return true
 }
 
@@ -106,6 +127,40 @@ func (s *connSet) len() int {
 	return len(s.conns)
 }
 
+// closePeer closes the connections of one device and returns how many there
+// were. Each stays registered until its handler has finished and removes it.
+func (s *connSet) closePeer(peer netip.Addr) int {
+	s.mu.Lock()
+	var conns []closer
+	for c, owner := range s.conns {
+		if owner == peer {
+			conns = append(conns, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return len(conns)
+}
+
+// tailcatCloseTimeout bounds how long closing a Tailcat client or server may
+// hold up its caller.
+const tailcatCloseTimeout = 5 * time.Second
+
+// closeWithin closes c and reports whether that finished in time. A close that
+// takes longer keeps running in the background.
+func closeWithin(limit time.Duration, c closer) bool {
+	done := make(chan struct{})
+	go func() { _ = c.Close(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
 // closeAll closes every tracked connection and refuses new ones.
 func (s *connSet) closeAll() {
 	s.mu.Lock()
@@ -114,7 +169,7 @@ func (s *connSet) closeAll() {
 	for c := range s.conns {
 		conns = append(conns, c)
 	}
-	s.conns = map[closer]struct{}{}
+	s.conns = map[closer]netip.Addr{}
 	s.mu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()

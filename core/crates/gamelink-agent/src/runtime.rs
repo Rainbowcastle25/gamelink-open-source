@@ -84,6 +84,9 @@ impl Runtime<'_> {
         let _ = drain_logs();
         self.publish_requests();
         let out = self.reduce(Event::Shutdown)?;
+        // Ending a busy game's sessions takes seconds, so end them all at once.
+        // The stops below then find nothing left to wait for.
+        bridge::call(json!({"method":"stop_all"}))?;
         self.finish_effects(&out.effects).map(|_| ())
     }
     fn observe_config(&mut self) -> Result<(Event, BTreeMap<String, Value>)> {
@@ -185,7 +188,7 @@ impl Runtime<'_> {
         loop {
             if !change.has_grants() {
                 self.finish_effects(&change.effects)?;
-                self.state = change.state;
+                self.state.adopt(change.state, &change.effects);
                 break;
             }
             let Some(lock) = config::try_lock_mutations(self.dir)? else {
@@ -248,6 +251,22 @@ impl Runtime<'_> {
                     bridge::call(json!({"method":"stop","id":id,"generation":generation}))?;
                     self.running_identities.remove(id);
                     self.state.record_stop(id, *generation);
+                    stopped = true;
+                }
+                Effect::Revoke {
+                    id,
+                    generation,
+                    revoked,
+                } => {
+                    let request = json!({"method":"revoke","id":id,"generation":generation,"approved":revoked});
+                    if bridge::call(request).is_ok() {
+                        self.state.record_revoke(id, *generation, revoked);
+                    } else {
+                        log("could not end one device's access alone; restarting the game");
+                        bridge::call(json!({"method":"stop","id":id,"generation":generation}))?;
+                        self.running_identities.remove(id);
+                        self.state.record_stop(id, *generation);
+                    }
                     stopped = true;
                 }
                 Effect::Start { .. } | Effect::Allow { .. } => {}
@@ -398,7 +417,7 @@ mod tests {
                 return Err(error.clone());
             }
             match method.as_str() {
-                "start" | "allow" | "shutdown" | "init" => Ok(Value::Null),
+                "start" | "allow" | "revoke" | "stop_all" | "shutdown" | "init" => Ok(Value::Null),
                 "stop" => {
                     if let Some(f) = s.on_stop.take() {
                         f();
@@ -431,7 +450,7 @@ mod tests {
             .filter_map(|c| {
                 let method = c["method"].as_str().unwrap();
                 match method {
-                    "start" | "stop" | "allow" => {
+                    "start" | "stop" | "allow" | "revoke" => {
                         Some(format!("{method}:{}:{}", c["id"], c["generation"]))
                     }
                     "shutdown" => Some("shutdown".into()),
@@ -747,6 +766,44 @@ mod tests {
         );
         rt.reconcile().unwrap();
         assert_eq!(lifecycle(&script).len(), 5, "stable state must not restart");
+    }
+
+    #[test]
+    fn revoking_one_device_keeps_the_server_and_falls_back_to_a_restart() {
+        for fails in [false, true] {
+            let dir = dir_with_game(&[KEY_A, KEY_B]);
+            let script = script();
+            let _bridge = fake(&script);
+            let mut rt = runtime(dir.path());
+            rt.reconcile().unwrap();
+            if fails {
+                script
+                    .borrow_mut()
+                    .errors
+                    .insert("revoke".into(), "sessions did not end".into());
+            }
+            write_agent(dir.path(), &[KEY_B]);
+            rt.reconcile().unwrap();
+            rt.reconcile().unwrap();
+            let expected: &[&str] = if fails {
+                &[
+                    "start:\"x\":1",
+                    "revoke:\"x\":1",
+                    "stop:\"x\":1",
+                    "start:\"x\":2",
+                ]
+            } else {
+                &["start:\"x\":1", "revoke:\"x\":1"]
+            };
+            assert_eq!(lifecycle(&script), expected);
+            let calls = script.borrow().calls.clone();
+            let revoke = calls.iter().find(|c| c["method"] == "revoke").unwrap();
+            assert_eq!(revoke["approved"], json!([KEY_A]));
+            if fails {
+                let start = calls.iter().rfind(|c| c["method"] == "start").unwrap();
+                assert_eq!(start["approved"], json!([KEY_B]));
+            }
+        }
     }
 
     #[test]

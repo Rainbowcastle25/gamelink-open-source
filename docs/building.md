@@ -31,7 +31,9 @@ go build -tags "$(cat build-tags.txt)" ...
 
 It is Tailcat's own release list (omits Tailscale features GameLink does not
 use, including port mapping, taildrop, serve, exit-node/route features) plus
-`ts_omit_ssh`, which removes Tailcat's SSH server and SFTP code.
+`ts_omit_ssh`, which removes Tailcat's SSH server and SFTP code, and
+`ts_omit_useproxy`. A system proxy would look up relay names itself, so GameLink
+could not hold a relay to the addresses it checked.
 
 **Tests must be built without those tags.** The hermetic DERP/STUN servers used
 by the integration tests (`tailscale.com/tstest/integration`) need code the tags

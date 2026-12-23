@@ -18,11 +18,11 @@ protect, what it assumes, and what it does not defend against.
 | Rule | How it is enforced |
 |---|---|
 | No router port forwarding, no UPnP/NAT-PMP | Nothing opens an inbound port on the router. The port-mapper code is compiled out of production builds (`ts_omit_portmapper`) and CI fails if it comes back |
-| A game with no approved devices is unreachable | The knock-only mode keeps Tailcat's allowlist restrictive and serves zero TCP or UDP ports (see [architecture](architecture.md)); covered by tests |
+| A game with no approved devices is unreachable | The knock-only mode refuses every device and serves zero TCP or UDP ports. A server cannot start without the check that refuses unapproved devices (see [architecture](architecture.md)); covered by tests |
 | Additional approvals preserve live sessions | A serving game updates both allowlists in place. The first approval starts serving game ports with a fresh server. An unsuccessful update restarts the server from the configured list |
 | Per-game identity | Own key + PSK per game; no key is shared across games or with the desktop identity |
 | Agent invitation rotation and expiry | Rotation replaces the per-game key and PSK. At expiry the host retires the whole identity, including established sessions. Device approvals carry over to the next identity |
-| Revocation works | Closes the game's server and restarts it with the remaining keys; live TCP and UDP sessions end. Tested end to end |
+| Revocation works | The device is refused from the first step, its live TCP and UDP sessions are closed, and Tailcat drops it. Other devices stay connected. If any step fails, the game's server closes and restarts with the remaining keys. Tested end to end |
 | Narrow listeners | Desktop client game sockets and desktop host destinations use `127.0.0.1`. Minecraft Java discovery receives only multicast announcements: Windows binds the wildcard address but accepts only group-destined datagrams from this PC. The Linux agent defaults to a loopback destination. The explicit Bedrock Console Bridge uses a Wi-Fi discovery/media path scoped to one configured server IPv4 and media-port range |
 | No SSH, shell, file transfer | No such handler exists in GameLink. Tailcat's SSH/SFTP server is compiled out (`ts_omit_ssh`). Optional host administration is a bearer-authenticated, loopback-only API for explicit Pterodactyl refresh, per-game device approval/import, and signed Linux agent updates. It is off by default and exposes no shell, console, files, or power controls |
 | No general LAN access or exit node | No route forwarding is enabled. The optional Console Bridge only accepts traffic for the selected Bedrock server and configured media range; it does not expose other host or LAN ports |
@@ -153,8 +153,10 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
   stays open until that share pauses. Established streams close when sharing
   pauses.
 - **People** displays pending requests from the shared Tailcat refusal
-  mechanism. The app records the time of the last authorized game connection
-  locally for approved devices.
+  mechanism. The app records locally when each approved device last started to
+  play: a login for Minecraft Java, a join offer for Bedrock, the first game
+  packet for Factorio and the first data sent for other games. Server checks
+  and server list refreshes do not count.
 
 ## Known limitations and risks (read these)
 
@@ -188,6 +190,8 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
 7. **Local-machine exposure.** Any program on the friend's PC can connect to the
    loopback listener while it is open (loopback is not a security boundary
    against local software). On a shared computer, remember to disconnect.
+   Web pages cannot use the Bedrock signaling port: it refuses requests that a
+   browser marks as coming from a page, and any host name other than localhost.
 8. **Console Bridge shares phone authorization.** Every console using a phone
    inherits that phone's per-game allowlist entry. Revoke the phone to revoke
    all of its console sessions. Console traffic is scoped to the configured

@@ -186,7 +186,7 @@ impl Cli {
                     println!(".\nA running agent picks this up within a few seconds. Share the invitation privately: gamelink-agent invite --game {game}");
                 } else {
                     self.mutate("revoke", json!({"id":game,"publicKey":get("key")}))?;
-                    println!("Revoked. A running agent restarts {game:?} within a few seconds, which ends that device's open sessions and blocks new ones.\nOther approved devices reconnect automatically after the brief restart.");
+                    println!("Revoked. A running agent ends that device's open sessions in {game:?} within a few seconds and blocks new ones.\nOther approved devices stay connected.");
                 }
             }
             "devices list" => {

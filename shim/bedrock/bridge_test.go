@@ -45,7 +45,7 @@ func TestHostPreservesResponsesAndPinsMedia(t *testing.T) {
 			defer host.Close()
 			client, server := net.Pipe()
 			defer client.Close()
-			go host.Handle(server)
+			go host.Handle(context.Background(), server, func() {})
 			_ = client.SetDeadline(time.Now().Add(5 * time.Second))
 			req := request{Method: http.MethodPost, URI: "/v1/join/opaque%2Fid?x=1", Body: []byte("v=0\r\na=candidate:a 1 UDP 1 127.0.0.1 9 typ host\r\n")}
 			if tc.name == "metadata" {
@@ -98,7 +98,11 @@ func TestClientPreservesSignedSDPAndRelaysDatagrams(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer host.Close()
-	client := NewClient(context.Background(), func(context.Context) (net.Conn, error) { a, b := net.Pipe(); go host.Handle(b); return a, nil })
+	client := NewClient(context.Background(), func(context.Context) (net.Conn, error) {
+		a, b := net.Pipe()
+		go host.Handle(context.Background(), b, func() {})
+		return a, nil
+	})
 	defer client.Close()
 	local := httptest.NewServer(client)
 	defer local.Close()
@@ -162,5 +166,48 @@ func TestRequestAndFrameLimits(t *testing.T) {
 	}
 	if _, _, err := mapSDP([]byte("a=candidate:a 1 UDP 1 192.0.2.99 9000 typ host\r\n"), []string{"127.0.0.1"}, 1, 65535, netip.MustParseAddrPort("127.0.0.1:1234")); err == nil {
 		t.Fatal("accepted foreign offer candidate")
+	}
+}
+
+func TestLocalSignalingRequiresLoopbackHostAndNoOrigin(t *testing.T) {
+	client := NewClient(context.Background(), func(context.Context) (net.Conn, error) {
+		return nil, io.EOF // valid requests reach the dial and get a 502
+	})
+	defer client.Close()
+	local := httptest.NewServer(client)
+	defer local.Close()
+	_, port, _ := net.SplitHostPort(local.Listener.Addr().String())
+	for _, tc := range []struct {
+		host, header, value string
+		want                int
+	}{
+		{"127.0.0.1:" + port, "", "", 502},
+		{"LOCALHOST:" + port, "", "", 502},
+		{"127.0.0.1", "", "", 502},
+		{"localhost", "", "", 502},
+		{"127.0.0.1:1", "", "", 403},
+		{"127.0.0.1:", "", "", 403},
+		{"example.invalid:" + port, "", "", 403},
+		{"example.invalid", "", "", 403},
+		{"127.0.0.1:" + port, "Origin", "https://example.invalid", 403},
+		{"localhost:" + port, "Origin", "null", 403},
+		{"127.0.0.1:" + port, "Sec-Fetch-Site", "cross-site", 403},
+	} {
+		req, err := http.NewRequest(http.MethodGet, local.URL+"/v1/join", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = tc.host
+		if tc.header != "" {
+			req.Header.Set(tc.header, tc.value)
+		}
+		resp, err := local.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("Host %q %s %q got %d, want %d", tc.host, tc.header, tc.value, resp.StatusCode, tc.want)
+		}
 	}
 }

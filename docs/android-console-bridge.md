@@ -81,8 +81,8 @@ gamelink-agent serve
 ```
 
 The invitation advertises Console Bridge v1 capability. It is a secret; share
-it privately. Revoking the phone restarts the host game server and ends bridge
-sessions. Every console using that phone loses the same game access.
+it privately. Revoking the phone ends its bridge
+sessions and leaves other devices connected. Every console using that phone loses the same game access.
 
 Tailcat attempts a direct UDP path and falls back to DERP when direct
 connectivity is unavailable. DERP keeps payloads end-to-end encrypted but adds
