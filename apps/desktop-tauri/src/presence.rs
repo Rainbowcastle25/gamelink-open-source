@@ -137,6 +137,12 @@ impl Presence {
         Some(id)
     }
 
+    /// Skips the pause between two probes.
+    #[cfg(test)]
+    pub fn hurry(&mut self) {
+        self.next_probe = None;
+    }
+
     pub fn observe(&mut self, id: &str, online: bool, now: Instant) {
         if self.next_round.is_none() {
             return;

@@ -66,6 +66,12 @@ impl Shared {
         }
     }
 
+    /// Keeps a sync from finishing, like a folder that does not answer.
+    #[cfg(test)]
+    pub fn hold(&self) -> impl Sized + '_ {
+        self.lock()
+    }
+
     fn run(&self, state_dir: &Path) {
         loop {
             let mut queue = self.lock();
