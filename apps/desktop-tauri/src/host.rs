@@ -1,17 +1,29 @@
 //! Rust desktop application host. One lock serializes policy and ordered effects.
 //! Go callbacks only enqueue snapshots, so closure barriers cannot reenter it.
 use crate::{bridge, hosting::Hosting};
-use crate::{minecraft_lists::MinecraftLists, presence::Presence};
+use crate::{
+    minecraft_lists::MinecraftLists,
+    presence::Presence,
+    startup::{Failure, Reason},
+};
 use gamelink_core::{client_lifecycle, config, desktop, launch, pure, storage};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
-    sync::{Mutex, OnceLock},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Condvar, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 type Result<T> = std::result::Result<T, String>;
 static APP: OnceLock<Mutex<Option<App>>> = OnceLock::new();
+/// Set when the worker has something to do before its next regular pass.
+static WORK: Mutex<bool> = Mutex::new(false);
+static WORK_ADDED: Condvar = Condvar::new();
+/// The last known `Disconnects`, for the UI thread, which must not wait for APP.
+static DISCONNECTS: AtomicU8 = AtomicU8::new(0);
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
@@ -80,8 +92,80 @@ pub fn log_release_check_error(error: &'static str) {
         return;
     };
     if let Some(app) = lock.as_ref() {
-        app.write_log(&format!("[debug] release check: {error}"));
+        write_log(&app.dir, &format!("[debug] release check: {error}"));
     }
+}
+
+/// Whose connections end if GameLink closes now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Disconnects {
+    pub friends: bool,
+    pub player: bool,
+}
+impl Disconnects {
+    fn of<'a>(friends: bool, mut connections: impl Iterator<Item = &'a Value>) -> Self {
+        Self {
+            friends,
+            player: connections.any(|state| {
+                state["tunnel"] == true
+                    && state["demo"] != true
+                    && matches!(
+                        text(&state["status"], "state"),
+                        "connected" | "reconnecting"
+                    )
+            }),
+        }
+    }
+    pub fn current() -> Self {
+        let bits = DISCONNECTS.load(Ordering::Acquire);
+        Self {
+            friends: bits & 1 != 0,
+            player: bits & 2 != 0,
+        }
+    }
+    pub fn warning(self) -> Option<&'static str> {
+        match (self.friends, self.player) {
+            (true, true) => {
+                Some("Friends playing through this PC and your own game will be disconnected.")
+            }
+            (true, false) => Some("Friends playing through this PC will be disconnected."),
+            (false, true) => Some("Your game will be disconnected from the server."),
+            (false, false) => None,
+        }
+    }
+}
+
+/// Lets the worker rest: briefly while a connection is being made or checked,
+/// otherwise until its next one-second pass or until `call` has work for it.
+pub fn wait_for_work() {
+    let busy = APP
+        .get()
+        .and_then(|app| app.lock().ok())
+        .is_some_and(|app| app.as_ref().is_some_and(App::busy));
+    let delay = Duration::from_millis(if busy { 100 } else { 1000 });
+    if let Ok(work) = WORK.lock() {
+        if let Ok((mut work, _)) = WORK_ADDED.wait_timeout_while(work, delay, |work| !*work) {
+            *work = false;
+        }
+    }
+}
+pub fn wake_worker() {
+    if let Ok(mut work) = WORK.lock() {
+        *work = true;
+        WORK_ADDED.notify_all();
+    }
+}
+
+pub fn open() -> std::result::Result<(), Failure> {
+    let mut lock = APP
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| Failure::other("desktop host unavailable", None))?;
+    if lock.is_some() {
+        return Err(Failure::other("desktop is already initialized", None));
+    }
+    *lock = Some(App::open()?);
+    Ok(())
 }
 pub fn call(request: Value) -> Result<Value> {
     let result = call_with_region(request.clone(), None)?;
@@ -117,16 +201,11 @@ fn call_with_region(request: Value, region: Option<&Value>) -> Result<Value> {
             .and_then(|app| app.states.get(id))
             .is_some_and(|state| !state["probe"].is_null())
     });
+    let polled = request["method"] == "updates";
     let result = match text(&request, "method") {
-        "init" => {
-            if lock.is_some() {
-                return Err("desktop is already initialized".into());
-            }
-            *lock = Some(App::open()?);
-            Ok(Value::Null)
-        }
         "shutdown" => {
             if let Some(mut app) = lock.take() {
+                DISCONNECTS.store(0, Ordering::Release);
                 app.shutdown()?;
             }
             Ok(Value::Null)
@@ -136,7 +215,14 @@ fn call_with_region(request: Value, region: Option<&Value>) -> Result<Value> {
             .ok_or("desktop is not initialized".to_owned())?
             .command_with_region(request, region),
     };
+    let wake = lock.as_mut().is_some_and(|app| {
+        app.publish_disconnects();
+        !polled && (app.updates != 0 || app.busy())
+    });
     drop(lock);
+    if wake {
+        wake_worker();
+    }
     // Preserve the synchronous Check result while permitting another command
     // to cancel it. No application lock is held during this bounded wait.
     if !already_checking && result.as_ref().is_ok_and(|v| v["state"] == "checking") {
@@ -170,8 +256,66 @@ pub fn take_online_notification() -> Option<String> {
     Some(format!("{} is online", text(&server, "name")))
 }
 
+pub fn write_log(dir: &Path, line: &str) {
+    use std::io::Write;
+    let path = dir.join("gamelink.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2 << 20) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let _ = writeln!(
+            file,
+            "{} {}",
+            chrono::Local::now().format("%H:%M:%S%.3f"),
+            line
+        );
+    }
+}
+
+/// Held while this process uses the profile folder. Two processes would each
+/// write their own copy of the whole configuration.
+pub(crate) struct ProfileLock(std::fs::File);
+impl ProfileLock {
+    pub(crate) fn acquire(dir: &Path) -> std::result::Result<Option<Self>, Failure> {
+        let path = dir.join("gamelink.lock");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|e| {
+            Failure::other(format!("could not open {}: {e}", path.display()), Some(dir))
+        })?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Failure {
+                reason: Reason::AlreadyRunning,
+                dir: Some(dir.to_owned()),
+            }),
+            // Some network folders have no locks. GameLink still works there.
+            Err(std::fs::TryLockError::Error(_)) => Ok(None),
+        }
+    }
+}
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A game that is being started can briefly hold a copy of the handle.
+        let _ = self.0.unlock();
+    }
+}
+
 struct App {
     dir: PathBuf,
+    _profile: Option<ProfileLock>,
     cfg: Value,
     identity: Value,
     states: BTreeMap<String, Value>,
@@ -184,17 +328,20 @@ struct App {
     hosting: Hosting,
     minecraft: MinecraftLists,
     presence: Presence,
+    /// Relay and key facts per server ID, with the sealed address they belong
+    /// to, so that showing a list does not unlock every address again.
+    details: BTreeMap<String, (String, Value)>,
 }
 impl App {
-    fn open() -> Result<Self> {
-        bridge::call(json!({"method":"init"}))?;
+    fn open() -> std::result::Result<Self, Failure> {
+        bridge::call(json!({"method":"init"})).map_err(|e| Failure::other(e, None))?;
         let result = Self::load();
         if result.is_err() {
             let _ = bridge::call(json!({"method":"shutdown"}));
         }
         result
     }
-    fn load() -> Result<Self> {
+    fn load() -> std::result::Result<Self, Failure> {
         let dir = if let Some(dir) = std::env::var_os("GAMELINK_HOME").filter(|s| !s.is_empty()) {
             PathBuf::from(dir)
         } else {
@@ -207,14 +354,32 @@ impl App {
                     std::env::var_os("HOME")
                         .map(|p| PathBuf::from(p).join(".config").into_os_string())
                 });
-            PathBuf::from(base.ok_or("cannot find a configuration directory")?).join("GameLink")
+            let base =
+                base.ok_or_else(|| Failure::other("cannot find a configuration directory", None))?;
+            PathBuf::from(base).join("GameLink")
         };
         Self::load_in(dir)
     }
-    fn load_in(dir: PathBuf) -> Result<Self> {
-        storage::ensure_dir(&dir)?;
+    fn load_in(dir: PathBuf) -> std::result::Result<Self, Failure> {
+        storage::ensure_dir(&dir).map_err(|e| Failure::other(e, Some(&dir)))?;
+        let profile = ProfileLock::acquire(&dir)?;
         let path = dir.join("identity.json");
-        let mut identity = storage::dispatch("storage.identity_load", json!({"path":path}))?;
+        let identity =
+            storage::dispatch("storage.identity_load", json!({"path":path})).map_err(|error| {
+                Failure {
+                    reason: if error.contains(storage::IDENTITY_LOCKED) {
+                        Reason::LockedIdentity(error)
+                    } else {
+                        Reason::Other(error)
+                    },
+                    dir: Some(dir.clone()),
+                }
+            })?;
+        Self::load_with(dir.clone(), profile, identity)
+            .map_err(|error| Failure::other(error, Some(&dir)))
+    }
+    fn load_with(dir: PathBuf, profile: Option<ProfileLock>, mut identity: Value) -> Result<Self> {
+        let path = dir.join("identity.json");
         let created = identity["missing"] == true;
         if created {
             identity = bridge::call(json!({"method":"generate"}))?;
@@ -225,7 +390,8 @@ impl App {
             )?;
         }
         identity["publicKey"] =
-            bridge::call(json!({"method":"identity","privateKey":identity["privateKey"]}))?;
+            bridge::call(json!({"method":"identity","privateKey":identity["privateKey"]}))
+                .map_err(|e| format!("identity file {} cannot be used: {e}", path.display()))?;
         identity
             .as_object_mut()
             .ok_or("invalid identity")?
@@ -271,6 +437,7 @@ impl App {
         let hosting = Hosting::new(dir.join("hosting"));
         let mut app = Self {
             dir,
+            _profile: profile,
             cfg,
             identity,
             states: BTreeMap::new(),
@@ -283,6 +450,7 @@ impl App {
             hosting,
             minecraft: MinecraftLists::default(),
             presence: Presence::default(),
+            details: BTreeMap::new(),
         };
         app.minecraft.refresh(&app.dir, &app.cfg);
         app.presence.set_enabled(
@@ -321,26 +489,26 @@ impl App {
         self.save_activity();
         self.updates |= 2;
     }
-    fn write_log(&self, line: &str) {
-        use std::io::Write;
-        let path = self.dir.join("gamelink.log");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2 << 20) {
-            let _ = std::fs::remove_file(&path);
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        if let Ok(mut file) = options.open(path) {
-            let _ = writeln!(
-                file,
-                "{} {}",
-                chrono::Local::now().format("%H:%M:%S%.3f"),
-                line
-            );
+    /// Whether something is about to happen that the user is waiting for.
+    fn busy(&self) -> bool {
+        !self.timers.is_empty()
+            || !self.checks.is_empty()
+            || self.startup.is_some()
+            // The bridge keeps only the latest log line between two passes.
+            || (self.cfg["settings"]["verboseLogging"] == true && !self.resources.is_empty())
+            || self
+                .states
+                .values()
+                .any(|state| state["pending"] == true || !state["probe"].is_null())
+    }
+    fn disconnects(&self) -> Disconnects {
+        Disconnects::of(self.hosting.serving(), self.states.values())
+    }
+    fn publish_disconnects(&mut self) {
+        let now = self.disconnects();
+        let bits = u8::from(now.friends) | u8::from(now.player) << 1;
+        if DISCONNECTS.swap(bits, Ordering::AcqRel) != bits {
+            self.updates |= 1;
         }
     }
     fn save_activity(&self) {
@@ -410,7 +578,8 @@ impl App {
         if matches!(
             text(&event, "type"),
             "view" | "join" | "check" | "disconnect" | "remove" | "close" | "edit_port"
-        ) {
+        ) && event.get("liveStatus").is_none()
+        {
             let stats = bridge::call(json!({"method":"stats"}))?;
             if !stats[id].is_null() {
                 event["liveStatus"] = stats[id].clone();
@@ -572,7 +741,10 @@ impl App {
                 let kind = text(callback, "kind");
                 if kind == "log" {
                     if terminal {
-                        self.write_log(callback["value"].as_str().unwrap_or("[redacted]"));
+                        write_log(
+                            &self.dir,
+                            callback["value"].as_str().unwrap_or("[redacted]"),
+                        );
                     }
                     continue;
                 }
@@ -678,22 +850,39 @@ impl App {
                 .collect();
         }
     }
+    fn details(&mut self, server: &Value) -> Value {
+        let (id, sealed) = (text(server, "id"), text(server, "addr"));
+        if let Some((known, details)) = self.details.get(id) {
+            if known == sealed {
+                return details.clone();
+            }
+        }
+        let details = storage::unseal(sealed).and_then(|addr| self.validate(&addr, true));
+        let Ok(details) = details else {
+            return Value::Null;
+        };
+        self.details
+            .insert(id.into(), (sealed.into(), details.clone()));
+        details
+    }
     fn view(&mut self, server: Value) -> Result<Value> {
+        let stats = bridge::call(json!({"method":"stats"}))?;
+        self.view_with(server, &stats)
+    }
+    fn view_with(&mut self, server: Value, stats: &Value) -> Result<Value> {
         let id = text(&server, "id");
         let info = info(&server["game"]);
-        let connection = self.step(id, json!({"type":"view"}))?;
-        let details = storage::unseal(text(&server, "addr"))
-            .ok()
-            .and_then(|addr| self.validate(&addr, true).ok())
-            .unwrap_or(Value::Null);
+        let connection = self.step(id, json!({"type":"view","liveStatus":stats[id]}))?;
+        let details = self.details(&server);
         Ok(
             json!({"id":server["id"],"name":server["name"],"description":text(&server,"description"),"game":server["game"],"gameName":info["name"],"proto":server["proto"],"port":server["port"],"localPort":server["localPort"],"stablePort":server["stablePort"],"minecraftListed":server["game"]=="minecraft-java"&&self.minecraft_listed(),"launchConnects":desktop::launch_connects(&server["game"],&self.cfg["settings"],cfg!(windows)),"defaultPort":info["defaultPort"],"addedAt":server["addedAt"],"hint":info["hint"],"hasExecutable":!text(&self.cfg["settings"]["gameExecutables"],text(&server,"game")).is_empty() || (cfg!(windows)&&!text(&info,"launchUri").is_empty()),"relayHosts":details["relayHosts"],"defaultRelay":details["defaultRelay"]==true,"serverKey":text(&details,"serverKey"),"serverFingerprint":details["serverPublicKey"].as_str().map(gamelink_core::requests::server_fingerprint),"demo":false,"connection":connection["connection"],"check":connection["check"]}),
         )
     }
     fn servers(&mut self) -> Result<Value> {
         let mut out = vec![];
+        let stats = bridge::call(json!({"method":"stats"}))?;
         for server in rows(&self.cfg["servers"]).to_vec() {
-            out.push(self.view(server)?);
+            out.push(self.view_with(server, &stats)?);
         }
         if self.cfg["settings"]["demoMode"] == true {
             for (id, name, typ) in [
@@ -781,10 +970,12 @@ impl App {
             "servers" => self.servers(),
             "overview" => {
                 let servers = self.servers()?;
-                policy(
+                let mut overview = policy(
                     "desktop.overview",
                     json!({"servers":servers,"publicKey":self.identity["publicKey"]}),
-                )
+                )?;
+                overview["closingWarning"] = json!(self.disconnects().warning());
+                Ok(overview)
             }
             "activity" => {
                 let limit = r["limit"].as_u64().filter(|n| *n > 0).unwrap_or(200) as usize;
@@ -851,6 +1042,7 @@ impl App {
                     return Err(error);
                 }
                 self.presence.remove(id);
+                self.details.remove(id);
                 if server["game"] == "minecraft-java" {
                     self.refresh_minecraft_lists();
                 }
@@ -1277,6 +1469,7 @@ mod tests {
             "Created this device's identity"
         );
         assert!(app.startup.is_none());
+        drop(app);
         // Corrupt activity is ignored rather than fatal.
         fs::write(dir.path().join("activity.json"), "{").unwrap();
         assert!(App::load_in(dir.path().to_path_buf()).is_ok());
@@ -1289,7 +1482,12 @@ mod tests {
         let script = script();
         let _bridge = fake(&script);
         let error = App::load_in(dir.path().to_path_buf()).err().unwrap();
-        assert!(error.contains("is corrupt"), "{error}");
+        let Reason::Other(reason) = &error.reason else {
+            panic!("{error:?}");
+        };
+        assert!(reason.contains("is corrupt"), "{reason}");
+        assert!(reason.contains("config.json"), "{reason}");
+        assert_eq!(error.dir.as_deref(), Some(dir.path()));
         assert_eq!(
             fs::read_to_string(dir.path().join("config.json")).unwrap(),
             "{broken"
@@ -1376,6 +1574,7 @@ mod tests {
             server.as_object_mut().unwrap().remove("stablePort");
         }
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        e.app._profile = None;
         e.app = App::load_in(e.dir.path().to_path_buf()).unwrap();
         assert_eq!(e.app.server("s1").unwrap()["localPort"], 30000);
         assert_eq!(e.app.server("s2").unwrap()["localPort"], 0);
@@ -2018,8 +2217,142 @@ mod tests {
             .borrow_mut()
             .errors
             .insert("init".into(), "already".into());
-        assert_eq!(App::open().err().unwrap(), "already");
+        assert_eq!(App::open().err().unwrap(), Failure::other("already", None));
         assert_eq!(calls(), ["init"]);
+    }
+
+    #[test]
+    fn a_second_instance_cannot_open_the_same_profile() {
+        let mut e = env();
+        e.mc("s1");
+        let files = || -> BTreeMap<PathBuf, Vec<u8>> {
+            fs::read_dir(e.dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (path.clone(), fs::read(&path).unwrap()))
+                .collect()
+        };
+        let before = files();
+        let error = App::load_in(e.dir.path().to_path_buf()).err().unwrap();
+        assert_eq!(error.reason, Reason::AlreadyRunning);
+        assert!(files() == before);
+        let dir = e.dir.path().to_path_buf();
+        drop(e.app);
+        assert!(App::load_in(dir).is_ok());
+    }
+
+    #[test]
+    fn an_identity_from_another_account_is_told_apart_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.json");
+        let script = script();
+        let _bridge = fake(&script);
+        for (identity, locked) in [
+            (r#"{"version":1,"private_key":"gls1:!!!"}"#, true),
+            (r#"{"version":2,"private_key":"gls1:!!!"}"#, false),
+            ("{broken", false),
+        ] {
+            fs::write(&path, identity).unwrap();
+            let error = App::load_in(dir.path().to_path_buf()).err().unwrap();
+            assert_eq!(
+                matches!(error.reason, Reason::LockedIdentity(_)),
+                locked,
+                "{error:?}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), identity);
+        }
+        assert!(
+            script.borrow().calls.is_empty(),
+            "no identity was generated"
+        );
+    }
+
+    #[test]
+    fn closing_asks_only_if_a_game_connection_would_end() {
+        let state =
+            |status: &str, demo: bool| json!({"tunnel":true,"demo":demo,"status":{"state":status}});
+        let warn = |friends, states: &[Value]| Disconnects::of(friends, states.iter()).warning();
+        assert_eq!(warn(false, &[]), None);
+        assert_eq!(
+            warn(
+                false,
+                &[
+                    state("unreachable", false),
+                    state("connected", true),
+                    json!({"pending":true,"tunnel":false})
+                ]
+            ),
+            None
+        );
+        for status in ["connected", "reconnecting"] {
+            let text = warn(false, &[state(status, false)]).unwrap();
+            assert!(text.starts_with("Your game"));
+        }
+        assert!(warn(true, &[]).unwrap().starts_with("Friends"));
+        assert!(warn(true, &[state("connected", false)])
+            .unwrap()
+            .contains("your own game"));
+
+        let mut e = env();
+        e.mc("s1");
+        assert_eq!(
+            e.command(json!({"method":"overview"})).unwrap()["closingWarning"],
+            Value::Null
+        );
+        e.connect("s1", 25565);
+        assert!(e.command(json!({"method":"overview"})).unwrap()["closingWarning"].is_string());
+        e.command(json!({"method":"disconnect","id":"s1"})).unwrap();
+        assert!(!e.app.disconnects().player);
+    }
+
+    #[test]
+    fn the_worker_hurries_only_while_something_is_pending() {
+        let mut e = env();
+        assert!(e.app.busy(), "startup checks are due");
+        e.app.startup = None;
+        assert!(!e.app.busy());
+        e.mc("s1");
+        e.app.check("s1").unwrap();
+        assert!(e.app.busy());
+        let generation = e.app.resources["s1"];
+        e.push("s1", generation, "check_end", json!({"outcome":"error"}));
+        e.app.pump().unwrap();
+        assert!(!e.app.busy());
+        e.app.join("s1").unwrap();
+        assert!(e.app.busy());
+        let generation = e.app.resources["s1"];
+        e.push(
+            "s1",
+            generation,
+            "join_end",
+            json!({"hasTunnel":true,"failed":false,"status":connected(25565)}),
+        );
+        e.app.pump().unwrap();
+        assert!(!e.app.busy(), "a steady connection needs no fast polling");
+        e.app.cfg["settings"]["verboseLogging"] = json!(true);
+        assert!(e.app.busy());
+    }
+
+    #[test]
+    fn listing_servers_unlocks_each_address_once_and_reads_stats_once() {
+        let mut e = env();
+        for id in ["s1", "s2", "s3"] {
+            e.mc(id);
+        }
+        let first = e.command(json!({"method":"servers"})).unwrap();
+        assert_eq!(e.calls("stats").len(), 1);
+        assert_eq!(e.calls("validate").len(), 3);
+        for _ in 0..5 {
+            assert_eq!(e.command(json!({"method":"servers"})).unwrap(), first);
+        }
+        assert_eq!(e.calls("validate").len(), 3);
+        // A different address for the same server is read again.
+        e.app.cfg["servers"][0]["addr"] = json!(storage::seal("another-address").unwrap());
+        e.command(json!({"method":"servers"})).unwrap();
+        assert_eq!(e.calls("validate").len(), 4);
+        e.command(json!({"method":"removeServer","id":"s2"}))
+            .unwrap();
+        assert!(!e.app.details.contains_key("s2"));
     }
 
     #[test]

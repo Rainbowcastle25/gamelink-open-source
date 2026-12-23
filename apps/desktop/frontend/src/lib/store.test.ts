@@ -13,6 +13,56 @@ function setup() {
 
 const settle = () => vi.waitFor(() => new Promise((r) => setTimeout(r, 5)));
 
+/** jsdom never hides the document, so say what the window would report. */
+function setHidden(hidden: boolean) {
+  vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+describe("While the window is hidden", () => {
+  let stop: (() => void) | undefined;
+  afterEach(() => stop?.());
+
+  it("leaves the server list alone and catches up once when it is shown", async () => {
+    const t = setup();
+    stop = t.stop;
+    await vi.waitFor(() => expect(t.store.getState().ready).toBe(true));
+    const servers = vi.spyOn(t.backend, "servers");
+    setHidden(true);
+    t.backend.patchServer("mock-survival", { name: "Renamed" });
+    await settle();
+    expect(servers).not.toHaveBeenCalled();
+    setHidden(false);
+    await vi.waitFor(() => expect(t.store.getState().servers.find((s) => s.id === "mock-survival")?.name).toBe("Renamed"));
+    expect(servers).toHaveBeenCalledOnce();
+    setHidden(true);
+    setHidden(false);
+    await settle();
+    expect(servers).toHaveBeenCalledOnce();
+  });
+
+  it("still starts the game that Play was pressed for", async () => {
+    const t = setup();
+    stop = t.stop;
+    await vi.waitFor(() => expect(t.store.getState().ready).toBe(true));
+    await t.store.play("mock-bedrock");
+    setHidden(true);
+    t.backend.patchServer("mock-bedrock", { connection: conn({ state: "connected", localPort: 19132 }) });
+    await vi.waitFor(() => expect(t.backend.launches).toHaveLength(1));
+  });
+});
+
+it("renders nothing for a refresh that changed nothing", async () => {
+  const t = setup();
+  await vi.waitFor(() => expect(t.store.getState().ready).toBe(true));
+  await settle();
+  const listener = vi.fn();
+  t.store.subscribe(listener);
+  await t.store.refreshServers();
+  expect(listener).not.toHaveBeenCalled();
+  t.stop();
+});
+
 describe("Play (one-click join and launch)", () => {
   let stop: (() => void) | undefined;
   afterEach(() => stop?.());

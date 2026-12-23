@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
     net::{Ipv4Addr, SocketAddrV4},
-    path::PathBuf,
-    time::{Duration, Instant, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -20,6 +21,12 @@ type Connections = BTreeMap<String, BTreeMap<String, String>>;
 type Scopes = BTreeMap<String, Scope>;
 const LAN_ORIGIN: &str = "desktop-minecraft-lan";
 const REQUESTS_FILE: &str = "requests.json";
+const CONNECTIONS_INTERVAL: Duration = Duration::from_secs(60);
+/// How long running games survive a configuration file that has not changed but
+/// cannot be read, for example while a virus scanner or backup holds it open.
+const READ_GRACE: Duration = Duration::from_secs(10);
+const INVALID: &str = "Desktop hosting stopped because its configuration is invalid";
+const UNREADABLE: &str = "Hosting stopped because GameLink could not read agent.json in its hosting folder. Another program may be using the file. GameLink keeps trying.";
 
 #[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct LanWorld {
@@ -51,6 +58,47 @@ fn desktop_game_type(game: &str) -> Result<()> {
     }
 }
 
+/// Identifies one saved version of a file. Every save replaces the file, so
+/// the same stamp means the same content.
+type Stamp = (SystemTime, u64, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let file_id = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let file_id = 0;
+    Some((meta.modified().ok()?, meta.len(), file_id))
+}
+
+struct Loaded {
+    games: Value,
+    /// The file could not be read. These are the games from its last read:
+    /// enough to keep what is running, never to start or allow anything.
+    stale: bool,
+}
+
+struct LastRead {
+    stamp: Stamp,
+    games: Value,
+    failing_since: Option<Instant>,
+}
+
+struct GameKeys {
+    stamp: Stamp,
+    keys: Value,
+    fingerprint: Option<String>,
+}
+
+struct Observed {
+    event: Event,
+    games: Value,
+    lan_live: BTreeSet<String>,
+    stale: bool,
+    /// Why nothing may run.
+    failure: Option<&'static str>,
+}
+
 pub struct Hosting {
     dir: PathBuf,
     state: State,
@@ -65,6 +113,9 @@ pub struct Hosting {
     lan_live: BTreeSet<String>,
     connections: Connections,
     connections_dirty: bool,
+    connections_saved: Option<Instant>,
+    last_read: Option<LastRead>,
+    game_keys: BTreeMap<String, GameKeys>,
     requests: Store,
     scopes: Scopes,
     running_identities: BTreeMap<String, String>,
@@ -96,11 +147,19 @@ impl Hosting {
             lan_live: BTreeSet::new(),
             connections,
             connections_dirty: false,
+            connections_saved: None,
+            last_read: None,
+            game_keys: BTreeMap::new(),
             requests,
             scopes: Scopes::new(),
             running_identities: BTreeMap::new(),
             issue: None,
         }
+    }
+
+    /// Whether an approved friend can be playing on a game hosted here.
+    pub fn serving(&self) -> bool {
+        self.statuses.values().any(|s| s["state"] == "serving")
     }
 
     fn path(&self) -> PathBuf {
@@ -131,29 +190,110 @@ impl Hosting {
         self.dir.join("keys").join(format!("{id}.json"))
     }
 
-    fn keys(&self, id: &str) -> Result<Value> {
+    fn keys(&mut self, id: &str) -> Result<Value> {
+        let path = self.keys_path(id);
+        let before = stamp(&path);
+        if let Some(cached) = self.game_keys.get(id) {
+            if before == Some(cached.stamp) {
+                return Ok(cached.keys.clone());
+            }
+            self.game_keys.remove(id);
+        }
         let value = config::dispatch(
             "config.keys_load",
-            json!({"path":self.keys_path(id),"id":id,"sealed":true}),
+            json!({"path":path,"id":id,"sealed":true}),
         )?;
         if value["missing"] == true {
             return Err("game keys are missing".into());
         }
-        Ok(value["keys"].clone())
-    }
-
-    fn load_games(&self) -> Result<Value> {
-        match self.path().try_exists() {
-            Ok(false) => Ok(json!([])),
-            Ok(true) => Ok(
-                config::dispatch("config.agent_load", json!({"path":self.path()}))?["games"]
-                    .clone(),
-            ),
-            Err(_) => Err("could not open desktop hosting configuration".into()),
+        let keys = value["keys"].clone();
+        if let Some(stamp) = before.filter(|_| before == stamp(&path)) {
+            let cached = GameKeys {
+                stamp,
+                keys: keys.clone(),
+                fingerprint: None,
+            };
+            self.game_keys.insert(id.to_owned(), cached);
         }
+        Ok(keys)
     }
 
-    fn observe(&self, games: &Value, lan_live: &BTreeSet<String>) -> Result<(Event, Scopes)> {
+    fn fingerprint(&mut self, id: &str) -> Option<String> {
+        let keys = self.keys(id).ok()?;
+        let cached = self.game_keys.get_mut(id);
+        if let Some(known) = cached.as_ref().and_then(|c| c.fingerprint.clone()) {
+            return Some(known);
+        }
+        let key = bridge::call(json!({"method":"host_public_key","keys":keys})).ok()?;
+        let fingerprint = key
+            .as_str()
+            .map(gamelink_core::requests::server_fingerprint);
+        if let Some(cached) = cached {
+            cached.fingerprint.clone_from(&fingerprint);
+        }
+        fingerprint
+    }
+
+    fn load_games(&mut self) -> std::result::Result<Loaded, &'static str> {
+        let path = self.path();
+        let before = stamp(&path);
+        let error = match storage::read_bounded(&path) {
+            Ok(data) => {
+                self.last_read = None;
+                let games = config::dispatch(
+                    "config.agent_decode",
+                    json!({"path":path,"data":String::from_utf8_lossy(&data)}),
+                )
+                .map_err(|_| INVALID)?["games"]
+                    .clone();
+                if let Some(stamp) = before.filter(|_| before == stamp(&path)) {
+                    self.last_read = Some(LastRead {
+                        stamp,
+                        games: games.clone(),
+                        failing_since: None,
+                    });
+                }
+                return Ok(Loaded {
+                    games,
+                    stale: false,
+                });
+            }
+            Err(error) => error,
+        };
+        let failure = match error.kind() {
+            ErrorKind::NotFound => {
+                self.last_read = None;
+                return Ok(Loaded {
+                    games: json!([]),
+                    stale: false,
+                });
+            }
+            ErrorKind::InvalidData => INVALID,
+            _ => UNREADABLE,
+        };
+        // Only a file that is certainly unchanged gets a grace period: a new
+        // version could contain a revocation.
+        self.last_read = self
+            .last_read
+            .take()
+            .filter(|last| failure == UNREADABLE && before == Some(last.stamp));
+        if let Some(last) = &mut self.last_read {
+            if last
+                .failing_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                < READ_GRACE
+            {
+                return Ok(Loaded {
+                    games: last.games.clone(),
+                    stale: true,
+                });
+            }
+        }
+        Err(failure)
+    }
+
+    fn observe(&mut self, games: &Value, lan_live: &BTreeSet<String>) -> Result<(Event, Scopes)> {
         if rows(games).len() > 32 {
             return Err("Too many hosted games".into());
         }
@@ -181,10 +321,8 @@ impl Hosting {
             {
                 return Err("desktop games require a single 127.0.0.1 destination".into());
             }
-            let mt = std::fs::metadata(self.keys_path(id))
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            let mt = stamp(&self.keys_path(id))
+                .and_then(|(modified, ..)| modified.duration_since(UNIX_EPOCH).ok())
                 .map(|t| t.as_nanos().min(i64::MAX as u128) as i64)
                 .unwrap_or(0);
             let mut approved_error = None;
@@ -232,6 +370,7 @@ impl Hosting {
             }
             observed.push(observation);
         }
+        self.game_keys.retain(|id, _| ids.contains(id.as_str()));
         let event = serde_json::from_value(
             json!({"type":"observe","games":observed,"nowNs":self.now_ns()}),
         )
@@ -241,51 +380,68 @@ impl Hosting {
 
     fn observe_config(
         &mut self,
-        loaded: Result<Value>,
+        loaded: std::result::Result<Loaded, &'static str>,
         worlds: &BTreeSet<LanWorld>,
-    ) -> (Event, Value, BTreeSet<String>, bool) {
-        let lan_live = self.live_lan(loaded.as_ref().unwrap_or(&Value::Null), worlds);
-        let loaded = loaded.and_then(|games| Ok((self.observe(&games, &lan_live)?, games)));
-        let ((event, scopes), games, invalid) = match loaded {
-            Ok((observation, games)) => (observation, games, false),
-            Err(_) => (
-                (
-                    Event::InvalidConfig {
-                        cause: "invalid desktop hosting configuration".into(),
-                    },
-                    Scopes::new(),
-                ),
-                Value::Null,
-                true,
-            ),
-        };
-        self.scopes = scopes;
-        (event, games, lan_live, invalid)
+    ) -> Observed {
+        let observed = loaded.and_then(|Loaded { games, stale }| {
+            let lan_live = self.live_lan(&games, worlds);
+            let (event, scopes) = self.observe(&games, &lan_live).map_err(|_| INVALID)?;
+            self.scopes = scopes;
+            Ok(Observed {
+                event,
+                games,
+                lan_live,
+                stale,
+                failure: None,
+            })
+        });
+        observed.unwrap_or_else(|failure| {
+            self.scopes = Scopes::new();
+            Observed {
+                event: Event::InvalidConfig {
+                    cause: "invalid desktop hosting configuration".into(),
+                },
+                games: Value::Null,
+                lan_live: BTreeSet::new(),
+                stale: false,
+                failure: Some(failure),
+            }
+        })
     }
 
     fn reconcile(&mut self) -> Result<()> {
         let loaded = self.load_games();
-        let worlds = self.observe_lan(loaded.as_ref().unwrap_or(&Value::Null));
-        let (event, mut games, mut lan_live, mut invalid) = self.observe_config(loaded, &worlds);
+        // Without a readable configuration nothing runs, but a shared LAN world
+        // is remembered: it resumes if the next version still allows it.
+        let worlds = match &loaded {
+            Ok(loaded) => self.observe_lan(&loaded.games),
+            Err(_) => BTreeSet::new(),
+        };
+        let mut seen = self.observe_config(loaded, &worlds);
         // Collect before closing a generation, keeping requests for the same
         // identity across approval, revocation and destination changes.
         let sampled = self.sample_peers();
-        let mut change = supervisor::reduce(self.state.clone(), event)?;
+        let mut change = supervisor::reduce(self.state.clone(), seen.event)?;
         loop {
             if !change.has_grants() {
                 self.stop_generations(&change.effects)?;
                 self.state.adopt(change.state, &change.effects);
                 break;
             }
-            let Some(lock) = config::try_lock_mutations(&self.dir)? else {
+            let lock = if seen.stale {
+                None
+            } else {
+                config::try_lock_mutations(&self.dir)?
+            };
+            let Some(lock) = lock else {
                 self.stop_generations(&change.effects)?;
                 self.save_connections();
                 return sampled;
             };
-            let mut event;
-            (event, games, lan_live, invalid) = self.observe_config(self.load_games(), &worlds);
-            change = supervisor::reduce(self.state.clone(), event)?;
-            if !change.has_grants() {
+            let loaded = self.load_games();
+            seen = self.observe_config(loaded, &worlds);
+            change = supervisor::reduce(self.state.clone(), seen.event)?;
+            if seen.stale || !change.has_grants() {
                 drop(lock);
                 continue;
             }
@@ -295,14 +451,15 @@ impl Hosting {
                 self.stop_generations(&change.effects)?;
             } else {
                 self.state = change.state;
-                let followups = self.apply_grants(change.effects, &games)?;
+                let followups = self.apply_grants(change.effects, &seen.games)?;
                 drop(lock);
                 if !self.stop_generations(&followups)? {
                     break;
                 }
             }
-            (event, games, lan_live, invalid) = self.observe_config(self.load_games(), &worlds);
-            change = supervisor::reduce(self.state.clone(), event)?;
+            let loaded = self.load_games();
+            seen = self.observe_config(loaded, &worlds);
+            change = supervisor::reduce(self.state.clone(), seen.event)?;
         }
         let current = supervisor::reduce(self.state.clone(), Event::Commit)?;
         self.state = current.state;
@@ -314,11 +471,11 @@ impl Hosting {
                 (text(&status, "id").to_owned(), status)
             })
             .collect();
-        if invalid {
-            return Err("Desktop hosting stopped because its configuration is invalid".into());
+        if let Some(failure) = seen.failure {
+            return Err(failure.into());
         }
-        self.games = games;
-        self.lan_live = lan_live;
+        self.games = seen.games;
+        self.lan_live = seen.lan_live;
         self.save_connections();
         sampled
     }
@@ -385,6 +542,7 @@ impl Hosting {
             self.record_connections(id, &peers["connected"]);
             self.running_identities.remove(id);
             self.state.record_stop(id, *generation);
+            self.connections_saved = None;
             stopped = true;
         }
         Ok(stopped)
@@ -393,6 +551,7 @@ impl Hosting {
     pub fn shutdown(&mut self) -> Result<()> {
         let change = supervisor::reduce(std::mem::take(&mut self.state), Event::Shutdown)?;
         let stopped = self.stop_generations(&change.effects);
+        self.connections_saved = None;
         self.save_connections();
         stopped.map(|_| ())
     }
@@ -472,11 +631,16 @@ impl Hosting {
             self.connections_dirty |= peers.len() != len;
             !peers.is_empty()
         });
-        if self.connections_dirty {
+        // The times change every few seconds while friends play.
+        let due = self
+            .connections_saved
+            .is_none_or(|saved| saved.elapsed() >= CONNECTIONS_INTERVAL);
+        if self.connections_dirty && due {
             let value =
                 serde_json::to_vec(&self.connections).expect("connection timestamps serialize");
             if storage::write_atomic(&self.dir.join("connections.json"), &value).is_ok() {
                 self.connections_dirty = false;
+                self.connections_saved = Some(Instant::now());
             }
         }
     }
@@ -604,7 +768,10 @@ impl Hosting {
                 self.close_idle_lan();
                 Ok(Value::Null)
             }
-            "hostedInvitation" => self.invitation(self.game(id)?),
+            "hostedInvitation" => {
+                let game = self.game(id)?.clone();
+                self.invitation(&game)
+            }
             _ => Err("unknown desktop hosting command".into()),
         }
     }
@@ -646,11 +813,18 @@ impl Hosting {
             .ok_or_else(|| "Hosted game was removed".into())
     }
 
-    fn mutate(&mut self, action: &str, mut input: Value) -> Result<()> {
+    fn write_config(&mut self, action: &str, mut input: Value) -> Result<Value> {
         input["action"] = json!(action);
         input["path"] = json!(self.path());
+        let result = config::dispatch("config.agent_mutate", input)?;
+        // The last read is out of date. A revocation must not wait for it.
+        self.last_read = None;
+        Ok(result)
+    }
+
+    fn mutate(&mut self, action: &str, input: Value) -> Result<()> {
         let approval_id = (action == "approve").then(|| text(&input, "id").to_owned());
-        let result = config::dispatch("config.agent_mutate", input);
+        let result = self.write_config(action, input);
         // Observe even a failed write. The key file or config may have changed.
         self.refresh();
         result?;
@@ -746,7 +920,7 @@ impl Hosting {
         Ok(json!({"id":id}))
     }
 
-    fn invitation(&self, game: &Value) -> Result<Value> {
+    fn invitation(&mut self, game: &Value) -> Result<Value> {
         let keys = self
             .keys(text(game, "id"))
             .map_err(|_| "Could not unlock this game's keys")?;
@@ -761,7 +935,7 @@ impl Hosting {
         pure::dispatch("invite.encode", invite)
     }
 
-    fn view(&self) -> Value {
+    fn view(&mut self) -> Value {
         let mut pending_by_game: BTreeMap<String, Vec<_>> = BTreeMap::new();
         for request in self.requests.list(&self.scopes, chrono::Utc::now()) {
             pending_by_game
@@ -769,8 +943,13 @@ impl Hosting {
                 .or_default()
                 .push(request);
         }
+        let ids: Vec<_> = rows(&self.games)
+            .iter()
+            .map(|game| text(game, "id").to_owned())
+            .collect();
+        let fingerprints: Vec<_> = ids.iter().map(|id| self.fingerprint(id)).collect();
         let mut result = Vec::new();
-        for game in rows(&self.games) {
+        for (game, fingerprint) in rows(&self.games).iter().zip(fingerprints) {
             let id = text(game, "id");
             let status = &self.statuses[id];
             let approved: Vec<_> = rows(&game["devices"])
@@ -798,14 +977,6 @@ impl Hosting {
             } else {
                 text(status, "detail")
             };
-            let fingerprint = self
-                .keys(id)
-                .and_then(|keys| bridge::call(json!({"method":"host_public_key","keys":keys})))
-                .ok()
-                .and_then(|key| {
-                    key.as_str()
-                        .map(gamelink_core::requests::server_fingerprint)
-                });
             result.push(json!({
                 "serverFingerprint":fingerprint,"id":id,"name":game["name"],"game":game["type"],"port":port,"lan":is_lan(game),
                 "enabled":shared,"paused":paused,"state":status["state"],"detail":detail,"approved":approved,"pending":pending
@@ -1436,7 +1607,7 @@ mod tests {
         assert_eq!(error, "Could not start the Tailcat game tunnel");
         assert_eq!(hosting.view()[0]["state"], "error");
         assert_eq!(
-            hosting.load_games().unwrap()[0]["devices"][1]["publicKey"],
+            hosting.load_games().unwrap().games[0]["devices"][1]["publicKey"],
             bob
         );
 
@@ -1445,6 +1616,324 @@ mod tests {
         hosting.refresh();
         assert_eq!(hosting.view()[0]["state"], "serving");
         assert_eq!(hosting.view()[0]["approved"][1]["publicKey"], bob);
+    }
+
+    /// One game with one approved device, hosted through a recording bridge.
+    #[cfg(unix)]
+    struct Hosted {
+        dir: tempfile::TempDir,
+        hosting: Hosting,
+        id: String,
+        device: String,
+        calls: Rc<RefCell<Vec<String>>>,
+        peers: Rc<RefCell<Value>>,
+        fail_start: Rc<std::cell::Cell<bool>>,
+        _fake: bridge::fake::Installed,
+    }
+
+    #[cfg(unix)]
+    impl Hosted {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let peers = Rc::new(RefCell::new(Value::Null));
+            let fail_start = Rc::new(std::cell::Cell::new(false));
+            let (log, connected, reject) = (calls.clone(), peers.clone(), fail_start.clone());
+            let fake = bridge::fake::install(move |request| {
+                let method = text(request, "method");
+                log.borrow_mut().push(method.to_owned());
+                Ok(match method {
+                    "host_generate" => {
+                        let secret = config::dispatch("config.new_id", Value::Null)?;
+                        json!({"privateKey":secret,"presharedKey":secret})
+                    }
+                    "host_start" if reject.get() => return Err("test start failure".into()),
+                    "host_public_key" => json!("nodekey:hostedfullkey"),
+                    "host_peers" => connected.borrow().clone(),
+                    _ => Value::Null,
+                })
+            });
+            let mut hosting = Hosting::new(dir.path().join("hosting"));
+            let game = hosting.command(
+                &json!({"method":"createHostedGame","game":"minecraft-java","name":"Game","port":25565}),
+                Some(&json!({"RegionID":1,"Nodes":[{}]})),
+            ).unwrap();
+            let id = text(&game, "id").to_owned();
+            let device = generated_public_key();
+            hosting
+                .command(
+                    &json!({"method":"approveHostedDevice","id":id,"publicKey":device,"label":"Friend"}),
+                    None,
+                )
+                .unwrap();
+            calls.borrow_mut().clear();
+            Self {
+                dir,
+                hosting,
+                id,
+                device,
+                calls,
+                peers,
+                fail_start,
+                _fake: fake,
+            }
+        }
+
+        /// Reconciles and returns the starts and stops it caused.
+        fn refresh(&mut self) -> Vec<String> {
+            self.calls.borrow_mut().clear();
+            self.hosting.refresh();
+            let calls = self.calls.borrow();
+            let effects = calls
+                .iter()
+                .filter(|m| matches!(m.as_str(), "host_start" | "host_stop" | "host_allow"));
+            effects.cloned().collect()
+        }
+
+        fn state(&mut self) -> Value {
+            self.hosting.view()[0]["state"].clone()
+        }
+    }
+
+    /// Makes a file unreadable without changing it, or readable again.
+    #[cfg(unix)]
+    fn set_readable(path: &Path, readable: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if readable { 0o600 } else { 0 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            std::fs::read(path).is_ok(),
+            readable,
+            "these tests cannot run as root"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_briefly_unreadable_config_keeps_friends_connected_for_ten_seconds() {
+        let mut h = Hosted::new();
+        let path = h.hosting.path();
+        set_readable(&path, false);
+        for _ in 0..3 {
+            assert!(h.refresh().is_empty());
+            assert_eq!(h.hosting.issue, None);
+            assert_eq!(h.state(), "serving");
+        }
+        set_readable(&path, true);
+        assert!(h.refresh().is_empty());
+
+        // Each failure gets its own grace period, and it ends.
+        set_readable(&path, false);
+        assert!(h.refresh().is_empty());
+        let last = h.hosting.last_read.as_mut().unwrap();
+        *last.failing_since.as_mut().unwrap() -= READ_GRACE;
+        assert_eq!(h.refresh(), ["host_stop"]);
+        assert_eq!(h.hosting.issue.as_deref(), Some(UNREADABLE));
+        assert!(h.refresh().is_empty());
+        set_readable(&path, true);
+        assert_eq!(h.refresh(), ["host_start"]);
+        assert_eq!(h.state(), "serving");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_shared_lan_world_resumes_after_a_long_read_failure_unless_it_was_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let log = calls.clone();
+        let _fake = bridge::fake::install(move |request| {
+            log.borrow_mut().push(text(request, "method").to_owned());
+            Ok(match text(request, "method") {
+                "lan_scan" | "lan_packets" => json!([{"name":"Cabin","port":51000}]),
+                "host_generate" => {
+                    let secret = config::dispatch("config.new_id", Value::Null)?;
+                    json!({"privateKey":secret,"presharedKey":secret})
+                }
+                _ => Value::Null,
+            })
+        });
+        let count = |method: &str| calls.borrow().iter().filter(|m| *m == method).count();
+        let mut hosting = Hosting::new(dir.path().join("hosting"));
+        hosting
+            .command(&json!({"method":"scanLanWorlds"}), None)
+            .unwrap();
+        let share = json!({"method":"shareLanWorld","name":"Cabin","port":51000});
+        let game = hosting
+            .command(&share, Some(&json!({"RegionID":1,"Nodes":[{}]})))
+            .unwrap();
+        let path = hosting.path();
+        let fail = |hosting: &mut Hosting, starts: usize| {
+            set_readable(&path, false);
+            hosting.refresh();
+            let last = hosting.last_read.as_mut().unwrap();
+            *last.failing_since.as_mut().unwrap() -= READ_GRACE;
+            hosting.refresh();
+            assert_eq!((count("host_start"), count("host_stop")), (starts, starts));
+            set_readable(&path, true);
+        };
+        fail(&mut hosting, 1);
+        hosting.refresh();
+        assert_eq!(count("host_start"), 2);
+
+        fail(&mut hosting, 2);
+        config::dispatch(
+            "config.agent_mutate",
+            json!({"path":hosting.path(),"action":"set_disabled","id":game["id"],"value":{"disabled":true}}),
+        )
+        .unwrap();
+        hosting.refresh();
+        assert_eq!(count("host_start"), 2);
+        assert!(hosting.lan_ports.is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn invalid_or_changed_configuration_stops_access_without_a_grace_period() {
+        let mut h = Hosted::new();
+        let path = h.hosting.path();
+        let good = storage::read_bounded(&path).unwrap();
+        for bad in [b"{not json".as_slice(), b"{\"version\":2,\"games\":[]}"] {
+            storage::write_atomic(&path, bad).unwrap();
+            assert_eq!(h.refresh(), ["host_stop"]);
+            assert_eq!(h.hosting.issue.as_deref(), Some(INVALID));
+            // An invalid file does not become acceptable by being unreadable.
+            set_readable(&path, false);
+            h.refresh();
+            assert!(h.hosting.issue.is_some());
+            storage::write_atomic(&path, &good).unwrap();
+            assert_eq!(h.refresh(), ["host_start"]);
+        }
+
+        // Another process revokes the device, and then the file is locked.
+        config::dispatch(
+            "config.agent_mutate",
+            json!({"path":path,"action":"revoke","id":h.id,"publicKey":h.device}),
+        )
+        .unwrap();
+        set_readable(&path, false);
+        assert_eq!(h.refresh(), ["host_stop"]);
+        set_readable(&path, true);
+        assert_eq!(h.refresh(), ["host_start"]);
+        assert_eq!(h.state(), "inactive");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revoking_in_the_app_ends_the_grace_period_of_an_older_read() {
+        let mut h = Hosted::new();
+        let path = h.hosting.path();
+        // A locked file cannot be changed, and the failed attempt drops nobody.
+        set_readable(&path, false);
+        let revoke = json!({"method":"revokeHostedDevice","id":h.id,"publicKey":h.device});
+        assert!(h.hosting.command(&revoke, None).is_err());
+        assert_eq!(h.state(), "serving");
+        set_readable(&path, true);
+        h.calls.borrow_mut().clear();
+        h.hosting.command(&revoke, None).unwrap();
+        assert!(h.calls.borrow().iter().any(|m| m == "host_stop"));
+        assert_eq!(h.state(), "inactive");
+        assert_eq!(h.hosting.view()[0]["approved"], json!([]));
+
+        // The saved revocation cannot be read back, and the file looks the same
+        // as before it, as it can where time stamps are coarse.
+        let mut h = Hosted::new();
+        let path = h.hosting.path();
+        let revoke = json!({"id":h.id,"publicKey":h.device});
+        h.hosting.write_config("revoke", revoke).unwrap();
+        if let Some(last) = &mut h.hosting.last_read {
+            last.stamp = stamp(&path).unwrap();
+        }
+        set_readable(&path, false);
+        assert_eq!(h.refresh(), ["host_stop"]);
+        set_readable(&path, true);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_config_still_expires_access_and_never_grants_it() {
+        let mut h = Hosted::new();
+        let path = h.hosting.path();
+        let keys_path = h.hosting.keys_path(&h.id);
+        let mut keys = h.hosting.keys(&h.id).unwrap();
+        keys["expiresAt"] =
+            json!((chrono::Utc::now() + chrono::Duration::milliseconds(700)).to_rfc3339());
+        let sealed = json!({"sealed":storage::seal(&keys.to_string()).unwrap()});
+        storage::write_atomic(&keys_path, sealed.to_string().as_bytes()).unwrap();
+        assert_eq!(h.refresh(), ["host_stop", "host_start"]);
+        set_readable(&path, false);
+        assert!(h.refresh().is_empty());
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(h.refresh(), ["host_stop"]);
+
+        // A failed start is due again, but the file cannot be read.
+        let mut h = Hosted::new();
+        let path = h.hosting.path();
+        h.fail_start.set(true);
+        let disabled = |h: &mut Hosted, disabled: bool| {
+            config::dispatch(
+                "config.agent_mutate",
+                json!({"path":path,"action":"set_disabled","id":h.id,"value":{"disabled":disabled}}),
+            )
+            .unwrap();
+            h.refresh()
+        };
+        assert_eq!(disabled(&mut h, true), ["host_stop"]);
+        assert_eq!(disabled(&mut h, false), ["host_start"]);
+        assert_eq!(h.state(), "error");
+        h.fail_start.set(false);
+        h.hosting.clock -= Duration::from_secs(11);
+        set_readable(&path, false);
+        assert!(h.refresh().is_empty());
+        set_readable(&path, true);
+        assert_eq!(h.refresh(), ["host_start"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unchanged_keys_are_unlocked_once_and_replaced_keys_at_once() {
+        let mut h = Hosted::new();
+        h.hosting.view();
+        let keys_path = h.hosting.keys_path(&h.id);
+        // Unlocking them again would fail and stop the game.
+        set_readable(&keys_path, false);
+        h.calls.borrow_mut().clear();
+        for _ in 0..10 {
+            h.hosting.refresh();
+            assert!(h.hosting.view()[0]["serverFingerprint"].is_string());
+        }
+        let calls = h.calls.borrow().clone();
+        assert!(calls.iter().all(|m| m == "host_peers"), "{calls:?}");
+        set_readable(&keys_path, true);
+
+        storage::write_atomic(&keys_path, b"{}").unwrap();
+        assert_eq!(h.refresh(), ["host_stop"]);
+        assert_eq!(h.state(), "error");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn connection_times_are_saved_once_a_minute_and_when_hosting_stops() {
+        let mut h = Hosted::new();
+        let path = h.dir.path().join("hosting/connections.json");
+        let mut connect = |time: &str| {
+            *h.peers.borrow_mut() = json!({(&h.id):{"connected":{(&h.device):time}}});
+            h.hosting.refresh();
+            assert_eq!(h.hosting.view()[0]["approved"][0]["lastConnected"], time);
+            std::fs::read_to_string(&path).unwrap()
+        };
+        assert!(connect("2026-01-01T00:00:00Z").contains("00:00:00Z"));
+        assert!(connect("2026-01-01T00:00:05Z").contains("00:00:00Z"));
+        h.hosting.connections_saved = Some(Instant::now() - CONNECTIONS_INTERVAL);
+        h.hosting.refresh();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("00:00:05Z"));
+        *h.peers.borrow_mut() = json!({(&h.id):{"connected":{(&h.device):"2026-01-01T00:00:10Z"}}});
+        h.hosting.refresh();
+        h.hosting.shutdown().unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("00:00:10Z"));
     }
 
     fn generated_public_key() -> String {
@@ -1463,7 +1952,7 @@ mod tests {
 
     #[test]
     fn a_hosted_game_cannot_reconcile_to_a_non_loopback_destination() {
-        let host = Hosting::new(PathBuf::new());
+        let mut host = Hosting::new(PathBuf::new());
         assert!(host
             .observe(
                 &json!([{

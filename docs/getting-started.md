@@ -24,10 +24,14 @@ folder instead. If your list appears empty after a relaunch, check which
 folder the app opened. To see servers saved in a custom profile, relaunch
 with the same `GAMELINK_HOME` while that folder still exists.
 
+If GameLink cannot start, it shows the reason and this folder. Only one
+GameLink can use a folder at a time.
+
 ## Host from your Windows PC
 
 1. Run GameLink on Windows 10 or 11 with the WebView2 runtime. Keep the
-   desktop app open while friends are playing.
+   desktop app open while friends are playing. Closing it asks first if that
+   would disconnect someone.
 2. For Minecraft Java, open your world, choose **Open to LAN**, and start the
    LAN world. GameLink shows a prompt on **Dashboard** when it detects the
    world. Choose **Share world** to add it to **Your Servers** and **Servers**.
@@ -233,7 +237,9 @@ default `.minecraft/servers.dat`. For Prism, enter the full path to Prism's
 `instances` folder to sync its existing instances too. GameLink backs up an
 existing list to `servers.dat.gamelink-backup` before modifying it and skips
 files it cannot read. Turning the setting off or deleting a server removes
-the corresponding GameLink entries.
+the corresponding GameLink entries. Rename a server in GameLink, not in
+Minecraft: a renamed entry counts as your own, so GameLink adds a new one and
+leaves yours alone.
 
 Click **Join** or **Play** in GameLink, then select **Our Minecraft (GameLink)**
 under **Multiplayer**. If the stable port was busy, GameLink updates the entry

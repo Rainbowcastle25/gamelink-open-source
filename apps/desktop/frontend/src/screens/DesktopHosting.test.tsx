@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
@@ -363,4 +363,40 @@ it("dismisses a linked game's join request on the node without approving it", as
   expect(dismiss.mock.calls).toEqual([[game.id, game.serverFingerprint, request]]);
   expect(approve).not.toHaveBeenCalled();
   expect(within(card).queryByText("Incoming join requests")).not.toBeInTheDocument();
+});
+
+it("stops looking for worlds and games while the window is hidden", async () => {
+  vi.useFakeTimers();
+  try {
+    const backend = createMockBackend({ delayMs: 0 });
+    const scan = vi.spyOn(backend, "scanLanWorlds");
+    const hosted = vi.spyOn(backend, "hostedGames");
+    const stop = vi.spyOn(backend, "stopLanScan");
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const change = (value: boolean) => act(async () => {
+      hidden.mockReturnValue(value);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    renderApp(<DashboardScreen />, { backend });
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(scan.mock.calls.length).toBeGreaterThan(3);
+    expect(hosted.mock.calls.length).toBeGreaterThan(1);
+
+    await change(true);
+    expect(stop).toHaveBeenCalledOnce();
+    scan.mockClear();
+    hosted.mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(scan).not.toHaveBeenCalled();
+    expect(hosted).not.toHaveBeenCalled();
+    // The last known games stay on screen meanwhile.
+    expect(screen.getByText("Share “Demo: LAN Cabin”?")).toBeInTheDocument();
+
+    await change(false);
+    expect(scan).toHaveBeenCalledOnce();
+    expect(hosted).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
 });

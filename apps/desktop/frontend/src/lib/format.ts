@@ -69,3 +69,8 @@ export function sentence(msg: string): string {
   const s = t[0].toUpperCase() + t.slice(1);
   return /[.!?]$/.test(s) ? s : `${s}.`;
 }
+
+/** Whether two backend results hold the same data, so an unchanged poll renders nothing. */
+export function sameData(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}

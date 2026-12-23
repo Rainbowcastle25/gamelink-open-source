@@ -81,13 +81,7 @@ impl MinecraftLists {
                         .and_then(|n| u16::try_from(n).ok())
                         .filter(|&n| n != 0),
                 ) {
-                    desired.insert(
-                        id.to_owned(),
-                        minecraft::Entry {
-                            name: name.to_owned(),
-                            port,
-                        },
-                    );
+                    desired.insert(id.to_owned(), minecraft::Entry::new(name, port));
                 }
             }
             if let Some(dir) = default {

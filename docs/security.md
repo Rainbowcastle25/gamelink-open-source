@@ -22,7 +22,7 @@ protect, what it assumes, and what it does not defend against.
 | Additional approvals preserve live sessions | A serving game updates both allowlists in place. The first approval starts serving game ports with a fresh server. An unsuccessful update restarts the server from the configured list |
 | Per-game identity | Own key + PSK per game; no key is shared across games or with the desktop identity |
 | Agent invitation rotation and expiry | Rotation replaces the per-game key and PSK. At expiry the host retires the whole identity, including established sessions. Device approvals carry over to the next identity |
-| Revocation works | The device is refused from the first step, its live TCP and UDP sessions are closed, and Tailcat drops it. Other devices stay connected. If any step fails, the game's server closes and restarts with the remaining keys. Tested end to end |
+| Revocation works | The device is refused from the first step, its live TCP and UDP sessions are closed, and Tailcat drops it. Other devices stay connected. If any step fails, the game's server closes and restarts with the remaining keys. Tested end to end. If another program briefly locks the desktop app's unchanged hosting settings, running games continue for up to 10 seconds; revocation, expiry, and changed or invalid settings still stop access at once |
 | Narrow listeners | Desktop client game sockets and desktop host destinations use `127.0.0.1`. Minecraft Java discovery receives only multicast announcements: Windows binds the wildcard address but accepts only group-destined datagrams from this PC. The Linux agent defaults to a loopback destination. The explicit Bedrock Console Bridge uses a Wi-Fi discovery/media path scoped to one configured server IPv4 and media-port range |
 | No SSH, shell, file transfer | No such handler exists in GameLink. Tailcat's SSH/SFTP server is compiled out (`ts_omit_ssh`). Optional host administration is a bearer-authenticated, loopback-only API for explicit Pterodactyl refresh, per-game device approval/import, and signed Linux agent updates. It is off by default and exposes no shell, console, files, or power controls |
 | No general LAN access or exit node | No route forwarding is enabled. The optional Console Bridge only accepts traffic for the selected Bedrock server and configured media range; it does not expose other host or LAN ports |
@@ -186,7 +186,8 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
    people you trust.
 6. **DPAPI binds the identity file to the Windows user.** Copying the file to
    another PC or user will not work; you must create a new identity and ask the
-   host to approve it again. That is intentional.
+   host to approve it again. That is intentional. GameLink offers this when it
+   starts, and renames the old file to `identity-old-<date>-<n>.json`.
 7. **Local-machine exposure.** Any program on the friend's PC can connect to the
    loopback listener while it is open (loopback is not a security boundary
    against local software). On a shared computer, remember to disconnect.

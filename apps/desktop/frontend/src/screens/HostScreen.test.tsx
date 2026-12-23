@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { HostScreen } from "./HostScreen";
 import { createMockBackend } from "../lib/mockBackend";
@@ -98,5 +98,37 @@ describe("HostScreen", () => {
     finish(undefined as never);
     expect(await screen.findByRole("alert")).toHaveTextContent("host request failed (HTTP 503)");
     expect(refresh).toBeEnabled();
+  });
+
+  it("removes a retired host after asking and shows the next saved one", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    const first = "https://retired.example";
+    const second = "https://kept.example";
+    backend.hostConnection = vi.fn().mockResolvedValue({ endpoint: first, configured: true, savedHosts: [{ endpoint: first, name: "" }, { endpoint: second, name: "" }] });
+    const remove = vi.spyOn(backend, "removeHost").mockResolvedValue({ endpoint: second, configured: true, savedHosts: [{ endpoint: second, name: "" }] });
+    const { user } = renderApp(<HostScreen />, { backend });
+
+    await user.click(await screen.findByRole("button", { name: "Remove host" }));
+    const dialog = screen.getByRole("dialog", { name: "Remove this host?" });
+    expect(dialog).toHaveTextContent(first);
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(remove).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Remove host" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Remove host" }));
+    expect(await screen.findByText("Host and its token removed from this device.")).toBeInTheDocument();
+    expect(remove).toHaveBeenCalledExactlyOnceWith(first);
+    expect(screen.getByLabelText("Host endpoint")).toHaveValue(second);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("shows the agent's reason for a failed Refresh as plain text", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    await backend.configureHost("https://host.example", "token");
+    const reason = "Refresh failed: the Panel said \"<b>no</b>\". Check `wings.yml`. Previous registrations were kept.";
+    backend.refreshHost = vi.fn().mockRejectedValue(reason);
+    const { user } = renderApp(<HostScreen />, { backend });
+    await user.click(await screen.findByRole("button", { name: "Refresh games" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(reason);
   });
 });

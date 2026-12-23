@@ -66,6 +66,8 @@ export interface Backend {
   refreshPanelInventory(): Promise<PanelInventorySnapshot | null>;
   hostConnection(): Promise<HostConnection>;
   configureHost(endpoint: string, token: string): Promise<HostConnection>;
+  /** Forgets a saved host and its token on this device. */
+  removeHost(endpoint: string): Promise<HostConnection>;
   hostStatus(): Promise<HostSnapshot>;
   refreshHost(): Promise<HostSnapshot>;
   importHostGame(gameID: string, serverFingerprint: string): Promise<ServerView>;
@@ -159,6 +161,7 @@ export const backend: Backend = {
   refreshPanelInventory: lazy((b) => b.refreshPanelInventory.bind(b)),
   hostConnection: lazy((b) => b.hostConnection.bind(b)),
   configureHost: lazy((b) => b.configureHost.bind(b)),
+  removeHost: lazy((b) => b.removeHost.bind(b)),
   hostStatus: lazy((b) => b.hostStatus.bind(b)),
   refreshHost: lazy((b) => b.refreshHost.bind(b)),
   importHostGame: lazy((b) => b.importHostGame.bind(b)),
