@@ -14,7 +14,10 @@ use std::{
 };
 use url::Url;
 
-const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+// The HTTP shim's own ceiling. Each server carries its egg, including the
+// install script, so a page must stay well below it.
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const PAGE_SIZE: usize = 50;
 const MAX_PAGES: usize = 1000;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -46,6 +49,7 @@ pub fn refresh(
     request: &dyn Fn(Value) -> Result<Value, String>,
     generated: &dyn Fn() -> Result<Value, String>,
     region: &Value,
+    adopt_origin: bool,
 ) -> Result<Value, String> {
     let base = parse_settings(settings)?;
     let deadline = Instant::now() + REFRESH_TIMEOUT;
@@ -104,10 +108,19 @@ pub fn refresh(
         games.push(game);
     }
 
-    config::dispatch(
+    let synced = config::dispatch(
         "config.agent_mutate",
-        json!({"path":path,"action":"sync_managed","origin":origin,"games":games,"keys":keys}),
+        json!({"path":path,"action":"sync_managed","origin":origin,"games":games,"keys":keys,
+            "now":crate::now(),"adoptOrigin":adopt_origin}),
     )?;
+    let forgotten = crate::rows(&synced["forgotten"]);
+    if !forgotten.is_empty() {
+        crate::log(&format!(
+            "deleted the saved identity of {} server(s) that left the Panel longest ago: {}",
+            forgotten.len(),
+            json!(forgotten)
+        ));
+    }
 
     let mut statuses = Vec::with_capacity(inventory.len());
     for server in &inventory {
@@ -134,12 +147,16 @@ pub fn refresh(
         statuses.push(status);
     }
 
-    Ok(json!({
+    let mut result = json!({
         "origin":origin,
         "discovered":inventory.len(),
         "disabled":inventory.iter().filter(|s|s.suspended).count(),
         "statuses":statuses
-    }))
+    });
+    if adopt_origin {
+        result["leftBehind"] = synced["leftBehind"].clone();
+    }
+    Ok(result)
 }
 
 struct Settings {
@@ -296,7 +313,7 @@ fn walk_inventory(
             settings.url.path().trim_end_matches('/')
         ));
         url.set_query(Some(&format!(
-            "include=allocations,egg&per_page=100&page={page}"
+            "include=allocations,egg&per_page={PAGE_SIZE}&page={page}"
         )));
         let value = request(json!({
             "method":"http",
@@ -307,7 +324,7 @@ fn walk_inventory(
             "timeoutSeconds":timeout,
             "maxBytes":MAX_RESPONSE_BYTES
         }))
-        .map_err(|_| "Pterodactyl inventory request failed")?;
+        .map_err(|error| inventory_error(&error))?;
         if Instant::now() >= deadline {
             return Err("Pterodactyl inventory timed out".into());
         }
@@ -333,6 +350,27 @@ fn walk_inventory(
         }
     }
     Err("Pterodactyl inventory exceeded the page limit".into())
+}
+
+// Only the shim's fixed messages are passed on. Any other text could contain a
+// URL or credential.
+fn inventory_error(error: &str) -> String {
+    let status = error
+        .strip_prefix("HTTP transport returned status ")
+        .and_then(|status| status.parse::<u16>().ok());
+    match status {
+        Some(status @ (401 | 403)) => format!(
+            "the Panel refused the Application API key (HTTP {status}); check the key and its read permissions"
+        ),
+        Some(status) => format!("the Panel answered HTTP {status} to the server list"),
+        None if error == "HTTP transport response exceeded its limit or could not be read" => {
+            "the Panel's server list was too large or was cut off".into()
+        }
+        None if error == "HTTP transport response was not valid JSON" => {
+            "the Panel's server list was not valid JSON; check panelUrl".into()
+        }
+        None => "could not reach the Panel; check panelUrl and the network".into(),
+    }
 }
 
 fn parse_server(settings: &Settings, row: &Value, out: &mut Vec<Server>) -> Result<(), String> {
@@ -605,6 +643,7 @@ mod tests {
             &request,
             &gen,
             &region(),
+            false,
         )
         .unwrap();
         assert_eq!(requests.get(), 2);
@@ -658,7 +697,7 @@ mod tests {
             Ok(generated())
         };
         let settings = settings("http://127.0.0.1:8080/panel");
-        refresh(dir.path(), &settings, &request, &gen, &region()).unwrap();
+        refresh(dir.path(), &settings, &request, &gen, &region(), false).unwrap();
         let id = stable_id("stable-server-uuid");
         let keys_path = dir.path().join("keys").join(format!("{id}.json"));
         let first_keys = fs::read(&keys_path).unwrap();
@@ -669,7 +708,7 @@ mod tests {
         .unwrap();
         let created = first_cfg["games"][0]["created"].clone();
         changed.set(true);
-        let result = refresh(dir.path(), &settings, &request, &gen, &region()).unwrap();
+        let result = refresh(dir.path(), &settings, &request, &gen, &region(), false).unwrap();
         assert_eq!(result["statuses"][0]["state"], "stopped");
         assert_eq!(generated_count.get(), 1);
         assert_eq!(fs::read(&keys_path).unwrap(), first_keys);
@@ -682,6 +721,122 @@ mod tests {
         assert_eq!(cfg["games"][0]["name"], "界".repeat(64));
         assert_eq!(cfg["games"][0]["dest"], "192.0.2.22:25570");
         assert_eq!(cfg["games"][0]["created"], created);
+    }
+
+    #[test]
+    fn large_inventories_stay_below_the_response_limit() {
+        let dir = tempdir().unwrap();
+        init(dir.path());
+        // 3 MiB in total: 120 servers, one of them on this node.
+        let servers: Vec<_> = (0..120)
+            .map(|n| {
+                let node = if n == 119 { 7 } else { 8 };
+                let mut row = entry(
+                    &format!("{n:08}-server"),
+                    "Game",
+                    node,
+                    10,
+                    1,
+                    "192.0.2.1",
+                    25565,
+                );
+                row["attributes"]["egg_script"] = json!("x".repeat(26 * 1024));
+                row
+            })
+            .collect();
+        let request = |input: Value| {
+            let url = Url::parse(input["url"].as_str().unwrap()).unwrap();
+            if url.path().contains("/api/client/") {
+                return Err("offline".into());
+            }
+            let query = |name: &str| -> usize {
+                let pair = url.query_pairs().find(|(k, _)| k == name).unwrap();
+                pair.1.parse().unwrap()
+            };
+            let (size, page) = (query("per_page"), query("page"));
+            let pages = servers.len().div_ceil(size);
+            let rows: Vec<_> = servers.iter().skip((page - 1) * size).take(size).collect();
+            let body = json!({"data":rows,"meta":{"pagination":{"current_page":page,"total_pages":pages}}});
+            // shim/hosthttp applies the lower of the two limits.
+            let limit = input["maxBytes"].as_u64().unwrap().min(2 << 20);
+            if body.to_string().len() as u64 > limit {
+                return Err(
+                    "HTTP transport response exceeded its limit or could not be read".into(),
+                );
+            }
+            Ok(body)
+        };
+        let result = refresh(
+            dir.path(),
+            &settings("http://127.0.0.1:8080"),
+            &request,
+            &|| Ok(generated()),
+            &region(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(result["discovered"], 1);
+    }
+
+    #[test]
+    fn panel_failures_name_the_cause_without_repeating_transport_text() {
+        for (error, expected) in [
+            (
+                "HTTP transport returned status 403",
+                "refused the Application API key (HTTP 403)",
+            ),
+            ("HTTP transport returned status 500", "answered HTTP 500"),
+            (
+                "HTTP transport response exceeded its limit or could not be read",
+                "too large",
+            ),
+            (
+                "HTTP transport response was not valid JSON",
+                "not valid JSON",
+            ),
+            ("HTTP transport request failed", "could not reach the Panel"),
+            (
+                "HTTP transport returned status secret",
+                "could not reach the Panel",
+            ),
+        ] {
+            let message = inventory_error(error);
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("secret"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_changed_panel_url_needs_an_explicit_move() {
+        let dir = tempdir().unwrap();
+        init(dir.path());
+        let request = |input: Value| {
+            if input["url"].as_str().unwrap().contains("/api/client/") {
+                return Err("offline".into());
+            }
+            Ok(
+                json!({"data":[entry("stable-server-uuid", "Game", 7, 10, 1, "192.0.2.1", 25565)],
+                "meta":{"pagination":{"current_page":1,"total_pages":1}}}),
+            )
+        };
+        let run = |panel: &str, adopt| {
+            refresh(
+                dir.path(),
+                &settings(panel),
+                &request,
+                &|| Ok(generated()),
+                &region(),
+                adopt,
+            )
+        };
+        run("http://127.0.0.1:8080", false).unwrap();
+        let error = run("https://panel.example", false).unwrap_err();
+        assert!(error.contains("--adopt-origin"), "{error}");
+        assert_eq!(
+            run("https://panel.example", true).unwrap()["leftBehind"],
+            json!([])
+        );
+        run("https://panel.example", false).unwrap();
     }
 
     #[test]
@@ -705,6 +860,7 @@ mod tests {
             &request,
             &|| Ok(generated()),
             &region(),
+            false,
         )
         .unwrap();
         let cfg = config::dispatch(
@@ -742,6 +898,7 @@ mod tests {
             &request,
             &|| Ok(generated()),
             &region(),
+            false,
         )
         .unwrap_err();
         assert!(!error.contains("application-secret-token"));

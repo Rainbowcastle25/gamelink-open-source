@@ -1,8 +1,8 @@
 //! Opt-in administration inside the existing node agent. Panel requests are
 //! exclusively user-triggered; the socket sleeps in accept between requests.
 use crate::{
-    bridge, config, invitations, json, now, pterodactyl, pure, requests, rows, s, self_update, Cli,
-    Result, VERSION,
+    bridge, config, invitations, json, now, pterodactyl, pure, redact, requests, rows, s,
+    self_update, Cli, Result, VERSION,
 };
 use gamelink_core::{
     requests::{server_fingerprint, Scope},
@@ -24,8 +24,9 @@ use std::{
 };
 
 pub(crate) fn private_file(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let file = fs::File::open(path)
-        .map_err(|_| "could not open private host configuration or credential file")?;
+    let file = fs::File::open(path).map_err(|e| {
+        format!("could not open private host configuration or credential file: {e}")
+    })?;
     let meta = file
         .metadata()
         .map_err(|_| "could not inspect private host file")?;
@@ -52,9 +53,10 @@ pub(crate) fn private_file(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 pub(crate) fn load(path: &Path) -> Result<(Value, String)> {
-    let mut cfg: Value = serde_json::from_slice(&private_file(path, 65536)?)
-        .map_err(|_| "invalid host configuration JSON")?;
-    let read_token = |name: &str| -> Result<String> {
+    let settings = private_file(path, 65536).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut cfg: Value =
+        serde_json::from_slice(&settings).map_err(|_| "invalid host configuration JSON")?;
+    let token_file = |name: &str| -> Result<String> {
         if name.is_empty() {
             return Err("missing host credential file".into());
         }
@@ -72,15 +74,19 @@ pub(crate) fn load(path: &Path) -> Result<(Value, String)> {
         }
         Ok(token.to_owned())
     };
-    let admin = read_token(s(&cfg, "adminTokenFile"))?;
+    // Name the setting to fix, never the contents of a file.
+    let read_token = |cfg: &Value, setting: &str| {
+        token_file(s(cfg, setting)).map_err(|e| format!("{setting}: {e}"))
+    };
+    let admin = read_token(&cfg, "adminTokenFile")?;
     if admin.len() < 32 {
         return Err("host admin token must have at least 32 characters".into());
     }
-    cfg["applicationToken"] = json!(read_token(s(&cfg, "applicationTokenFile"))?);
+    cfg["applicationToken"] = json!(read_token(&cfg, "applicationTokenFile")?);
     cfg["clientToken"] = if s(&cfg, "clientTokenFile").is_empty() {
         json!("")
     } else {
-        json!(read_token(s(&cfg, "clientTokenFile"))?)
+        json!(read_token(&cfg, "clientTokenFile")?)
     };
     if admin == s(&cfg, "applicationToken") || admin == s(&cfg, "clientToken") {
         return Err("host admin token must differ from Panel credentials".into());
@@ -88,7 +94,7 @@ pub(crate) fn load(path: &Path) -> Result<(Value, String)> {
     Ok((cfg, admin))
 }
 
-pub fn refresh(dir: &Path, path: &Path) -> Result<Value> {
+pub fn refresh(dir: &Path, path: &Path, adopt_origin: bool) -> Result<Value> {
     let (settings, _) = load(path)?;
     let cfg = config::dispatch("config.agent_load", json!({"path":dir.join("agent.json")}))?;
     let mut region = Value::Null;
@@ -115,6 +121,7 @@ pub fn refresh(dir: &Path, path: &Path) -> Result<Value> {
         &bridge::call,
         &|| bridge::call(json!({"method":"generate"})),
         &region,
+        adopt_origin,
     )
 }
 
@@ -132,16 +139,19 @@ impl Drop for Admin {
         }
     }
 }
-pub fn start(dir: &Path, path: &Path, address: &str) -> Result<Admin> {
+pub fn listen_address(address: &str) -> Result<SocketAddr> {
     let address: SocketAddr = address
         .parse()
         .map_err(|_| "host administration requires a literal loopback address")?;
     if !address.ip().is_loopback() {
         return Err("host administration must bind to loopback; use an authenticated local forwarding session for remote access".into());
     }
+    Ok(address)
+}
+pub fn start(dir: &Path, path: &Path, address: SocketAddr) -> Result<Admin> {
     let (_, token) = load(path)?;
-    let listener =
-        TcpListener::bind(address).map_err(|_| "could not bind host administration port")?;
+    let listener = TcpListener::bind(address)
+        .map_err(|e| format!("could not listen on {address} (--host-listen): {e}"))?;
     let address = listener
         .local_addr()
         .map_err(|_| "could not inspect host listener")?;
@@ -349,7 +359,8 @@ impl Host {
                 return request_update(&request.body, self_update::queue)
             }
             ("POST", "/v1/host/refresh") => {
-                let result=refresh(&self.dir,&self.path).map_err(|_|(502,"Refresh failed; check host settings and Panel connectivity. Previous registrations were retained.".into()))?;
+                let result = refresh(&self.dir, &self.path, false)
+                    .map_err(|error| (502, self.refresh_error(&error)))?;
                 self.statuses = result["statuses"].clone();
                 self.checked_at = now();
             }
@@ -394,6 +405,14 @@ impl Host {
         self.snapshot()
             .map(|value| (200, value))
             .map_err(|_| (500, "Could not read host registrations".into()))
+    }
+    // The causes are already free of URLs and credentials; redact them anyway,
+    // because this text reaches the journal and the desktop.
+    fn refresh_error(&self, error: &str) -> String {
+        let cause = redact(error, &[&self.token]);
+        crate::log(&format!("Refresh failed: {cause}"));
+        let cause: String = cause.chars().take(500).collect();
+        format!("Refresh failed: {cause}. Previous registrations were kept.")
     }
     fn cli(&self) -> Cli {
         Cli {
@@ -567,7 +586,15 @@ mod tests {
             .handle(request("POST", "/v1/host/refresh", &token))
             .unwrap_err();
         assert_eq!(error.0, 502);
+        assert!(error.1.starts_with("Refresh failed: "), "{}", error.1);
+        assert!(
+            error.1.contains("missing-host.json: could not open"),
+            "{}",
+            error.1
+        );
         assert!(!error.1.contains(&token));
+        let echoed = host.refresh_error(&format!("bad token {token}"));
+        assert!(!echoed.contains(&token), "{echoed}");
         assert_eq!(host.checked_at, "");
     }
     #[test]
@@ -631,6 +658,41 @@ mod tests {
         );
     }
     #[test]
+    fn load_errors_name_the_setting_and_never_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("host.json");
+        let admin = "x".repeat(40);
+        storage::write_atomic(&dir.path().join("app.token"), b"test-panel-token").unwrap();
+        storage::write_atomic(&dir.path().join("admin.token"), admin.as_bytes()).unwrap();
+        storage::write_atomic(&dir.path().join("bad.token"), b"two words").unwrap();
+        for (settings, setting) in [
+            (
+                json!({"applicationTokenFile":"app.token"}),
+                "adminTokenFile: ",
+            ),
+            (
+                json!({"adminTokenFile":"admin.token"}),
+                "applicationTokenFile: ",
+            ),
+            (
+                json!({"adminTokenFile":"admin.token","applicationTokenFile":"app.token","clientTokenFile":"gone"}),
+                "clientTokenFile: ",
+            ),
+            (
+                json!({"adminTokenFile":"admin.token","applicationTokenFile":"bad.token"}),
+                "applicationTokenFile: ",
+            ),
+        ] {
+            storage::write_atomic(&cfg, settings.to_string().as_bytes()).unwrap();
+            let error = load(&cfg).unwrap_err();
+            assert!(error.starts_with(setting), "{error}");
+            assert!(
+                !error.contains("two words") && !error.contains(&admin),
+                "{error}"
+            );
+        }
+    }
+    #[test]
     fn configuration_files_are_private_and_admin_binds_loopback() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("host.json");
@@ -648,7 +710,7 @@ mod tests {
             "localhost:8467",
             "[::]:8467",
         ] {
-            assert!(start(dir.path(), &cfg, address).is_err());
+            assert!(listen_address(address).is_err());
         }
         #[cfg(unix)]
         {

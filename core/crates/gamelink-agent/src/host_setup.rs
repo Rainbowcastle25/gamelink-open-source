@@ -741,7 +741,7 @@ mod tests {
         let request = |input: Value| {
             assert_eq!(input["verb"], "GET");
             assert!(input["token"] == secret);
-            assert!(s(&input, "url").contains("include=allocations,egg&per_page=100&page="));
+            assert!(s(&input, "url").contains("include=allocations,egg&per_page=50&page="));
             calls.set(calls.get() + 1);
             if s(&input, "url").ends_with("page=1") {
                 let mut value = server(7, 10, None, &startup, "192.0.2.7");
