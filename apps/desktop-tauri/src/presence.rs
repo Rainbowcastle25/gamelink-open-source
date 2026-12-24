@@ -1,4 +1,4 @@
-//! In-memory observations and rate limits for opt-in desktop notifications.
+//! In-memory observations and rate limits for desktop notifications.
 use std::{
     collections::{BTreeMap, VecDeque},
     hash::{BuildHasher, RandomState},
@@ -259,7 +259,7 @@ mod tests {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
         let mut notices = RequestNotices::default();
-        assert!(!notices.take(start, 1), "off by default");
+        assert!(!notices.take(start, 1), "not turned on");
         notices.set_enabled(true, 1);
         assert!(!notices.take(start, 1), "already visible when turned on");
         assert!(!notices.take(start, 0), "nobody is waiting");

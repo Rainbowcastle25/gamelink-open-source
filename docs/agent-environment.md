@@ -120,8 +120,12 @@ profile to fill a local verification gap.
 
 ## CI contract and evidence
 
-All nine required job names and IDs remain unchanged: `go`, `race`, `frontend`,
-`desktop`, `rust`, `windows-rust`, `windows-cross`, `windows-run`, `android`.
+`master` requires ten jobs. GitHub matches them by their `name:`, so changing
+that text blocks merging until the branch protection is updated too. Nine are
+in `ci.yml`, with the IDs `go`, `race`,
+`frontend`, `desktop`, `rust`, `windows-rust`, `windows-cross`, `windows-run`
+and `android`. The tenth is `build` in `release.yml`, the only one that tests
+the signed updater's rollback.
 Linux runs on GitHub-hosted `ubuntu-24.04` and Windows on `windows-2025`.
 Linux cross-builds do not replace native
 Windows Rust/DPAPI execution or the downloaded Go-test execution job. Full local

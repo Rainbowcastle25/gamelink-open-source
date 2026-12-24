@@ -72,8 +72,8 @@ agent that your device is online. Observations and notification limits are kept
 in memory on the player’s device. A round in which nothing answers is not
 believed until it happens twice, because this PC may have been offline.
 
-Notifications about join requests are a separate setting, also off by default.
-They send nothing. Anyone who knows a game's server key can ask to join with any
+Notifications about join requests are a separate setting, on by default. They
+send nothing. Anyone who knows a game's server key can ask to join with any
 number of device keys, so GameLink shows at most one every ten minutes. It
 contains only a count and the host's own name for the game.
 

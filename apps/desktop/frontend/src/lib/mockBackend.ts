@@ -257,7 +257,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     minecraftServerList: false,
     prismInstancesDir: "",
     presenceNotifications: false,
-    joinRequestNotifications: false,
+    joinRequestNotifications: true,
     minecraftSyncError: "",
     gameExecutables: seed ? { "minecraft-java": "C:\\Games\\Minecraft\\Minecraft Launcher.exe" } : {},
     gameLaunchArgs: { ...DEFAULT_LAUNCH_ARGS },
