@@ -72,7 +72,7 @@ pub fn bedrock(v: &Value) -> Result<(), String> {
     Ok(())
 }
 fn default_client() -> Value {
-    json!({"version":1,"servers":null,"settings":{"demoMode":false,"autoReconnect":true,"checkOnStartup":true,"checkForUpdates":true,"verboseLogging":false,"allowLocalRelay":false}})
+    json!({"version":1,"servers":null,"settings":{"demoMode":false,"autoReconnect":true,"checkOnStartup":true,"checkForUpdates":true,"verboseLogging":false,"allowLocalRelay":false,"joinRequestNotifications":true}})
 }
 // serde_json::Value sorts object keys and collapses exact duplicates. Retain
 // every member until typed decoding, as encoding/json processes them in wire order.
@@ -378,7 +378,14 @@ fn decode(path: &str, data: &[u8], client: bool) -> Result<Value, String> {
 }
 fn read(path: &str, client: bool) -> Result<Value, String> {
     match storage::read_bounded(Path::new(path)) {
-        Ok(data) => decode(path, &data, client),
+        Ok(data) => {
+            let mut v = decode(path, &data, client)?;
+            // On by default, also for settings saved before this one existed.
+            if client && v["settings"]["joinRequestNotifications"].is_null() {
+                v["settings"]["joinRequestNotifications"] = json!(true);
+            }
+            Ok(v)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if client {
                 Ok(default_client())
@@ -1656,6 +1663,7 @@ mod tests {
                 "settings" => {
                     let mut expected = f["output"].clone();
                     expected["checkForUpdates"] = json!(true);
+                    expected["joinRequestNotifications"] = json!(true);
                     assert_eq!(default_client()["settings"], expected);
                 }
                 "unseal" => {
@@ -1855,6 +1863,30 @@ mod behaviour {
             dispatch("config.nope", json!({})).unwrap_err(),
             "unknown config method"
         );
+    }
+
+    #[test]
+    fn join_request_notifications_are_on_until_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |cfg: &Value| cfg["settings"]["joinRequestNotifications"].clone();
+        assert_eq!(on(&open_client(dir.path()).unwrap()), true, "new profile");
+        for (settings, expected) in [
+            (r#"{"autoReconnect":false}"#, true),
+            (r#"{"joinRequestNotifications":null}"#, true),
+            ("null", true),
+            (r#"{"joinRequestNotifications":true}"#, true),
+            (r#"{"joinRequestNotifications":false}"#, false),
+        ] {
+            let saved = format!(r#"{{"version":1,"servers":[],"settings":{settings}}}"#);
+            fs::write(client_path(dir.path()), &saved).unwrap();
+            let cfg = open_client(dir.path()).unwrap();
+            assert_eq!(on(&cfg), expected, "{settings}");
+            if settings.contains("autoReconnect") {
+                assert_eq!(cfg["settings"]["autoReconnect"], false);
+            }
+            let after = fs::read_to_string(client_path(dir.path())).unwrap();
+            assert_eq!(after, saved, "open must not write");
+        }
     }
 
     // TestClientStoreReadWritePersist

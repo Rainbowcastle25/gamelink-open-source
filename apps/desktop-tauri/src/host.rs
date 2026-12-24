@@ -3412,12 +3412,8 @@ mod tests {
             .unwrap();
         assert_eq!(created["checkPort"], 1);
         let id = text(&created, "id").to_owned();
-        let mut settings = e.app.cfg["settings"].clone();
-        settings["joinRequestNotifications"] = json!(true);
-        e.command(json!({"method":"updateSettings","settings":settings}))
-            .unwrap();
-        // Saving settings syncs the Minecraft lists, which also announces itself.
-        e.app.minecraft.shared().wait();
+        let mut settings = e.command(json!({"method":"settings"})).unwrap();
+        assert_eq!(settings["joinRequestNotifications"], true, "the default");
         assert_eq!(
             e.command(json!({"method":"overview"})).unwrap()["joinRequests"],
             0
@@ -3453,6 +3449,14 @@ mod tests {
                 .take_notification(now + Duration::from_secs(600))
                 .unwrap(),
             "3 devices want to join “Cabin”. Open People to review."
+        );
+        settings["joinRequestNotifications"] = json!(false);
+        e.command(json!({"method":"updateSettings","settings":settings}))
+            .unwrap();
+        knock(&mut e, &['d']);
+        assert_eq!(
+            e.app.take_notification(now + Duration::from_secs(1200)),
+            None
         );
     }
 

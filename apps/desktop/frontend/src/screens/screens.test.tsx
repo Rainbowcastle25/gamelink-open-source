@@ -250,14 +250,14 @@ describe("Settings", () => {
     expect(screen.getByText("minecraft-java: that file does not exist")).toBeInTheDocument();
   });
 
-  it("offers notifications about join requests and says when a setting waits for the next join", async () => {
+  it("can turn off notifications about join requests and says when a setting waits for the next join", async () => {
     const backend = createMockBackend({ delayMs: 0 });
     const update = vi.spyOn(backend, "updateSettings");
     const { user } = renderApp(<SettingsPanel />, { backend });
     const toggle = await screen.findByRole("switch", { name: "Notify me when someone wants to join" });
-    expect(toggle).not.toBeChecked();
+    expect(toggle).toBeChecked();
     await user.click(toggle);
-    await waitFor(() => expect(update).toHaveBeenCalledWith(expect.objectContaining({ joinRequestNotifications: true })));
+    await waitFor(() => expect(update).toHaveBeenCalledWith(expect.objectContaining({ joinRequestNotifications: false })));
     await user.click(screen.getByRole("button", { name: "Advanced" }));
     expect(screen.getAllByText(/Applies the next time you join/)).toHaveLength(2);
   });

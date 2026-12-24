@@ -48,9 +48,10 @@ GameLink can use a folder at a time.
    Their first attempt shows **No response** until you approve it. They can
    choose **Keep trying**, which connects as soon as you do.
 4. GameLink shows a waiting request on the game's card, on **Host** and as a
-   number on **People**. For a desktop notification too, turn on **Settings →
-   Notify me when someone wants to join**. In **People**, choose **Review request** for the game. Verify the full key
-   against **Copy your key** on your friend's server card, then choose
+   number on **People**. For games hosted on this PC you also get a desktop
+   notification, unless you turn off **Settings → Notify me when someone wants
+   to join**. In **People**, choose **Review request** for the game. Verify the
+   full key against **Copy your key** on your friend's server card, then choose
    **Approve device**. Choose **Dismiss** for an unwanted request. You can also
    approve a friend's public key directly before they try to join. Once
    approved, your friend can join and use the loopback address shown by GameLink

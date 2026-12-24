@@ -169,8 +169,9 @@ the tunnel without starting the game.
 Friends can also enable **Notify me when servers come online**. GameLink checks
 saved servers about every two minutes while the app is open and posts an OS
 notification when a previously offline server answers. Each check reveals to
-the host's agent that the player's device is online. Hosts can enable **Notify
-me when someone wants to join** for games shared from their PC.
+the host's agent that the player's device is online. Hosts are notified when
+someone wants to join a game shared from their PC. **Notify me when someone
+wants to join** turns that off.
 
 To stop someone: `gamelink-agent devices revoke --game our-minecraft --key nodekey:...`
 
