@@ -1119,6 +1119,36 @@ mod tests {
     }
 
     #[test]
+    fn revocations_apply_while_a_command_holds_the_request_lock() {
+        let dir = dir_with_game(&[KEY_A, KEY_B]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        rt.reconcile().unwrap();
+        let published = count(&script, "requests");
+
+        let lock = requests::lock(dir.path()).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let command = std::thread::spawn(move || {
+            let gave_up = released.recv_timeout(Duration::from_secs(5)).is_err();
+            drop(lock);
+            gave_up
+        });
+        LOGGED.take();
+        write_agent(dir.path(), &[KEY_B]);
+        rt.reconcile().unwrap();
+        let _ = release.send(());
+        assert!(!command.join().unwrap(), "waited for the request lock");
+        assert_eq!(lifecycle(&script), ["start:\"x\":1", "revoke:\"x\":1"]);
+        // Requests stay in Go until they can be saved. That is not a failure.
+        assert_eq!(count(&script, "requests"), published);
+        assert!(!LOGGED.take().iter().any(|l| l.contains("join requests")));
+        rt.reconcile().unwrap();
+        assert_eq!(count(&script, "requests"), published + 1);
+    }
+
+    #[test]
     fn no_approved_devices_stops_the_game_and_reports_inactive() {
         let dir = dir_with_game(&[KEY_A]);
         let script = script();

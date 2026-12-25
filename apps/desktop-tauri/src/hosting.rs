@@ -28,6 +28,8 @@ const CONNECTIONS_INTERVAL: Duration = Duration::from_secs(60);
 /// cannot be read, for example while a virus scanner or backup holds it open.
 const READ_GRACE: Duration = Duration::from_secs(10);
 const INVALID: &str = "Desktop hosting stopped because its configuration is invalid";
+const NOT_STARTED: &str = "The game is saved, but its tunnel did not start, so friends cannot join yet. GameLink keeps trying.";
+const EXPIRED: &str = "The game is saved, but its invitation has expired. Replace it in People so that friends can join.";
 const UNREADABLE: &str = "Hosting stopped because GameLink could not read agent.json in its hosting folder. Another program may be using the file. GameLink keeps trying.";
 
 #[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -873,6 +875,9 @@ impl Hosting {
                     json!({"id":id,"value":{"disabled":!enabled}}),
                 )?;
                 self.close_idle_lan();
+                if enabled {
+                    self.check_started(id)?;
+                }
                 Ok(Value::Null)
             }
             "removeHostedGame" => {
@@ -954,6 +959,19 @@ impl Hosting {
         Ok(())
     }
 
+    /// The game is saved either way, so its host must not add it again.
+    fn check_started(&mut self, id: &str) -> Result<()> {
+        if let Some(issue) = &self.issue {
+            return Err(issue.clone());
+        }
+        if self.running_identities.contains_key(id) {
+            return Ok(());
+        }
+        let keys = self.keys(id);
+        let expired = keys.is_ok_and(|k| pure::check_invite_expiry(&k["expiresAt"]).is_err());
+        Err(if expired { EXPIRED } else { NOT_STARTED }.into())
+    }
+
     fn create(&mut self, request: &Value, region: Option<&Value>) -> Result<Value> {
         let port = request["port"]
             .as_u64()
@@ -991,6 +1009,7 @@ impl Hosting {
                 let id = text(game, "id").to_owned();
                 self.lan_ports.insert(id.clone(), port);
                 self.mutate("set_destination", json!({"id":id,"value":{"dest":dest}}))?;
+                self.check_started(&id)?;
                 return Ok(json!({"id":id}));
             }
         }
@@ -1037,6 +1056,7 @@ impl Hosting {
                 .insert(id.as_str().ok_or("invalid hosted ID")?.into(), port);
             self.refresh();
         }
+        self.check_started(id.as_str().ok_or("invalid hosted ID")?)?;
         let mut result = json!({"id":id});
         if !lan && protocol == "tcp" {
             result["checkPort"] = json!(port);
@@ -2250,6 +2270,8 @@ mod tests {
         assert_eq!(game["approved"][0]["publicKey"], h.device);
 
         // An expired invitation stops the game until it is replaced.
+        let enable = |on: bool| json!({"method":"setHostingEnabled","id":h.id,"enabled":on});
+        let (stop, start) = (enable(false), enable(true));
         let mut expired = new.clone();
         expired["expiresAt"] = json!("2026-01-01T00:00:00Z");
         let sealed = json!({"sealed":storage::seal(&expired.to_string()).unwrap()});
@@ -2257,6 +2279,8 @@ mod tests {
         storage::write_atomic(&path, sealed.to_string().as_bytes()).unwrap();
         h.refresh();
         assert_ne!(h.state(), "serving");
+        h.hosting.command(&stop, None).unwrap();
+        assert_eq!(h.hosting.command(&start, None).unwrap_err(), EXPIRED);
         h.hosting.command(&never, None).unwrap();
         assert_eq!(h.state(), "serving");
         assert_eq!(h.hosting.view()[0]["expiresAt"], Value::Null);
@@ -2289,6 +2313,74 @@ mod tests {
             assert_eq!(shown["game"], "custom");
             assert_eq!(shown["proto"], proto);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sharing_reports_a_tunnel_that_did_not_start_and_keeps_the_game() {
+        let mut h = Hosted::new();
+        h.fail_start.set(true);
+        let region = json!({"RegionID":1,"Nodes":[{}]});
+        let create =
+            json!({"method":"createHostedGame","game":"factorio","name":"Factory","port":34197});
+        assert_eq!(
+            h.hosting.command(&create, Some(&region)).unwrap_err(),
+            NOT_STARTED
+        );
+        assert_eq!(rows(&h.hosting.view()).len(), 2);
+
+        let id = h.id.clone();
+        let enable = |on: bool| json!({"method":"setHostingEnabled","id":id,"enabled":on});
+        h.hosting.command(&enable(false), None).unwrap();
+        assert_eq!(
+            h.hosting.command(&enable(true), None).unwrap_err(),
+            NOT_STARTED
+        );
+        assert_eq!(h.hosting.game(&h.id).unwrap()["disabled"], false);
+        h.hosting.command(&enable(false), None).unwrap();
+        h.fail_start.set(false);
+        h.hosting.clock -= Duration::from_secs(11);
+        h.hosting.command(&enable(true), None).unwrap();
+        let shown = h.hosting.view();
+        assert!(rows(&shown).iter().all(|game| game["state"] != "error"));
+    }
+
+    #[test]
+    fn sharing_a_lan_world_reports_a_tunnel_that_did_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = Rc::new(std::cell::Cell::new(51000));
+        let fail = Rc::new(std::cell::Cell::new(true));
+        let (announced, reject) = (port.clone(), fail.clone());
+        let _fake = bridge::fake::install(move |request| {
+            Ok(match text(request, "method") {
+                "lan_scan" | "lan_packets" => json!([{"name":"Cabin","port":announced.get()}]),
+                "host_generate" => {
+                    let secret = config::dispatch("config.new_id", Value::Null)?;
+                    json!({"privateKey":secret,"presharedKey":secret})
+                }
+                "host_start" if reject.get() => return Err("test start failure".into()),
+                _ => Value::Null,
+            })
+        });
+        let mut hosting = Hosting::new(dir.path().join("hosting"));
+        let region = json!({"RegionID":1,"Nodes":[{}]});
+        let share = |hosting: &mut Hosting, to: u16| {
+            port.set(to);
+            hosting
+                .command(&json!({"method":"scanLanWorlds"}), None)
+                .unwrap();
+            let share = json!({"method":"shareLanWorld","name":"Cabin","port":to});
+            hosting.command(&share, Some(&region))
+        };
+        // Added, and then changed to the world's new port.
+        for to in [51000, 52000] {
+            assert_eq!(share(&mut hosting, to).unwrap_err(), NOT_STARTED);
+            hosting.clock -= Duration::from_secs(11);
+        }
+        fail.set(false);
+        share(&mut hosting, 53000).unwrap();
+        assert_eq!(rows(&hosting.view()).len(), 1);
+        assert_eq!(hosting.view()[0]["port"], 53000);
     }
 
     fn generated_public_key() -> String {

@@ -6,7 +6,10 @@ use base64::{
 };
 use regex::Regex;
 use serde_json::{json, Value};
-use std::{net::IpAddr, sync::OnceLock};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::OnceLock,
+};
 /// Characters a name may not contain, because they reorder text, have no agreed
 /// appearance or are invisible. This is not every invisible character: variation
 /// selectors, Hangul fillers and U+034F have always been accepted and still are.
@@ -172,26 +175,39 @@ fn ip(s: &str) -> Option<(IpAddr, &str)> {
     Some((p, z))
 }
 fn public_ip(s: &str) -> bool {
-    let Some((p, _)) = ip(s) else { return false };
-    match p {
-        IpAddr::V4(p) => {
-            let b = p.octets();
-            !(p.is_unspecified()
-                || p.is_loopback()
-                || p.is_private()
-                || p.is_link_local()
-                || p.is_multicast()
-                || (b[0] == 100 && b[1] & 0xc0 == 64))
+    match ip(s) {
+        Some((IpAddr::V4(p), _)) => public_ipv4(p),
+        Some((IpAddr::V6(p), _)) => {
+            let wrapped = |high: u16, low: u16| {
+                let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
+                public_ipv4(Ipv4Addr::new(a, b, c, d))
+            };
+            match p.segments() {
+                // NAT64 and 6to4 lead to the IPv4 address inside.
+                [0x64, 0xff9b, 0, 0, 0, 0, high, low] => wrapped(high, low),
+                [0x2002, high, low, ..] => wrapped(high, low),
+                // Reserved for protocols such as Teredo.
+                [0x2001, 0..=0x1ff, ..] => false,
+                // Every other public address is in 2000::/3.
+                [first, ..] => first & 0xe000 == 0x2000,
+            }
         }
-        IpAddr::V6(p) => {
-            let b = p.octets();
-            !(p.is_unspecified()
-                || p.is_loopback()
-                || p.is_multicast()
-                || b[0] & 0xfe == 0xfc
-                || (b[0] == 0xfe && b[1] & 0xc0 == 0x80))
-        }
+        None => false,
     }
+}
+/// The ranges for documentation count as public: they are used as examples of
+/// public addresses, and lead nowhere.
+fn public_ipv4(p: Ipv4Addr) -> bool {
+    let b = p.octets();
+    !(b[0] == 0
+        || p.is_loopback()
+        || p.is_private()
+        || p.is_link_local()
+        || p.is_multicast()
+        || (b[0] == 100 && b[1] & 0xc0 == 64)
+        || b[..3] == [192, 0, 0]
+        || (b[0] == 198 && b[1] & 0xfe == 18)
+        || b[0] >= 240)
 }
 fn destination(s: &str) -> Result<String, String> {
     let malformed =
@@ -875,10 +891,52 @@ mod tests {
     }
 
     #[test]
+    fn only_globally_reachable_addresses_are_public() {
+        for (text, public) in [
+            ("8.8.8.8", true),
+            ("192.0.1.1", true),
+            ("198.17.255.255", true),
+            ("198.20.0.1", true),
+            ("223.255.255.1", true),
+            ("0.1.2.3", false),
+            ("192.0.0.8", false),
+            ("198.18.0.1", false),
+            ("198.19.255.255", false),
+            ("240.0.0.1", false),
+            ("255.255.255.255", false),
+            ("::ffff:198.18.0.1", false),
+            ("2001:4860:4860::8888", true),
+            ("2606:4700::1", true),
+            // On networks without IPv4, public servers have such an address.
+            ("64:ff9b::808:808", true),
+            ("64:ff9b::7f00:1", false),
+            ("64:ff9b::c0a8:101", false),
+            ("64:ff9b::a9fe:a9fe", false),
+            ("64:ff9b:1::808:808", false),
+            ("2002:808:808::1", true),
+            ("2002:a00:1::1", false),
+            ("2002:c0a8:101::1", false),
+            ("2001::1", false),
+            ("::808:808", false),
+            ("100::1", false),
+            ("fec0::1", false),
+        ] {
+            assert_eq!(public_ip(text), public, "{text}");
+        }
+    }
+
+    #[test]
     fn go_fixtures() {
         let cases: Value =
             serde_json::from_str(include_str!("../../../fixtures/pure.json")).unwrap();
         for c in cases.as_array().unwrap() {
+            // Go counted these two as public. They are tested above.
+            let address = text(&c["input"], "text");
+            if c["method"] == "security.public_ip"
+                && matches!(address, "255.255.255.255" | "0.1.2.3")
+            {
+                continue;
+            }
             let got = dispatch(c["method"].as_str().unwrap(), c["input"].clone());
             if c["error"] != "" {
                 assert_eq!(got.unwrap_err(), c["error"], "{c}")
