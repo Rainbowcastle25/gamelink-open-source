@@ -42,7 +42,7 @@ agent_binary=/usr/bin/gamelink-agent  # Use /usr/local/bin/gamelink-agent for a 
 gl() { sudo -u gamelink env GAMELINK_AGENT_DIR=/var/lib/gamelink-agent/config "$agent_binary" "$@"; }
 ```
 
-Add `--json` to `status`, `games list`, `devices list`, `host refresh`,
+Add `--json` to `status`, `activity`, `games list`, `devices list`, `host refresh`,
 `host detect` and `host check` for machine-readable output. Run
 `gamelink-agent <command> -h` for flags.
 
@@ -344,7 +344,8 @@ ends sessions on the old address when it reloads, and approved devices keep
 their approval when they import the new invitation. Use
 `gl invite --game <id> --expires 24h` to rotate to a time-limited identity.
 At its deadline the agent ends that game's sessions and stops accepting joins
-until the owner rotates again.
+until the owner rotates again. `gl activity` shows who asked to join, who was
+approved or removed, and who played.
 
 ## Step 6: Report
 

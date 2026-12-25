@@ -46,6 +46,11 @@ export function formatTime(iso: string): string {
   return Number.isNaN(t) ? iso : new Date(t).toLocaleTimeString(undefined, { timeStyle: "short" });
 }
 
+/** A device key short enough to recognise, not to compare. */
+export function shortKey(publicKey: string): string {
+  return publicKey.replace(/^nodekey:/, "").slice(0, 12) + "…";
+}
+
 /** Shortens a long identifier to head...tail for display only. */
 export function shortMiddle(s: string, head = 14, tail = 6): string {
   if (s.length <= head + tail + 1) return s;

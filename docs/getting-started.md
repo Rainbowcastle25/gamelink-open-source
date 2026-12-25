@@ -39,7 +39,11 @@ GameLink can use a folder at a time.
    port Minecraft prints in chat to host it manually. For a local Minecraft Java,
    Minecraft Bedrock or Factorio server, start the server and choose **Host a
    server on this PC**. Choose
-   the game and enter its port. The server must accept traffic on
+   the game and enter its port. For any other game, choose **Other** and enter
+   the port and protocol from the server's settings. GameLink shares that one
+   port, so games that need several ports, or that find servers only on the
+   local network, do not work. Remove games added as **Other** before you go
+   back to GameLink 0.2.0, which stops all hosting when it finds one. The server must accept traffic on
    `127.0.0.1` on that PC. Desktop hosting uses the single-port forwarding
    path and does not enable the Android Console Bridge.
 3. Open **Dashboard** → **Your Servers** or **Servers**. Choose **Copy
@@ -63,8 +67,15 @@ GameLink can use a folder at a time.
    GameLink pauses sharing within about 10 seconds and resumes it only if the
    world reopens on the same port. Use **Stop sharing** when you are done.
 6. To remove someone's access, select **Revoke** for that device in **People**.
-   This closes the game's current sessions. Devices that remain approved
-   can reconnect.
+   This closes that device's sessions. Other approved devices stay connected.
+   **Rename** changes only the name you see.
+7. If an invitation reached someone it should not have, select **Replace
+   invitation** in **People**. The old one stops working and everyone who is
+   playing is disconnected. Approved devices stay approved, but every friend
+   must import the new invitation. You can also give the new one an end date.
+   After that date nobody can play until you replace it again.
+8. **People → Hosting history** shows who asked to join, who you approved,
+   renamed or removed, and when they started to play.
 
 ## Host from a Linux machine
 
@@ -281,6 +292,11 @@ gl devices revoke --game our-minecraft --key nodekey:<the key>
 A running agent applies it within a few seconds: the revoked device's open
 sessions end and it can no longer connect. Other approved devices stay in the
 game. ✅
+
+`gl devices rename --game our-minecraft --key <key> --label "Sam's PC"` changes
+only the name you remember a device by. `gl activity` lists who asked to join,
+who was approved, renamed or removed, and when they started to play. A running
+agent records this, so changes made while it is stopped appear when it starts.
 
 If the invitation leaked, issue a replacement:
 

@@ -7,7 +7,11 @@ mod requests;
 mod runtime;
 mod self_update;
 use clap::{Arg, ArgAction, Command};
-use gamelink_core::{config, pure, storage, update};
+use gamelink_core::{
+    config,
+    history::{self, History},
+    pure, storage, update,
+};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -187,6 +191,44 @@ impl Cli {
                 } else {
                     self.mutate("revoke", json!({"id":game,"publicKey":get("key")}))?;
                     println!("Revoked. A running agent ends that device's open sessions in {game:?} within a few seconds and blocks new ones.\nOther approved devices stay connected.");
+                }
+            }
+            "devices rename" => {
+                let (game, key) = (get("game"), get("key"));
+                let label = m.get_one::<String>("label");
+                let (false, false, Some(label)) = (game.is_empty(), key.is_empty(), label) else {
+                    return Err("--game, --key and --label are required".into());
+                };
+                let d = self.mutate("rename", json!({"id":game,"publicKey":key,"label":label}))?;
+                println!(
+                    "Renamed {} on {game:?} to {:?}. Its access did not change.",
+                    s(&d, "publicKey"),
+                    s(&d, "label")
+                );
+            }
+            "activity" => {
+                let filter = get("game");
+                let limit = match get("limit") {
+                    "" => 50,
+                    limit => limit
+                        .parse::<usize>()
+                        .map_err(|_| "--limit must be a positive number")?,
+                };
+                let history = History::load(&self.dir.join(history::FILE))?;
+                let entries = history.newest(limit, |id| filter.is_empty() || id == filter);
+                if flag("json") {
+                    println!("{}", json!({"activity":entries}));
+                } else if entries.is_empty() {
+                    println!("No activity recorded. A running agent records changes to access and who plays.");
+                } else {
+                    let mut table = vec![vec!["TIME".into(), "ACTIVITY".into()]];
+                    table.extend(entries.iter().map(|entry| {
+                        let time = entry
+                            .time
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                        vec![time, entry.message()]
+                    }));
+                    print_table(table);
                 }
             }
             "devices list" => {
@@ -653,10 +695,10 @@ fn run() -> i32 {
         cmd = "invite rotate".into();
     }
     if matches!(cmd.as_str(), "games" | "devices" | "requests") {
-        let subcommands = match cmd.as_str() {
-            "games" => ["add", "list", "remove"],
-            "devices" => ["approve", "revoke", "list"],
-            _ => ["list", "approve", "dismiss"],
+        let subcommands: &[&str] = match cmd.as_str() {
+            "games" => &["add", "list", "remove"],
+            "devices" => &["approve", "revoke", "rename", "list"],
+            _ => &["list", "approve", "dismiss"],
         };
         if args.is_empty() {
             eprintln!("usage: gamelink-agent {cmd} {}", subcommands.join("|"));
@@ -676,7 +718,9 @@ fn run() -> i32 {
         "games remove",
         "devices approve",
         "devices revoke",
+        "devices rename",
         "devices list",
+        "activity",
         "requests list",
         "requests approve",
         "requests dismiss",
@@ -709,6 +753,7 @@ fn run() -> i32 {
             | "games remove"
             | "devices approve"
             | "devices revoke"
+            | "devices rename"
             | "requests approve"
             | "requests dismiss"
             | "invite"
@@ -839,7 +884,7 @@ fn parse(cmd: &str, args: Vec<String>) -> std::result::Result<clap::ArgMatches, 
                 );
                 return Err(2);
             };
-            if ["port", "relay-region"].contains(&name) && value.parse::<i64>().is_err() {
+            if ["port", "relay-region", "limit"].contains(&name) && value.parse::<i64>().is_err() {
                 eprintln!(
                     "invalid value {value:?} for flag -{name}: parse error\n{}",
                     help(cmd, &specs).trim_end()
@@ -858,7 +903,11 @@ fn parse(cmd: &str, args: Vec<String>) -> std::result::Result<clap::ArgMatches, 
     if let Some(operand) = match cmd {
         "games remove" if count != 1 => Some("<id>"),
         "requests approve" | "requests dismiss" if count != 1 => Some("<id|key> [options]"),
-        "requests list" | "invite" | "invite rotate" if count != 0 => Some("[options]"),
+        "requests list" | "activity" | "devices rename" | "invite" | "invite rotate"
+            if count != 0 =>
+        {
+            Some("[options]")
+        }
         "update stage" | "update install-staged" | "update install-apt" if count != 0 => {
             Some("[options]")
         }
@@ -875,6 +924,8 @@ fn specs(cmd: &str) -> Vec<(&'static str, &'static str, bool)> {
  ("type","game type: minecraft-java, minecraft-bedrock, factorio or custom (required)",false),("id","short identifier (default: derived from the name)",false),("name","display name shown to friends (default: the game type's name)",false),("description","optional short description",false),("proto","tcp or udp (required for custom games)",false),("port","port inside the tunnel (default: the game's standard port)",false),("dest","where to forward to, as ip:port (default: 127.0.0.1:<port>); use this for Docker or Pterodactyl",false),("console-bridge","enable Bedrock LAN console bridge",true),("bedrock-ip","Bedrock server LAN IPv4 address",false),("bridge-bind-ip","agent LAN IPv4 address",false),("media-ports","allowed Bedrock media port range, e.g. 19132-19136",false),("relay-region","use this region of the public Tailcat relay map (default: nearest)",false),("relay-host","use your own DERP relay at this host name instead of the public relays",false)],
  "devices approve"=>vec![("game","game id (required)",false),("key","the friend's public key, nodekey:... (required)",false),("label","a name to remember this device by",false)],
  "devices revoke"=>vec![("game","game id (required)",false),("key","public key to revoke, nodekey:... (required)",false)],
+ "devices rename"=>vec![("game","game id (required)",false),("key","public key of an approved device, nodekey:... (required)",false),("label","the new name, or an empty value to remove it (required)",false)],
+ "activity"=>vec![("game","only this game",false),("limit","show at most this many entries (default 50)",false),("json","print machine-readable JSON",true)],
  "games list" | "status" | "update check"=>vec![("json","print machine-readable JSON",true)],
  "update stage"=>vec![("version","require this exact latest signed release version",false)],
  "devices list"=>vec![("game","only this game",false),("json","print machine-readable JSON",true)],
@@ -894,7 +945,7 @@ fn help(cmd: &str, specs: &[(&str, &str, bool)]) -> String {
     for (name, description, boolean) in sorted {
         let ty = if boolean {
             ""
-        } else if ["port", "relay-region"].contains(&name) {
+        } else if ["port", "relay-region", "limit"].contains(&name) {
             " int"
         } else {
             " string"

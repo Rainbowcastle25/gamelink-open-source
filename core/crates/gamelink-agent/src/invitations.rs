@@ -29,6 +29,18 @@ pub fn encode(
     core("invite.encode", invitation)
 }
 
+/// A new identity for the same game. Whoever holds the old invitation can no
+/// longer reach it, and approved devices need the new one.
+pub fn replacement(keys: &Value, expires_at: Value) -> Result<Value> {
+    let fresh = bridge::call(json!({"method":"generate"}))?;
+    let mut keys = keys.clone();
+    keys["privateKey"] = fresh["privateKey"].clone();
+    keys["presharedKey"] = fresh["presharedKey"].clone();
+    keys["created"] = json!(now());
+    keys["expiresAt"] = expires_at;
+    Ok(keys)
+}
+
 fn invite_expiry(duration: &str) -> Result<String> {
     let invalid = || "invalid --expires duration; use a positive number followed by s, m, h or d";
     let (amount, unit) = duration
@@ -72,11 +84,7 @@ impl Cli {
         let expected_keys = load_keys(&self.dir, id)?;
         let mut keys = expected_keys.clone();
         if rotate {
-            let fresh = bridge::call(json!({"method":"generate"}))?;
-            keys["privateKey"] = fresh["privateKey"].clone();
-            keys["presharedKey"] = fresh["presharedKey"].clone();
-            keys["created"] = json!(now());
-            keys["expiresAt"] = json!(expiry);
+            keys = replacement(&expected_keys, json!(expiry))?;
         }
         if pure::check_invite_expiry(&keys["expiresAt"]).is_err() {
             return Err(format!(

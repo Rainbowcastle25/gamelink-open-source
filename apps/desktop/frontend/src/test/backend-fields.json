@@ -1,4 +1,9 @@
 {
+  "hostedActivity": [
+    "hostedActivity.kind",
+    "hostedActivity.message",
+    "hostedActivity.time"
+  ],
   "hostedGames": [
     "hostedGames.approved",
     "hostedGames.approved.label",
@@ -7,6 +12,7 @@
     "hostedGames.detail",
     "hostedGames.dialFailed",
     "hostedGames.enabled",
+    "hostedGames.expiresAt",
     "hostedGames.game",
     "hostedGames.id",
     "hostedGames.lan",
@@ -20,6 +26,7 @@
     "hostedGames.pending.lastSeen",
     "hostedGames.pending.publicKey",
     "hostedGames.port",
+    "hostedGames.proto",
     "hostedGames.serverFingerprint",
     "hostedGames.state"
   ],

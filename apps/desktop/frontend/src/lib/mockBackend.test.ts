@@ -26,6 +26,7 @@ describe("Mock backend", () => {
       overview: await mock.overview(),
       settings: await mock.settings(),
       hostedGames: await mock.hostedGames(),
+      hostedActivity: await mock.hostedActivity(),
       previewInvite: await mock.previewInvite("glink1.survival-rotated-0002"),
     };
     for (const [method, answer] of Object.entries(answers)) {

@@ -1,8 +1,9 @@
 //! Explicit desktop actions for connecting to and importing from a GameLink
 //! host. This module deliberately runs outside the main app mutex so bounded
 //! host requests cannot block the desktop's existing transport state updates.
-use crate::{bridge, host, profile};
+use crate::{bridge, host, hosting::activity_view, profile};
 use gamelink_core::{
+    history::Entry,
     pure,
     requests::server_fingerprint,
     storage,
@@ -71,6 +72,22 @@ struct HostGame {
     can_copy_invitation: bool,
     #[serde(default)]
     pending: Vec<PendingDevice>,
+    /// Whether this agent can change devices and invitations for the desktop.
+    #[serde(default)]
+    manageable: bool,
+    /// Missing from older agents and from nodes with too many to list.
+    #[serde(default)]
+    devices: Option<Vec<LinkedDevice>>,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkedDevice {
+    public_key: String,
+    label: String,
+    last_connected: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -245,6 +262,35 @@ pub(crate) fn call_in(request: Value, dir: &Path) -> Result<Value> {
             }))
             .map(|_| Value::Null)
         }
+        "revokeLinkedDevice" | "renameLinkedDevice" => {
+            let path = if request["method"] == "revokeLinkedDevice" {
+                "/v2/host/devices/revoke"
+            } else {
+                "/v2/host/devices/rename"
+            };
+            game_request(
+                &game_connection(dir)?,
+                path,
+                json!({
+                    "gameId":request["id"],"serverFingerprint":request["serverFingerprint"],
+                    "publicKey":request["publicKey"],"label":request["label"]
+                }),
+            )
+            .map(|_| Value::Null)
+        }
+        "replaceLinkedInvitation" => game_request(
+            &game_connection(dir)?,
+            "/v2/host/invitation/replace",
+            json!({
+                "gameId":request["id"],"serverFingerprint":request["serverFingerprint"],
+                "expiresInHours":request["expiresInHours"]
+            }),
+        )
+        .map(|_| Value::Null),
+        "linkedActivity" => match read_connections(dir)?.first() {
+            Some(saved) => activity(saved),
+            None => Ok(Value::Null),
+        },
         "importHostGame" => import_game(
             &game_connection(dir)?,
             request["gameID"].as_str().unwrap_or(""),
@@ -252,6 +298,30 @@ pub(crate) fn call_in(request: Value, dir: &Path) -> Result<Value> {
             &request["replace"],
         ),
         _ => Err("unknown host command".into()),
+    }
+}
+
+/// What the node recorded about its games. Null if this agent does not record
+/// it, or is busy with a Refresh and would keep the request waiting.
+fn activity(saved: &SavedConnection) -> Result<Value> {
+    let busy = endpoints()
+        .get(&saved.endpoint)
+        .is_some_and(|entry| entry.refreshing > 0);
+    if busy {
+        return Ok(Value::Null);
+    }
+    match host_request(saved, "GET", "/v2/host/activity", Value::Null, 5) {
+        // A newer agent may record kinds that this version cannot describe.
+        Ok(raw) => Ok(raw["activity"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(100)
+            .filter_map(|entry| Entry::deserialize(entry).ok())
+            .map(|entry| activity_view(&entry))
+            .collect()),
+        Err(error) if error.status() == Some("404") => Ok(Value::Null),
+        Err(error) => Err(error.plain()),
     }
 }
 
@@ -1632,6 +1702,9 @@ mod tests {
         for method in [
             "approveLinkedRequest",
             "dismissLinkedRequest",
+            "revokeLinkedDevice",
+            "renameLinkedDevice",
+            "replaceLinkedInvitation",
             "importHostGame",
         ] {
             request["method"] = json!(method);
@@ -1645,10 +1718,89 @@ mod tests {
                     "Update the GameLink agent on this node to manage access from the desktop app."
                         .into()
                 );
-                4
+                7
             ]
         );
         assert_eq!(http_calls.get(), 0);
+    }
+
+    #[test]
+    fn linked_devices_and_invitations_are_changed_on_the_chosen_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = configure(dir.path(), "https://devices.example", "admin").unwrap();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let log = sent.clone();
+        let _fake = bridge::fake::install(move |request| {
+            let path = request["url"].as_str().unwrap();
+            let path = path.strip_prefix("https://devices.example").unwrap();
+            if path == "/v1/host/status" {
+                return Ok(json!({"games":[{
+                    "id":"game","name":"Game","type":"factorio","serverFingerprint":"print",
+                    "disabled":false,"approvedDevices":1,"state":"running","detail":"",
+                    "expiresAt":"2030-01-01T00:00:00Z",
+                    "devices":[{"publicKey":"key","label":"Sam","lastConnected":null,"extra":1}]
+                }],"refreshedAt":""}));
+            }
+            log.borrow_mut()
+                .push((path.to_owned(), request["body"].clone()));
+            Ok(json!({}))
+        });
+        let game = &status(&saved).unwrap()["games"][0];
+        assert_eq!(game["expiresAt"], "2030-01-01T00:00:00Z");
+        assert_eq!(
+            game["devices"],
+            json!([{"publicKey":"key","label":"Sam","lastConnected":null}])
+        );
+        for method in [
+            "revokeLinkedDevice",
+            "renameLinkedDevice",
+            "replaceLinkedInvitation",
+        ] {
+            let request = json!({"method":method,"id":"game","serverFingerprint":"print",
+                "publicKey":"key","label":"Kim","expiresInHours":24});
+            assert_eq!(call_in(request, dir.path()), Ok(Value::Null));
+        }
+        let device =
+            json!({"gameId":"game","serverFingerprint":"print","publicKey":"key","label":"Kim"});
+        let replaced = json!({"gameId":"game","serverFingerprint":"print","expiresInHours":24});
+        assert_eq!(
+            *sent.borrow(),
+            [
+                ("/v2/host/devices/revoke".to_owned(), device.clone()),
+                ("/v2/host/devices/rename".to_owned(), device),
+                ("/v2/host/invitation/replace".to_owned(), replaced)
+            ]
+        );
+    }
+
+    #[test]
+    fn node_activity_is_described_here_and_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = || json!({"method":"linkedActivity"});
+        assert_eq!(call_in(request(), dir.path()), Ok(Value::Null));
+        let saved = configure(dir.path(), "https://activity.example", "admin").unwrap();
+        let old = std::rc::Rc::new(std::cell::Cell::new(false));
+        let is_old = old.clone();
+        let _fake = bridge::fake::install(move |request| {
+            assert_eq!(request["url"], "https://activity.example/v2/host/activity");
+            if is_old.get() {
+                return Err("HTTP transport returned status 404\nUnknown host operation".into());
+            }
+            let entry = |kind: &str| {
+                json!({"time":"2026-12-01T10:00:00Z","kind":kind,"game":"one","gameName":"Game",
+                    "publicKey":"nodekey:ab","label":"Sam"})
+            };
+            Ok(json!({"activity":[entry("approved"), entry("from-the-future"), 7]}))
+        });
+        assert_eq!(
+            call_in(request(), dir.path()).unwrap(),
+            json!([{"time":"2026-12-01T10:00:00Z","kind":"approved","message":"Approved Sam for Game"}])
+        );
+        old.set(true);
+        assert_eq!(call_in(request(), dir.path()), Ok(Value::Null));
+        old.set(false);
+        let _busy = Refreshing::begin(&saved.endpoint);
+        assert_eq!(call_in(request(), dir.path()), Ok(Value::Null));
     }
 
     #[test]

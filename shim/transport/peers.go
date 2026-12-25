@@ -46,6 +46,9 @@ func (p *PeerActivity) forget(keys []key.NodePublic) {
 
 // Snapshot returns the last gameplay session observed for each approved device.
 func (p *PeerActivity) Snapshot() map[string]time.Time {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return maps.Clone(p.connected)

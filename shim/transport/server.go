@@ -280,6 +280,9 @@ func (g *GameServer) Stats() ServerStats {
 	}
 }
 
+// Connected returns when each approved device last started to play.
+func (g *GameServer) Connected() map[string]time.Time { return g.opts.Peers.Snapshot() }
+
 // AddApproved grows the allowlist of a serving game. The first approval still
 // requires a fresh server with game ports and handlers enabled.
 func (g *GameServer) AddApproved(keys []key.NodePublic) error {
