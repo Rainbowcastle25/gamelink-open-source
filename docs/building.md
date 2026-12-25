@@ -94,7 +94,7 @@ the release tag with the public keys that release embeds:
 ```sh
 git clone https://github.com/Rainbowcastle25/gamelink-open-source
 cd gamelink-open-source
-git checkout v0.3.0                            # the release you are checking
+git checkout v0.3.1                            # the release you are checking
 export GAMELINK_UPDATE_PUBLIC_KEYS="$(paste -sd ' ' release/keys/manifest.pub)"
 env -u RUSTFLAGS -u GOFLAGS bash scripts/build-agent.sh amd64       # or arm64
 sha256sum dist/gamelink-agent-linux-amd64
@@ -424,9 +424,9 @@ compatibility from a successful build or echo test.
    paragraph for a security release.
 
    ```sh
-   git tag -a v0.3.0 <release-commit> -m 'GameLink v0.3.0' \
+   git tag -a v0.3.1 <release-commit> -m 'GameLink v0.3.1' \
      -m 'GameLink-Release-Summary: Improves connection recovery after sleep.'
-   git push origin v0.3.0
+   git push origin v0.3.1
    ```
 
    Release tags matching `v*` are immutable. The GitHub tag ruleset blocks
