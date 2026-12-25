@@ -6,8 +6,8 @@
 # and hide a difference.
 #
 # Usage: scripts/check-reproducible.sh [amd64|arm64]...     (default: both)
-# Uncommitted changes are not built. The two results stay in .tools/ for
-# comparison if they differ.
+# Uncommitted changes are not built. Both builds stay in .tools/ for comparison
+# if they differ, and are deleted otherwise.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 arches=("$@")
@@ -73,7 +73,9 @@ for file in "${builds[0]}/out"/*; do
         status=1
     fi
     # A build path in the binary would break the comparison for anyone who
-    # builds elsewhere, and can hold a user name.
+    # builds elsewhere, and can hold a user name. The archives are compressed,
+    # and package this same agent.
+    [[ "$name" == gamelink-agent-linux-* ]] || continue
     for path in "$work" "$HOME/"; do
         if grep -aqF -- "$path" "$file" "$other"; then
             echo "BUILD PATH in $name: it contains a directory of the build machine" >&2
@@ -81,4 +83,9 @@ for file in "${builds[0]}/out"/*; do
         fi
     done
 done
+if [[ $status == 0 ]]; then
+    rm -rf -- "$work"
+else
+    echo "Both builds are in $work" >&2
+fi
 exit "$status"

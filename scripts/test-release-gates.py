@@ -5,6 +5,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -243,11 +244,21 @@ class ReleaseGates(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "512 UTF-8 bytes"):
             release.add_release_summary("é" * 257, out, [])
 
-    def sbom_fixture(self, version, names):
-        library = release_sbom.package("cargo", "example", "1.0.0", "pkg:cargo/example@1.0.0", "MIT")
+    def sbom_fixture(self, version, names, without=None):
+        agent = ["rust-std", "rustls", "go-stdlib", "tailscale.com", "github.com/tailscale/tailcat"]
+        desktop = [*agent, "tauri", "react", "tailwindcss"]
+
+        def contents(name):
+            for arch in release.ARCHES:
+                if name == release.deb_name(version, arch):
+                    return [release_sbom.product(release.agent_name(arch), version)]
+            listed = {".AppImage": [*desktop, "runtime-x86_64"], ".exe": [*desktop, "WebView2Loader.dll"]}
+            return [release_sbom.package("cargo", package, "1.0.0", f"pkg:cargo/{package}@1.0.0", "MIT")
+                    for package in listed.get(Path(name).suffix, agent) if (name, package) != without]
+
         return release_sbom.sbom_document(
             version, "a" * 40, "2026-01-01T00:00:00Z",
-            [(release_sbom.product(name, version), [library]) for name in names],
+            [(release_sbom.product(name, version), contents(name)) for name in names],
         )
 
     def staged_assets(self, case, version, sbom=True):
@@ -295,6 +306,40 @@ class ReleaseGates(unittest.TestCase):
                 path.write_text(text)
                 with self.assertRaisesRegex(ValueError, error):
                     release.unsigned_assets("0.3.0", False, out)
+
+    def test_sbom_cannot_lose_a_whole_ecosystem(self):
+        out, names = self.staged_assets("sbom-contents", "0.3.0")
+        path = out / release.SBOM_ASSET
+        agent = "gamelink-agent-linux-arm64"
+        appimage, exe = "GameLink_0.3.0_amd64.AppImage", "GameLink_0.3.0_x64-setup.exe"
+        for without in (
+            (agent, "tailscale.com"), (agent, "rustls"), (agent, "go-stdlib"), (agent, "rust-std"),
+            (appimage, "react"), (appimage, "github.com/tailscale/tailcat"), (appimage, "runtime-x86_64"),
+            (exe, "tauri"), (exe, "WebView2Loader.dll"),
+        ):
+            with self.subTest(without=without):
+                release.write_json(path, self.sbom_fixture("0.3.0", names, without))
+                with self.assertRaisesRegex(ValueError, f"{without[0]} lacks {without[1]}"):
+                    release.unsigned_assets("0.3.0", False, out)
+
+        document = self.sbom_fixture("0.3.0", names)
+        for link in document["relationships"]:
+            if link["spdxElementId"].endswith("-amd64.deb") and link["relationshipType"] == "CONTAINS":
+                link["relatedSpdxElement"] = link["relatedSpdxElement"].replace("amd64", "arm64")
+        release.write_json(path, document)
+        with self.assertRaisesRegex(ValueError, "_amd64.deb lacks gamelink-agent-linux-amd64"):
+            release.unsigned_assets("0.3.0", False, out)
+
+    def test_sbom_lists_go_modules_for_the_tags_that_are_compiled(self):
+        base = (release.ROOT / "build-tags.txt").read_text().strip()
+        shim = (release.ROOT / "scripts/build-agent-shim.sh").read_text()
+        (always,) = re.findall(r'^tags="\$\(tr -d .* < build-tags\.txt\),(\S+)"$', shim, re.M)
+        musl = set(re.findall(r"-linux-musl\).* tags\+=,(\S+) ;;$", shim, re.M))
+        self.assertEqual(len(musl), 1)
+        self.assertEqual(release_sbom.go_tags("agent"), ",".join([base, always, *musl]))
+        desktop = (release.ROOT / "scripts/build-desktop.sh").read_text()
+        self.assertEqual(re.findall(r"-tags (.*?) -buildmode", desktop), ['"$(tr -d \'\\r\\n\' < build-tags.txt)"'])
+        self.assertEqual(release_sbom.go_tags("desktop"), base)
 
     def test_sbom_lists_only_shipped_packages(self):
         locked = {

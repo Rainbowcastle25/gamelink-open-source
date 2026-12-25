@@ -44,6 +44,23 @@ APPIMAGE_NOTE = (
 )
 
 
+# Packages that every file of a kind certainly contains. If a tool's output
+# changes and a whole ecosystem goes missing, the release must stop.
+IN_AGENT = {"rust-std", "rustls", "go-stdlib", "tailscale.com", "github.com/tailscale/tailcat"}
+IN_DESKTOP = IN_AGENT | {"tauri", "react", "tailwindcss"}
+
+
+def required_packages(name, version):
+    if name.endswith(".deb"):
+        (agent,) = (f"gamelink-agent-linux-{arch}" for arch in ARCHES if name == deb_name(version, arch))
+        return {agent}
+    if name.endswith(".AppImage"):
+        return IN_DESKTOP | {"runtime-x86_64"}
+    if name.endswith(".exe"):
+        return IN_DESKTOP | {"WebView2Loader.dll"}
+    return IN_AGENT
+
+
 def output(*command, env):
     return subprocess.run(command, cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE, text=True).stdout
 
@@ -308,7 +325,7 @@ def write_sbom(path, version, agents, installers, env):
 
 
 def check_sbom(path, version, names):
-    """Check that the SBOM describes exactly these release files."""
+    """Check that the SBOM describes exactly these release files and the packages they must contain."""
     text = path.read_text(encoding="utf-8")
     if local := LOCAL_PATH.search(text):
         raise ValueError(f"{path.name}: contains a local path ({local[0]})")
@@ -319,10 +336,19 @@ def check_sbom(path, version, names):
              for entry in document["packages"] if "packageFileName" in entry}
     described = {link["relatedSpdxElement"] for link in document["relationships"]
                  if link["relationshipType"] == "DESCRIBES"}
-    contains = {link["spdxElementId"] for link in document["relationships"]
-                if link["relationshipType"] == "CONTAINS"}
-    if sorted(files.values()) != sorted(names) or described != set(files) or contains != set(files):
+    package_names = {entry["SPDXID"]: entry["name"] for entry in document["packages"]}
+    contents = {}
+    for link in document["relationships"]:
+        if link["relationshipType"] == "CONTAINS":
+            contents.setdefault(link["spdxElementId"], set()).add(package_names[link["relatedSpdxElement"]])
+    if sorted(files.values()) != sorted(names) or described != set(files) or set(contents) != set(files):
         raise ValueError(f"{path.name}: does not describe exactly the staged release files")
+    for file_id, name in files.items():
+        required = required_packages(name, version)
+        if missing := required - contents[file_id]:
+            raise ValueError(f"{path.name}: {name} lacks {', '.join(sorted(missing))}")
+        if name.endswith(".deb") and contents[file_id] != required:
+            raise ValueError(f"{path.name}: {name} must contain only its agent")
 
 
 def main():

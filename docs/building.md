@@ -110,9 +110,9 @@ source or the compilers are safe. The agent inside the `.deb` is the same file.
 directories and without shared caches, and compares the agents, the `.deb`
 packages and `GameLink-licenses.tar.gz`. The [**Reproducible agent
 build**](../.github/workflows/reproducible.yml) workflow runs it every week and on
-pull requests that change the build scripts. It is not part of the required
-**Release build** job, because two builds without caches would take too much of
-that job's 60 minutes.
+pull requests that change the build scripts or the agent's dependencies. It is
+not part of the required **Release build** job, because two builds without caches
+would take too much of that job's 60 minutes.
 
 What was measured, on x86-64 Linux:
 
