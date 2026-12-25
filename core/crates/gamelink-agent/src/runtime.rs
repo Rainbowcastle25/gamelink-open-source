@@ -408,18 +408,20 @@ impl<'a> Runtime<'a> {
         }
         .and_then(|history| {
             let now = chrono::Utc::now();
-            match &self.configured {
-                Some(games) => history.observe(
+            if let Some(games) = &self.configured {
+                history.observe(
                     games,
                     &self.request_scopes,
                     &self.requests,
                     &self.sessions,
                     now,
-                ),
-                // An unusable configuration does not remove anyone.
-                None => history.observe_sessions(&self.sessions, now),
+                );
+                self.sessions.clear();
+            } else {
+                // An unusable configuration does not remove anyone. Keep the
+                // sessions, because a device may be too new to be known here.
+                history.observe_sessions(&self.sessions, now);
             }
-            self.sessions.clear();
             if stopping {
                 history.flush(&path)
             } else {
@@ -813,6 +815,34 @@ mod tests {
             history.last_connected("x", KEY_A, chrono::Utc::now())
         };
         assert!(last(dir.path()).is_some());
+    }
+
+    #[test]
+    fn the_first_visit_of_a_new_device_survives_a_broken_configuration() {
+        let dir = dir_with_game(&[KEY_A]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        // As many devices as before, so nothing is recorded until a heartbeat.
+        write_agent(dir.path(), &[KEY_B]);
+        rt.reconcile().unwrap();
+        script.borrow_mut().stats = json!({"x":{"connected":{KEY_B:now()}}});
+        fs::write(dir.path().join("agent.json"), "{").unwrap();
+        rt.reconcile().unwrap();
+        script.borrow_mut().stats = json!({});
+        rt.publish().unwrap();
+        write_agent(dir.path(), &[KEY_B]);
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        let mut log = recorded(dir.path());
+        log.sort();
+        let expected = [
+            "Approved a for Game",
+            "Removed a from Game",
+            "a started playing Game",
+        ];
+        assert_eq!(log, expected);
     }
 
     #[test]
