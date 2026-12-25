@@ -78,15 +78,15 @@ pub struct Entry {
 impl Entry {
     /// One sentence for the owner of the games.
     pub fn message(&self) -> String {
-        let name = |label: &str| {
+        let name = |label: &str, unnamed: &str| {
             if label.is_empty() {
                 let key = self.public_key.trim_start_matches("nodekey:");
-                format!("device {}…", key.chars().take(12).collect::<String>())
+                format!("{unnamed} {}…", key.chars().take(12).collect::<String>())
             } else {
                 label.to_owned()
             }
         };
-        let (device, game) = (name(&self.label), &self.game_name);
+        let (device, game) = (name(&self.label, "device"), &self.game_name);
         match self.kind {
             Kind::Added => format!("Started hosting {game}"),
             Kind::Removed => format!("Stopped hosting {game}"),
@@ -94,12 +94,14 @@ impl Entry {
             Kind::Requested => format!("New request to join {game} from {device}"),
             Kind::Dismissed => format!("Dismissed the request to join {game} from {device}"),
             Kind::Approved => format!("Approved {device} for {game}"),
-            Kind::Renamed => format!(
-                "Renamed {} to {device} on {game}",
-                name(&self.previous_label)
-            ),
+            Kind::Renamed => {
+                let previous = name(&self.previous_label, "device");
+                format!("Renamed {previous} to {device} on {game}")
+            }
             Kind::Revoked => format!("Removed {device} from {game}"),
-            Kind::Connected => format!("Started playing {game}: {device}"),
+            Kind::Connected => {
+                format!("{} started playing {game}", name(&self.label, "Device"))
+            }
         }
     }
 }
@@ -624,6 +626,13 @@ mod tests {
         assert_eq!(entries[2].previous_label, "Sam");
         assert_eq!(entries[1].public_key, key("a"));
         assert_eq!(entries[0].message(), "Stopped hosting one name");
+        let mut played = entries[3].clone();
+        assert_eq!(played.message(), "Sam started playing one name");
+        played.label.clear();
+        assert_eq!(
+            played.message(),
+            "Device aaaaaaaaaaaa… started playing one name"
+        );
         assert_eq!(entries[2].message(), "Renamed Sam to Sam's PC on one name");
         assert_eq!(
             entries[4].message(),

@@ -545,7 +545,8 @@ describe("Managing who can play", () => {
     await user.click(within(game).getByRole("button", { name: "Revoke Demo: Sam" }));
     expect(revoke).not.toHaveBeenCalled();
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke device" }));
-    expect(await screen.findByText("Device revoked from Friends Minecraft. Its sessions end within a few seconds.")).toBeInTheDocument();
+    const node = within(screen.getByRole("region", { name: "Access to games on your linked node" }));
+    expect(await node.findByText("Device revoked from Friends Minecraft. Its sessions end within a few seconds.")).toBeInTheDocument();
     expect(revoke).toHaveBeenCalledExactlyOnceWith("mock-host-minecraft", "c".repeat(64), "nodekey:" + "1".repeat(64));
     expect(within(game).queryByText(/Demo: Sam/)).not.toBeInTheDocument();
     expect(local).not.toHaveBeenCalled();

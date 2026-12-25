@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(
             recorded(dir.path()),
             [
-                "Started playing Game: a",
+                "a started playing Game",
                 "Approved a for Game",
                 "Removed a from Game"
             ]
@@ -785,7 +785,7 @@ mod tests {
         rt.publish().unwrap();
         assert_eq!(
             recorded(dir.path()),
-            ["Started playing Game: a", "Removed a from Game"]
+            ["a started playing Game", "Removed a from Game"]
         );
     }
 
@@ -805,7 +805,7 @@ mod tests {
         rt.note_sessions();
         rt.reconcile().unwrap();
         rt.publish().unwrap();
-        let played = "Started playing Game: a"; // both devices have this name
+        let played = "a started playing Game"; // both devices have this name
         assert_eq!(recorded(dir.path()), [played, played]);
 
         let last = |dir: &Path| {

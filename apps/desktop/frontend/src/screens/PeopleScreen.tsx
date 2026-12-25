@@ -69,11 +69,14 @@ export function PeopleScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // Which section the last action belongs to, so that its result shows there.
+  const [onNode, setOnNode] = useState(false);
   // A dialog covers the page, so it shows its own error.
   const dialog = approval || renaming || replacing;
 
   async function act(action: () => Promise<void>, message: string, game?: Game) {
     const { refresh } = game?.serverFingerprint ? linked : hosted;
+    setOnNode(Boolean(game?.serverFingerprint));
     setBusy(true);
     setNotice("");
     setError("");
@@ -141,6 +144,13 @@ export function PeopleScreen() {
     }, `Invitation replaced for ${game.name}. Copy the new one and send it to your friends.`, game);
   }
 
+  const result = (
+    <>
+      {!dialog && error && <p role="alert" className="mt-3 text-sm text-danger">{error}</p>}
+      {notice && <p role="status" className="mt-3 text-sm text-accent">{notice}</p>}
+    </>
+  );
+
   return (
     <>
       <Header title="People" subtitle="Approve devices for the games you host and share your own public key." />
@@ -150,8 +160,8 @@ export function PeopleScreen() {
             <h2 id="game-access" className="font-semibold">Access to your hosted games</h2>
             <Button variant="ghost" size="sm" onClick={() => go("host")}>Go to Host</Button>
           </div>
-          {(!dialog && error) || hosted.error ? <p role="alert" className="mt-3 text-sm text-danger">{(!dialog && error) || hosted.error}</p> : null}
-          {notice && <p role="status" className="mt-3 text-sm text-accent">{notice}</p>}
+          {!onNode && result}
+          {hosted.error && <p role="alert" className="mt-3 text-sm text-danger">{hosted.error}</p>}
           {hosted.games && (hosted.games.length === 0 ? <p className="mt-3 text-sm text-muted">No games hosted on this PC.</p> : (
             <div className="mt-2 divide-y divide-line">
               {hosted.games.map((game) => (
@@ -184,6 +194,7 @@ export function PeopleScreen() {
         {(linkedGames.length > 0 || linked.error || linked.refreshing) && (
           <section aria-labelledby="linked-access" className="rounded-xl border border-line bg-surface p-5">
             <h2 id="linked-access" className="font-semibold">Access to games on your linked node</h2>
+            {onNode && result}
             {linked.refreshing && <p role="status" className="mt-3 text-sm text-muted">Refreshing…</p>}
             {linked.error && <p role="alert" className="mt-3 text-sm text-danger">Could not read linked game access. {linked.error}</p>}
             <div className="mt-2 divide-y divide-line">

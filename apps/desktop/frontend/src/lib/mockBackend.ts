@@ -211,7 +211,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
   let nextHosted = 1;
   let history: HostActivity[] = seed ? [
     { time: iso(10000), kind: "requested", message: "New request to join Demo: Factory from device bbbbbbbbbbbb…" },
-    { time: iso(80000), kind: "connected", message: "Started playing Demo: Factory: Demo: Alex" },
+    { time: iso(80000), kind: "connected", message: "Demo: Alex started playing Demo: Factory" },
     { time: iso(90000), kind: "approved", message: "Approved Demo: Alex for Demo: Factory" },
   ] : [];
 

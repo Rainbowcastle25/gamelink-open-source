@@ -2152,7 +2152,7 @@ mod tests {
         let expected = [
             "Started hosting Game",
             "Approved Friend for Game",
-            "Started playing Game: Friend",
+            "Friend started playing Game",
             "Renamed Friend to Sam on Game",
             "Removed Sam from Game",
         ];
@@ -2191,7 +2191,7 @@ mod tests {
         let path = h.dir.path().join("hosting").join(history::FILE);
         let saved = History::load(&path).unwrap();
         let log: Vec<_> = saved.newest(9, |_| true);
-        assert_eq!(log[0].message(), "Started playing Game: Friend");
+        assert_eq!(log[0].message(), "Friend started playing Game");
         assert_eq!(log.len(), 3, "added, approved and played");
     }
 
@@ -2210,7 +2210,7 @@ mod tests {
         h.hosting.command(&revoke, None).unwrap();
         assert!(rows(&h.hosting.view()[0]["approved"]).is_empty());
         let shown = h.hosting.activity().to_string();
-        assert!(shown.contains("Started playing Game: Friend"), "{shown}");
+        assert!(shown.contains("Friend started playing Game"), "{shown}");
         assert!(shown.contains("Removed Friend from Game"), "{shown}");
         std::fs::remove_dir(&path).unwrap();
         h.refresh();

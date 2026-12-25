@@ -301,7 +301,7 @@ fn devices_are_renamed_and_activity_is_readable_without_a_running_agent() {
         lines,
         [
             "TIME                  ACTIVITY",
-            "2026-12-02T10:00:00Z  Started playing Factory: Sam",
+            "2026-12-02T10:00:00Z  Sam started playing Factory",
             "2026-12-01T10:00:00Z  Approved Sam for Factory"
         ]
     );
