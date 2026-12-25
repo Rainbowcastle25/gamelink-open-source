@@ -444,6 +444,7 @@ func (t *Tunnel) newClient(addr tailcat.Addr) *tailcat.Client {
 // connectClient builds a fresh Tailcat client and proves it works: the server
 // must answer the handshake (which only approved devices get), then a path
 // measurement is taken and, when probe is set, the game endpoint is checked.
+// One of the last two must be answered as well.
 func (t *Tunnel) connectClient(ctx context.Context, probe bool) (*tailcat.Client, measurement, error) {
 	m := measurement{path: PathUnknown, gameReachable: "unknown"}
 	addr, err := PinRelayAddress(ctx, t.opts.Addr, t.opts.AllowLocalRelay)
@@ -458,7 +459,7 @@ func (t *Tunnel) connectClient(ctx context.Context, probe bool) (*tailcat.Client
 		}
 		return nil, m, ErrNoResponse
 	}
-	m = measure(ctx, cl)
+	m = measure(ctx, cl, !t.opts.dialsGamePort())
 	if probe {
 		m.gameReachable, err = probeEndpoint(ctx, cl, t.opts, &t.factorio)
 		if err != nil {
@@ -467,7 +468,25 @@ func (t *Tunnel) connectClient(ctx context.Context, probe bool) (*tailcat.Client
 			return nil, m, fmt.Errorf("reached the agent but could not open the game port through the tunnel: %w", err)
 		}
 	}
+	if !m.hostAnswered(t.opts, nil) {
+		t.factorio.close()
+		_ = cl.Close()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, m, ctx.Err()
+		}
+		return nil, m, ErrNoResponse
+	}
 	return cl, m, nil
+}
+
+// hostAnswered reports whether something arrived that needs the host's own
+// keys: the reply to a path ping, or an answer through the encrypted tunnel.
+// probeErr is the error of the check that set gameReachable.
+func (m measurement) hostAnswered(opts TunnelOptions, probeErr error) bool {
+	if m.latencyKnown || m.gameReachable == "yes" {
+		return true
+	}
+	return opts.dialsGamePort() && (probeErr == nil || refusedByHost(probeErr))
 }
 
 // probeGame inspects a freshly opened tunnel connection. The server accepts
@@ -491,7 +510,9 @@ func probeGame(c net.Conn) string {
 	}
 }
 
-func measure(ctx context.Context, cl *tailcat.Client) measurement {
+// Without a TCP check to follow, a reply here decides whether the host is
+// connected, so mustAnswer keeps asking for as long as the handshake does.
+func measure(ctx context.Context, cl *tailcat.Client, mustAnswer bool) measurement {
 	m := measurement{path: PathUnknown, gameReachable: "unknown"}
 	// A direct path can take a moment to be discovered; ping a few times and
 	// keep the best answer. Every value below comes from a real ping result.
@@ -500,7 +521,7 @@ func measure(ctx context.Context, cl *tailcat.Client) measurement {
 		res, err := cl.DiscoPing(pctx)
 		cancel()
 		if err != nil {
-			if i == 0 {
+			if i == 0 || (mustAnswer && !m.latencyKnown) {
 				continue
 			}
 			break
@@ -842,18 +863,22 @@ func CheckEndpoint(ctx context.Context, opts TunnelOptions) (time.Duration, Path
 		return 0, PathUnknown, "unknown", ErrNoResponse
 	}
 	defer CloseClient(cl)
-	m := measure(ctx, cl)
+	m := measure(ctx, cl, !opts.dialsGamePort())
 	var factorio factorioProbe
 	defer factorio.close()
-	reachable, _ := probeEndpoint(ctx, cl, opts, &factorio)
+	var probeErr error
+	m.gameReachable, probeErr = probeEndpoint(ctx, cl, opts, &factorio)
 	if err := ctx.Err(); err != nil {
-		// The agent already answered. Expiring the overall check budget
-		// during the Factorio probe still leaves the game status inconclusive.
-		if !opts.probesFactorio() || !errors.Is(err, context.DeadlineExceeded) {
+		// Without a TCP check the game status is inconclusive anyway, so
+		// expiring the overall check budget changes nothing about the answer.
+		if opts.dialsGamePort() || !errors.Is(err, context.DeadlineExceeded) {
 			return m.latency, m.path, "unknown", err
 		}
 	}
-	return m.latency, m.path, reachable, nil
+	if !m.hostAnswered(opts, probeErr) {
+		return 0, PathUnknown, "unknown", ErrNoResponse
+	}
+	return m.latency, m.path, m.gameReachable, nil
 }
 
 // Check reports whether the agent answers an approved device, and over which
@@ -877,6 +902,12 @@ func CheckWithRelayPolicy(ctx context.Context, addr tailcat.Addr, id key.NodePri
 		}
 		return 0, PathUnknown, ErrNoResponse
 	}
-	m := measure(ctx, cl)
+	m := measure(ctx, cl, true)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return 0, PathUnknown, ctx.Err()
+	}
+	if !m.latencyKnown {
+		return 0, PathUnknown, ErrNoResponse
+	}
 	return m.latency, m.path, nil
 }
