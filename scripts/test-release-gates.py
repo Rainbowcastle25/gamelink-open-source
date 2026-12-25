@@ -341,6 +341,54 @@ class ReleaseGates(unittest.TestCase):
         self.assertEqual(re.findall(r"-tags (.*?) -buildmode", desktop), ['"$(tr -d \'\\r\\n\' < build-tags.txt)"'])
         self.assertEqual(release_sbom.go_tags("desktop"), base)
 
+    def check_no_shared_cache(self, workflow):
+        # Known to restore nothing that another workflow run wrote, apart from
+        # setup-go and setup-node with their cache options.
+        allowed = {"actions/checkout", "actions/setup-go", "actions/setup-node", "actions/upload-artifact",
+                   "actions/download-artifact", "actions/deploy-pages", "dtolnay/rust-toolchain"}
+        text = re.sub(r"(?m)(^|\s)#.*$", "", workflow)
+        steps = re.split(r"(?m)^      - ", text)[1:]
+        checked = 0
+        for step in steps:
+            if not (action := re.search(r"(?m)^(?:        )?uses: (\S+)", step)):
+                continue
+            checked += 1
+            self.assertRegex(action[1], r"^[\w-]+/[\w-]+@[0-9a-f]{40}$")
+            name = action[1].partition("@")[0]
+            self.assertIn(name, allowed)
+            if name == "actions/setup-go":
+                self.assertRegex(step, r"(?m)^          cache: false\s*$")
+            else:
+                self.assertNotRegex(step, r"\bcache\b")
+        self.assertGreater(checked, 0)
+        self.assertEqual(checked, len(re.findall(r"\buses\b", text)), "a step has an unexpected form")
+
+    def test_release_jobs_restore_no_shared_cache(self):
+        """Ordinary CI jobs can write the caches that a tag build could restore."""
+        release_jobs = {"release.yml", "sign-release.yml", "apt-repo.yml", "reproducible.yml"}
+        for path in (release.ROOT / ".github/workflows").iterdir():
+            text = path.read_text()
+            if path.name in release_jobs:
+                with self.subTest(workflow=path.name):
+                    self.check_no_shared_cache(text)
+            else:
+                self.assertNotRegex(text, r"scripts/(release|apt_repo)\.py|secrets\.|contents: write", path.name)
+
+        good = (release.ROOT / ".github/workflows/release.yml").read_text()
+        sha = "a" * 40
+        for case, step in (
+            ("named cache step", f"      - name: Restore\n        uses: actions/cache@{sha}\n"),
+            ("cache restore", f"      - uses: actions/cache/restore@{sha}\n"),
+            ("another caching action", f"      - uses: example/build-cache@{sha}\n"),
+            ("setup-zig", f"      - uses: mlugg/setup-zig@{sha}\n        with:\n          use-cache: false\n"),
+            ("movable name", "      - uses: actions/checkout@v4\n"),
+            ("cached Go", f"      - uses: actions/setup-go@{sha}\n        with:\n          go-version-file: go.mod\n"),
+            ("inline option", f"      - uses: actions/setup-node@{sha}\n        with: {{cache: npm}}\n"),
+            ("inline step", f"      - {{uses: actions/cache@{sha}}}\n"),
+        ):
+            with self.subTest(case=case), self.assertRaises(AssertionError):
+                self.check_no_shared_cache(good + step)
+
     def test_sbom_lists_only_shipped_packages(self):
         locked = {
             ("example", "1.0.0+build"): {"source": "registry+https://github.com/rust-lang/crates.io-index",
