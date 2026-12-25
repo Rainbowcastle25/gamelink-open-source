@@ -81,6 +81,54 @@ hermetic local DERP to verify echo, revocation, fail-closed config and SIGTERM.
 See [phase 7 design](history/rust-phase7.md) for the final resource boundary.
 The [migration history](history/README.md) indexes the earlier phases.
 
+### Verify a published agent from source
+
+Releases after 0.2.0 can be rebuilt to the same bytes. The build script replaces
+the checkout and Cargo paths with fixed names, and leaves out Go's build ID and
+VCS stamp. Version 0.2.0 and older hold paths of the build machine and cannot be
+reproduced this way.
+
+Use the exact Go, Rust and Zig versions in [Toolchain](#toolchain), then build
+the release tag with the public keys that release embeds:
+
+```sh
+git clone https://github.com/Rainbowcastle25/gamelink-open-source
+cd gamelink-open-source
+git checkout v0.3.0                            # the release you are checking
+export GAMELINK_UPDATE_PUBLIC_KEYS="$(paste -sd ' ' release/keys/manifest.pub)"
+env -u RUSTFLAGS -u GOFLAGS bash scripts/build-agent.sh amd64       # or arm64
+sha256sum dist/gamelink-agent-linux-amd64
+```
+
+Compare the result with that file's entry in the release's `SHA256SUMS` or
+`release-manifest.json`. Check the manifest's signature first; see
+[signed release manifests](release-manifest.md#release-files). A match shows that
+the published agent was built from that source. It says nothing about whether the
+source or the compilers are safe. The agent inside the `.deb` is the same file.
+
+`scripts/check-reproducible.sh` builds the current commit twice, in different
+directories and without shared caches, and compares the agents, the `.deb`
+packages and `GameLink-licenses.tar.gz`. The [**Reproducible agent
+build**](../.github/workflows/reproducible.yml) workflow runs it every week and on
+pull requests that change the build scripts. It is not part of the required
+**Release build** job, because two builds without caches would take too much of
+that job's 60 minutes.
+
+What was measured, on x86-64 Linux:
+
+| File | Two directories, one machine | Debian 13 container, other user and paths |
+|---|---|---|
+| Agent, amd64 and arm64 | identical | identical |
+| `.deb`, amd64 and arm64 | identical | not compared |
+| `GameLink-licenses.tar.gz` | identical | not compared |
+
+The archives are compressed, so a different Python or zlib version can change
+their bytes without changing their contents. No published release has been
+compared yet.
+
+**The AppImage and the Windows installer are not reproducible.** Nobody has
+worked on that yet. For those, rely on the signatures.
+
 ## Desktop app (Tauri, Windows and Linux)
 
 The Rust host in `apps/desktop-tauri` embeds the existing React frontend in
@@ -397,7 +445,9 @@ agents and matching `.deb` packages for amd64 and arm64, the Linux x86_64
 AppImage, and the Windows x64 NSIS installer. The Debian packages use the
 tag's version and the same static agent binaries as the raw assets. The build
 checks the SHA-256 hashes of the nFPM archive and executable before using the
-packager. The Windows installer uses the same GNU cross-build as desktop CI
+packager. The Debian packages carry the commit's time instead of the build time. The
+build also stages a [software bill of
+materials](release-manifest.md#software-bill-of-materials). The Windows installer uses the same GNU cross-build as desktop CI
 and includes `WebView2Loader.dll`. Packaging downloads use fixed URLs and
 SHA-256 pins.
 

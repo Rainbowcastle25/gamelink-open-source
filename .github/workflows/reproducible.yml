@@ -1,0 +1,52 @@
+name: Reproducible agent build
+
+# Two cold builds take too long for the required Release build job, so this
+# runs weekly, by hand, and on pull requests that change how the agent is built.
+on:
+  schedule:
+    - cron: '17 6 * * 3'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/reproducible.yml
+      - build-tags.txt
+      - core/Cargo.toml
+      - scripts/build-agent.sh
+      - scripts/build-agent-shim.sh
+      - scripts/build-rust-ffi.sh
+      - scripts/check-reproducible.sh
+      - scripts/release.py
+      - scripts/release_deb.py
+      - scripts/zig-cc-linux-*.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  agent:
+    name: Build the Linux agent twice and compare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # No dependency caches: both builds must start from nothing.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.0
+          components: llvm-tools
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.15.1
+          use-cache: false
+      - run: bash scripts/check-reproducible.sh

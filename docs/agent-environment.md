@@ -102,6 +102,10 @@ bash scripts/check.sh playtest
 | `android` | Native libraries/AAR/APKs/lint plus existing production dependency exclusions |
 | `playtest` | Existing `harness check --project <repo> --json`; no new adapter |
 
+`scripts/check-reproducible.sh` is not a section: it builds the committed agent
+twice from nothing and takes much longer. Run it after changing how the agent is
+built. See [verifying an agent](building.md#verify-a-published-agent-from-source).
+
 Setup is separate from check execution. Refresh frontend dependencies with
 `npm ci` after lock changes; do not update lockfiles to make verification pass.
 The existing desktop build also runs its own `npm ci`. The Android build retains
