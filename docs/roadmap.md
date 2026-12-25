@@ -44,17 +44,17 @@ not fill in a row.
   binding and stop on selected-network change
 - [x] CI and local Go, frontend and Android build/test paths
 
-## Android Console Bridge freeze
+## Android Console Bridge internal beta
 
-The bridge is frozen for maintenance only. New bridge features are on hold
-until the PC path has been validated with real games using the
-[validation procedure](validation.md). The checks below track the evidence
-needed to claim console support.
+The [internal beta](android-beta.md) covers the existing Bedrock bridge and
+Play packaging. Other Android features remain on hold pending
+[PC validation](validation.md). The checks below track the evidence needed
+to claim console support.
 
 - [x] Android API 37 16 KiB emulator suite for Keystore storage, JNI reducer,
   Go identity/error redaction, DNS/TLS and Tailcat fixture discovery/cleanup
-- [ ] Exercise the interactive API 37 `ACCESS_LOCAL_NETWORK` permission prompt;
-  the emulator run pre-granted it through instrumentation
+- [x] Grant the interactive API 37 local network and notification prompts on
+  the emulator
 - [ ] Install the debug APK on physical Android hardware and verify LAN
   discovery, signaling, gameplay and clean Stop
 - [ ] Validate with Xbox first, then PlayStation, using the same Bedrock server

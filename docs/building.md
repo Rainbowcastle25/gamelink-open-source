@@ -204,11 +204,12 @@ For local evaluation, install it with:
 adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-This debug APK is not a signed store release. No app-store package or public
-deployment exists. The app targets API 37 and requests runtime
-`ACCESS_LOCAL_NETWORK` permission on API 37. The API 37 16 KiB emulator
-instrumentation suite passed with this permission pre-granted; its interactive
-permission prompt and physical console testing remain separate checks.
+For a signed internal-test AAB and the Play checklist, see the
+[Android beta guide](android-beta.md). After the first manual release,
+an optional service account enables internal testing uploads. The app
+targets API 37 and requests runtime `ACCESS_LOCAL_NETWORK` permission on
+API 37. The emulator checks cover this prompt and native instrumentation.
+Physical console testing remains outstanding.
 
 The bridge requires the phone's active network to be the selected Wi-Fi with a
 private IPv4 address. Loss or change of that network/interface stops the
