@@ -523,7 +523,7 @@ impl Hosting {
         let sessions = self.sessions();
         self.save_connections();
         if !seen.stale {
-            self.record_history(&sessions, false);
+            self.record_history(&sessions, true, false);
         }
         sampled
     }
@@ -540,8 +540,9 @@ impl Hosting {
 
     /// Only informs the host, so a problem with the file is tried again on the
     /// next pass and never affects a game. Until then the app shows the entries
-    /// that it could not save.
-    fn record_history(&mut self, sessions: &Sessions, stopping: bool) {
+    /// that it could not save. With an unusable configuration it must not
+    /// `compare`, because that would count every game as removed.
+    fn record_history(&mut self, sessions: &Sessions, compare: bool, stopping: bool) {
         let path = self.dir.join(history::FILE);
         if self.history.is_none() {
             self.history = History::open(&path).ok();
@@ -549,13 +550,13 @@ impl Hosting {
         let Some(history) = &mut self.history else {
             return;
         };
-        history.observe(
-            rows(&self.games),
-            &self.scopes,
-            &self.requests,
-            sessions,
-            chrono::Utc::now(),
-        );
+        let now = chrono::Utc::now();
+        if compare {
+            let games = rows(&self.games);
+            history.observe(games, &self.scopes, &self.requests, sessions, now);
+        } else {
+            history.observe_sessions(sessions, now);
+        }
         let _ = if stopping {
             history.flush(&path)
         } else {
@@ -650,8 +651,8 @@ impl Hosting {
         self.connections_saved = None;
         let sessions = self.sessions();
         self.save_connections();
-        if self.issue.is_none() && self.history.is_some() {
-            self.record_history(&sessions, true);
+        if self.history.is_some() {
+            self.record_history(&sessions, self.issue.is_none(), true);
         }
         stopped.map(|_| ())
     }
@@ -2175,6 +2176,23 @@ mod tests {
         assert!(reopened.issue.is_some());
         let saved = History::load(&h.dir.path().join("hosting").join(history::FILE)).unwrap();
         assert_eq!(saved.newest(9, |_| true).len(), 5);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn quitting_with_a_broken_configuration_saves_the_visit_and_removes_nobody() {
+        let mut h = Hosted::new();
+        std::fs::write(h.hosting.path(), "{").unwrap();
+        h.refresh();
+        assert!(h.hosting.issue.is_some());
+        let time = chrono::Utc::now().to_rfc3339();
+        *h.peers.borrow_mut() = json!({(&h.id):{"connected":{(&h.device):time}}});
+        h.hosting.shutdown().unwrap();
+        let path = h.dir.path().join("hosting").join(history::FILE);
+        let saved = History::load(&path).unwrap();
+        let log: Vec<_> = saved.newest(9, |_| true);
+        assert_eq!(log[0].message(), "Started playing Game: Friend");
+        assert_eq!(log.len(), 3, "added, approved and played");
     }
 
     #[test]

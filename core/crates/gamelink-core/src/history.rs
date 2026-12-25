@@ -222,6 +222,7 @@ impl History {
         known.retain(|id, game| {
             let kept = games.iter().any(|g| text(g, "id") == id);
             if !kept {
+                connected(game, id, sessions.get(id), now, &mut new);
                 new.push(entry(now, Kind::Removed, id, &game.name));
             }
             kept
@@ -264,7 +265,23 @@ impl History {
         }
 
         self.games = Some(known);
-        if first || new.is_empty() {
+        if !first {
+            self.add(new);
+        }
+    }
+
+    /// Records only who played, for a host whose configuration is unusable at
+    /// the moment. That says nothing about who has access.
+    pub fn observe_sessions(&mut self, sessions: &Sessions, now: DateTime<Utc>) {
+        let mut new = Vec::new();
+        for (id, game) in self.games.iter_mut().flatten() {
+            self.unsaved_times |= connected(game, id, sessions.get(id), now, &mut new);
+        }
+        self.add(new);
+    }
+
+    fn add(&mut self, mut new: Vec<Entry>) {
+        if new.is_empty() {
             return;
         }
         self.unsaved = true;
@@ -744,6 +761,40 @@ mod tests {
         host.play("one", "a", 1);
         host.see(&[game("one", &[])], 3);
         assert_eq!(host.log(), ["connected Sam", "revoked Sam"]);
+    }
+
+    #[test]
+    fn a_visit_is_recorded_when_the_game_is_removed_or_the_configuration_breaks() {
+        let mut host = Host::default();
+        let games = [game("one", &[("a", "Sam")]), game("two", &[("a", "Sam")])];
+        host.see(&games, 0);
+        host.play("one", "a", 1);
+        host.see(&games[1..], 2);
+        assert_eq!(host.log(), ["connected Sam", "removed"]);
+
+        host.play("two", "a", 3);
+        host.play("two", "c", 3); // never approved
+        host.history.observe_sessions(&host.sessions, at(4));
+        host.history.observe_sessions(&host.sessions, at(5));
+        assert_eq!(host.log(), ["connected Sam", "removed", "connected Sam"]);
+        host.see(&games[1..], 6);
+        assert_eq!(host.log().len(), 3);
+    }
+
+    /// The host could not save its requests while the invitation was replaced.
+    #[test]
+    fn dismissals_of_a_replaced_invitation_are_not_repeated() {
+        let mut host = Host::default();
+        let games = [game("one", &[])];
+        host.see(&games, 0);
+        host.knock(&games, "b", 1);
+        host.requests.dismiss("one", 1, at(2));
+        host.see(&games, 2);
+        host.identity = "replaced".into();
+        let scopes = host.scopes(&games);
+        host.history
+            .observe(&games, &scopes, &host.requests, &host.sessions, at(3));
+        assert_eq!(host.log(), ["dismissed", "rotated"]);
     }
 
     #[test]

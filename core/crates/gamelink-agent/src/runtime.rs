@@ -401,22 +401,24 @@ impl<'a> Runtime<'a> {
     /// The history only informs the owner, so a problem with it is logged and
     /// never affects a game.
     fn record_history(&mut self, stopping: bool) {
-        let Some(games) = &self.configured else {
-            return; // an unusable configuration does not remove anyone
-        };
         let path = self.dir.join(history::FILE);
         let saved = match &mut self.history {
             Some(history) => Ok(history),
             none => History::open(&path).map(|opened| none.insert(opened)),
         }
         .and_then(|history| {
-            history.observe(
-                games,
-                &self.request_scopes,
-                &self.requests,
-                &self.sessions,
-                chrono::Utc::now(),
-            );
+            let now = chrono::Utc::now();
+            match &self.configured {
+                Some(games) => history.observe(
+                    games,
+                    &self.request_scopes,
+                    &self.requests,
+                    &self.sessions,
+                    now,
+                ),
+                // An unusable configuration does not remove anyone.
+                None => history.observe_sessions(&self.sessions, now),
+            }
             self.sessions.clear();
             if stopping {
                 history.flush(&path)
@@ -482,6 +484,8 @@ mod tests {
         calls: Vec<Value>,
         errors: BTreeMap<String, String>,
         stats: Value,
+        /// Reported instead once the agent was told to stop.
+        last_stats: Option<(Arc<AtomicBool>, Value)>,
         logs: Vec<Value>,
         on_logs: Option<LogHook>,
         on_requests: Option<Box<dyn FnOnce()>>,
@@ -494,6 +498,7 @@ mod tests {
             calls: vec![],
             errors: BTreeMap::new(),
             stats: json!({}),
+            last_stats: None,
             logs: vec![],
             on_logs: None,
             on_requests: None,
@@ -519,7 +524,10 @@ mod tests {
                     }
                     Ok(Value::Null)
                 }
-                "stats" => Ok(s.stats.clone()),
+                "stats" => Ok(match &s.last_stats {
+                    Some((stopping, last)) if stopping.load(Ordering::Relaxed) => last.clone(),
+                    _ => s.stats.clone(),
+                }),
                 "requests" => {
                     if let Some(f) = s.on_requests.take() {
                         f();
@@ -779,6 +787,71 @@ mod tests {
             recorded(dir.path()),
             ["Started playing Game: a", "Removed a from Game"]
         );
+    }
+
+    #[test]
+    fn a_visit_is_recorded_while_the_configuration_is_broken_or_the_game_restarts() {
+        let dir = dir_with_game(&[KEY_A, KEY_B]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        script.borrow_mut().stats = json!({"x":{"connected":{KEY_A:now()}}});
+        fs::write(dir.path().join("agent.json"), "{").unwrap();
+        rt.reconcile().unwrap();
+        // The game that replaces it knows only its own sessions.
+        script.borrow_mut().stats = json!({"x":{"connected":{KEY_B:now()}}});
+        write_agent(dir.path(), &[KEY_A, KEY_B]);
+        rt.note_sessions();
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        let played = "Started playing Game: a"; // both devices have this name
+        assert_eq!(recorded(dir.path()), [played, played]);
+
+        let last = |dir: &Path| {
+            let history = History::load(&dir.join(history::FILE)).unwrap();
+            history.last_connected("x", KEY_A, chrono::Utc::now())
+        };
+        assert!(last(dir.path()).is_some());
+    }
+
+    #[test]
+    fn sessions_are_kept_until_they_are_recorded() {
+        let dir = dir_with_game(&[KEY_A, KEY_B]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        for key in [KEY_A, KEY_B] {
+            script.borrow_mut().stats = json!({"x":{"connected":{key:now()}}});
+            rt.note_sessions();
+        }
+        script.borrow_mut().stats = json!({});
+        rt.publish().unwrap();
+        assert_eq!(recorded(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn stopping_saves_a_session_that_only_continues_a_visit() {
+        let dir = dir_with_game(&[KEY_A]);
+        let script = script();
+        let ago = |seconds| chrono::Utc::now() - chrono::TimeDelta::seconds(seconds);
+        let (first, last) = (ago(100), ago(1));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stats = |time| json!({"x":{"connected":{KEY_A:time}}});
+        script.borrow_mut().stats = stats(first);
+        script.borrow_mut().last_stats = Some((stopping.clone(), stats(last)));
+        let stop = stopping.clone();
+        let path = dir.path().join(history::FILE);
+        script.borrow_mut().on_logs = Some(Box::new(move |_| {
+            // Saved a moment ago, so the next time alone would have to wait.
+            stop.store(path.is_file(), Ordering::Relaxed);
+        }));
+        let _bridge = fake(&script);
+        serve(dir.path(), &stopping, false).unwrap();
+        let history = History::load(&dir.path().join(history::FILE)).unwrap();
+        let saved = history.last_connected("x", KEY_A, chrono::Utc::now());
+        assert_eq!(saved, Some(last));
     }
 
     #[test]

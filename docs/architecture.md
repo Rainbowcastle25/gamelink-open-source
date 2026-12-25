@@ -135,7 +135,7 @@ running host is its only writer. After each pass over a valid configuration it
 compares the games, devices, identities and requests with the ones it saw last
 and records the differences. Changes made by the command line, the admin API or
 a text editor, or while the host was stopped, are therefore recorded the same
-way, and an unusable configuration records nothing. The Linux agent compares
+way. While the configuration is unusable, only play is recorded. The Linux agent compares
 with each heartbeat and state change, the desktop once a second. A problem with
 the file never affects a game.
 

@@ -21,6 +21,25 @@ const ICONS: Record<string, { icon: LucideIcon; cls: string }> = {
 
 const POLL_MS = 5000;
 const SHORT = 8;
+/** Places that the short list keeps for each group. */
+const KEPT = 2;
+
+/** Strangers can cause the first group, so it must not hide the others. */
+function group(kind: string): "requests" | "play" | "changes" {
+  if (kind === "requested" || kind === "dismissed") return "requests";
+  return kind === "connected" ? "play" : "changes";
+}
+
+/** The newest entries, with some of every group. `entries` are newest first. */
+function shorten(entries: HostActivity[]): HostActivity[] {
+  const seen = { requests: 0, play: 0, changes: 0 };
+  const kept = new Set(entries.filter((entry) => ++seen[group(entry.kind)] <= KEPT));
+  for (const entry of entries) {
+    if (kept.size >= SHORT) break;
+    kept.add(entry);
+  }
+  return entries.filter((entry) => kept.has(entry));
+}
 
 /** Both hosts' records, newest first. One that cannot be read keeps its last answer. */
 function useHostActivity(backend: Backend): HostActivity[] | undefined {
@@ -57,7 +76,7 @@ export function HostHistory({ backend }: { backend: Backend }) {
   const entries = useHostActivity(backend);
   const [all, setAll] = useState(false);
   if (!entries) return null;
-  const shown = all ? entries : entries.slice(0, SHORT);
+  const shown = all ? entries : shorten(entries);
 
   return (
     <section aria-labelledby="host-history" className="rounded-xl border border-line bg-surface p-5">

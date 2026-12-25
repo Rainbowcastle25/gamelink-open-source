@@ -602,6 +602,19 @@ describe("Managing who can play", () => {
   });
 });
 
+it("never lets join requests hide who was approved or played", async () => {
+  const backend = createMockBackend({ delayMs: 0, seed: false });
+  const entry = (kind: string, message: string, minute: number) => ({ kind, message, time: `2026-12-01T10:${String(minute).padStart(2, "0")}:00Z` });
+  const requests = Array.from({ length: 30 }, (_, i) => entry(i % 2 ? "requested" : "dismissed", "Stranger", 59 - i));
+  vi.spyOn(backend, "hostedActivity").mockResolvedValue([...requests, entry("connected", "Played", 3), entry("revoked", "Removed", 2), entry("approved", "Approved", 1), entry("added", "Added", 0)]);
+  const { user } = renderApp(<PeopleScreen />, { backend });
+  const history = within(await screen.findByRole("region", { name: "Hosting history" }));
+  const shown = () => history.getAllByRole("listitem").map((item) => item.querySelector("p")?.textContent);
+  await waitFor(() => expect(shown()).toEqual([...Array(5).fill("Stranger"), "Played", "Removed", "Approved"]));
+  await user.click(history.getByRole("button", { name: "Show all 34" }));
+  expect(shown()).toHaveLength(34);
+});
+
 it("hosts any other game by its port and protocol", async () => {
   const backend = createMockBackend({ delayMs: 0, seed: false });
   const create = vi.spyOn(backend, "createHostedGame");

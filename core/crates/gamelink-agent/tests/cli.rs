@@ -281,6 +281,9 @@ fn devices_are_renamed_and_activity_is_readable_without_a_running_agent() {
     let listed: Value = serde_json::from_slice(&listed).unwrap();
     assert_eq!(listed["devices"][0]["label"], "Sam's PC");
     assert!(rename(&["--label", ""]).status.success());
+    let cleared = ok(&dir, &["devices", "list", "--json"]).stdout;
+    let cleared: Value = serde_json::from_slice(&cleared).unwrap();
+    assert_eq!(cleared["devices"][0]["label"], "");
 
     let empty = ok(&dir, &["activity"]).stdout;
     assert!(String::from_utf8_lossy(&empty).starts_with("No activity recorded."));

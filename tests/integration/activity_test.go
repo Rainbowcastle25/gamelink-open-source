@@ -95,6 +95,9 @@ func TestAgentRecordsWhoAskedPlayedAndLeft(t *testing.T) {
 	}
 	env.revoke("mc", public)
 	waitFor("requested", "approved", "connected", "renamed", "revoked")
+	// Nobody may ask again before the invitation is replaced.
+	c.Close()
+	tun.Stop()
 	env.cli("invite", "rotate", "--game", "mc", "--allow-local-relay")
 	entries := waitFor("requested", "approved", "connected", "renamed", "revoked", "rotated")
 	for _, e := range entries[:5] {
