@@ -5,15 +5,13 @@ import { Field, inputCls } from "../components/Field";
 import { Header } from "../components/Header";
 import { JoinRequestNotice } from "../components/JoinRequestNotice";
 import { LanWorlds } from "../components/LanWorlds";
-import { formatTime } from "../lib/format";
+import { cn, formatTime } from "../lib/format";
 import { GAME_OPTIONS } from "../lib/games";
 import { useNav } from "../lib/nav";
 import { useStore } from "../lib/store";
-import type { DesktopGameType, HostedGame, LanWorld } from "../lib/types";
+import type { GameId, HostedGame, LanWorld, Proto } from "../lib/types";
 import { hostingError, useHostedGames } from "../lib/useHostedGames";
 import { useNow } from "../lib/useNow";
-
-const supported = GAME_OPTIONS.filter((game) => game.id !== "custom");
 
 /** How long a friend's failed attempt stays on the game's row. */
 const RECENT_MS = 10 * 60_000;
@@ -22,7 +20,8 @@ export function LocalHostScreen() {
   const { backend } = useStore();
   const { go } = useNav();
   const hosted = useHostedGames(backend);
-  const [game, setGame] = useState<DesktopGameType>("minecraft-java");
+  const [game, setGame] = useState<GameId>("minecraft-java");
+  const [proto, setProto] = useState<Proto>("tcp");
   const [port, setPort] = useState("25565");
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -30,6 +29,7 @@ export function LocalHostScreen() {
   const [notice, setNotice] = useState("");
   const [warning, setWarning] = useState("");
   const now = useNow();
+  const custom = game === "custom";
   const [createdId, setCreatedId] = useState("");
   const [removing, setRemoving] = useState<HostedGame>();
 
@@ -53,7 +53,7 @@ export function LocalHostScreen() {
     return act(async () => {
       const result = world
         ? await backend.shareLanWorld(world)
-        : await backend.createHostedGame({ name: name.trim(), game, port: Number(port) });
+        : await backend.createHostedGame({ name: name.trim(), game, port: Number(port), ...(custom && { proto }) });
       setCreatedId(result.id);
       setWarning(result.warning ?? "");
       setNotice(`Sharing configured for ${world?.name ?? name.trim()}. Approve devices in People.`);
@@ -77,7 +77,7 @@ export function LocalHostScreen() {
         <section className="rounded-xl border border-line bg-surface p-5" aria-labelledby="manual-host">
           <h2 id="manual-host" className="font-semibold">Host a server on this PC</h2>
           <p className="mt-1 text-sm text-muted">Start the game server first and enter its local port.</p>
-          <form className="mt-4 grid gap-4 md:grid-cols-[1fr_1fr_120px_auto] md:items-end" onSubmit={(e) => {
+          <form className={cn("mt-4 grid gap-4 md:items-end", custom ? "md:grid-cols-[1fr_1fr_100px_120px_auto]" : "md:grid-cols-[1fr_1fr_120px_auto]")} onSubmit={(e) => {
             e.preventDefault();
             if (!busy) void create();
           }}>
@@ -87,20 +87,31 @@ export function LocalHostScreen() {
             <Field label="Game">
               {({ id }) => (
                 <select id={id} className={inputCls} value={game} onChange={(e) => {
-                  const selected = supported.find((entry) => entry.id === e.target.value);
-                  if (!selected || selected.id === "custom") return;
+                  const selected = GAME_OPTIONS.find((entry) => entry.id === e.target.value);
+                  if (!selected) return;
                   setGame(selected.id);
-                  setPort(String(selected.defaultPort));
+                  setPort(selected.defaultPort ? String(selected.defaultPort) : "");
                 }}>
-                  {supported.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
+                  {GAME_OPTIONS.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
                 </select>
               )}
             </Field>
+            {custom && (
+              <Field label="Protocol">
+                {({ id }) => (
+                  <select id={id} className={inputCls} value={proto} onChange={(e) => setProto(e.target.value === "udp" ? "udp" : "tcp")}>
+                    <option value="tcp">TCP</option>
+                    <option value="udp">UDP</option>
+                  </select>
+                )}
+              </Field>
+            )}
             <Field label="Local port">
               {({ id }) => <input id={id} className={inputCls} type="number" min={1} max={65535} value={port} onChange={(e) => setPort(e.target.value)} required />}
             </Field>
             <Button type="submit" variant="primary" disabled={busy || !name.trim()}>Host server</Button>
           </form>
+          {custom && <p className="mt-3 text-xs leading-relaxed text-muted">Use the port and protocol from your game server’s settings. GameLink shares this one port, so a game that needs several ports, or that finds servers only on the local network, will not work.</p>}
         </section>
 
         {((!removing && error) || hosted.error) && <p role="alert" className="text-sm text-danger">{(!removing && error) || hosted.error}</p>}

@@ -3,6 +3,8 @@
 // see load() in backend.ts. The data below is fictional.
 import { Kind } from "./types";
 import { Protocol, Type } from "../lib/types";
+import { shortKey } from "./format";
+import { GAME_OPTIONS } from "./games";
 import type { Backend } from "./backend";
 import type {
   ActivityEvent,
@@ -15,6 +17,7 @@ import type {
   HostConnection,
   HostSnapshot,
   HostedGame,
+  HostActivity,
   HostedGameForm,
   SettingsView,
   UpdateTopic,
@@ -200,12 +203,31 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
   let saved: ServerView[] = seed ? seedServers() : [];
   const world = { name: "Demo: LAN Cabin", port: 51734 };
   let hosted: HostedGame[] = seed ? [{
-    id: "demo-hosted-factory", serverFingerprint: "f".repeat(64), game: Type.Factorio, name: "Demo: Factory", port: 34197,
+    id: "demo-hosted-factory", serverFingerprint: "f".repeat(64), expiresAt: null, game: Type.Factorio, proto: Protocol.UDP, name: "Demo: Factory", port: 34197,
     enabled: true, lan: false, paused: false, state: "serving", detail: "", dialFailed: null,
     approved: [{ publicKey: "nodekey:" + "a".repeat(64), label: "Demo: Alex", lastConnected: iso(80000) }],
     pending: [{ id: 1, publicKey: "nodekey:" + "b".repeat(64), lastSeen: iso(10000) }],
   }] : [];
   let nextHosted = 1;
+  let history: HostActivity[] = seed ? [
+    { time: iso(10000), kind: "requested", message: "New request to join Demo: Factory from device bbbbbbbbbbbb…" },
+    { time: iso(80000), kind: "connected", message: "Started playing Demo: Factory: Demo: Alex" },
+    { time: iso(90000), kind: "approved", message: "Approved Demo: Alex for Demo: Factory" },
+  ] : [];
+
+  function record(kind: string, message: string) {
+    history = [{ time: iso(), kind, message }, ...history];
+  }
+
+  function deviceName(device: { publicKey: string; label: string }) {
+    return device.label || `device ${shortKey(device.publicKey)}`;
+  }
+
+  function linkedGame(id: string, serverFingerprint: string) {
+    const game = hostSnapshot.games.find((g) => g.id === id && g.serverFingerprint === serverFingerprint);
+    if (!game) throw new Error("the selected game identity has changed");
+    return game;
+  }
 
   function hostedGame(id: string): HostedGame {
     const game = hosted.find((game) => game.id === id);
@@ -229,7 +251,10 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     if (!/^nodekey:[0-9a-f]{64}$/i.test(publicKey)) throw new Error("Enter a valid device public key");
     const device = game.approved.find((device) => device.publicKey === publicKey);
     if (device) device.label = label || device.label;
-    else game.approved.push({ publicKey, label, lastConnected: null });
+    else {
+      game.approved.push({ publicKey, label, lastConnected: null });
+      record("approved", `Approved ${deviceName({ publicKey, label })} for ${game.name}`);
+    }
     game.pending = game.pending.filter((request) => request.publicKey !== publicKey);
     updateHosting(game);
     emit("servers");
@@ -237,11 +262,12 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
 
   function createHosted(form: HostedGameForm, lan: boolean) {
     const game: HostedGame = {
-      ...form, id: `demo-hosted-${nextHosted}`, serverFingerprint: (nextHosted++).toString(16).padStart(64, "0"), enabled: true, lan,
+      ...form, proto: form.proto ?? GAME_OPTIONS.find((game) => game.id === form.game)?.proto ?? "tcp", expiresAt: null, id: `demo-hosted-${nextHosted}`, serverFingerprint: (nextHosted++).toString(16).padStart(64, "0"), enabled: true, lan,
       state: "inactive", detail: "", approved: [], pending: [], paused: false, dialFailed: null,
     };
     updateHosting(game);
     hosted.push(game);
+    record("added", `Started hosting ${game.name}`);
     const silent = !lan && form.game === Type.MinecraftJava && form.port !== GAME_INFO[form.game].port;
     return silent ? { id: game.id, warning: `Nothing is answering on port ${form.port} yet. Start the game server, or check that this is its port.` } : { id: game.id };
   }
@@ -786,8 +812,10 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       hostSnapshot = {
         refreshedAt: iso(),
         games: [
-          { id: "mock-host-minecraft", name: "Friends Minecraft", type: "minecraft-java", proto: Protocol.TCP, port: 25565, disabled: false, approvedDevices: 2, state: "running", detail: "Panel reported running", serverFingerprint: "c".repeat(64), canCopyInvitation: true, pending: [] },
-          { id: "mock-host-factorio", name: "Weekend Factorio", type: "factorio", proto: Protocol.UDP, port: 34197, disabled: false, approvedDevices: 1, state: "unknown", detail: "Status not available", serverFingerprint: "d".repeat(64), canCopyInvitation: true, pending: [] },
+          { id: "mock-host-minecraft", name: "Friends Minecraft", type: "minecraft-java", proto: Protocol.TCP, port: 25565, disabled: false, approvedDevices: 2, state: "running", detail: "Panel reported running", serverFingerprint: "c".repeat(64), canCopyInvitation: true, pending: [], expiresAt: null,
+            devices: [{ publicKey: "nodekey:" + "1".repeat(64), label: "Demo: Sam", lastConnected: iso(3_600_000) }, { publicKey: "nodekey:" + "2".repeat(64), label: "", lastConnected: null }] },
+          { id: "mock-host-factorio", name: "Weekend Factorio", type: "factorio", proto: Protocol.UDP, port: 34197, disabled: false, approvedDevices: 1, state: "unknown", detail: "Status not available", serverFingerprint: "d".repeat(64), canCopyInvitation: true, pending: [], expiresAt: null,
+            devices: [{ publicKey: "nodekey:" + "3".repeat(64), label: "Demo: Kim", lastConnected: null }] },
         ],
       };
       return clone(hostSnapshot);
@@ -825,6 +853,30 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
         throw new Error("That join request is no longer pending");
       }
       game.pending = game.pending.filter((p) => p.id !== request.id);
+    },
+    async revokeLinkedDevice(id, serverFingerprint, publicKey) {
+      await wait();
+      const game = linkedGame(id, serverFingerprint);
+      const left = game.devices?.filter((device) => device.publicKey !== publicKey);
+      if (!left || left.length === game.devices?.length) throw new Error("that device is not approved for this game");
+      game.devices = left;
+      game.approvedDevices = left.length;
+    },
+    async renameLinkedDevice(id, serverFingerprint, publicKey, label) {
+      await wait();
+      const device = linkedGame(id, serverFingerprint).devices?.find((entry) => entry.publicKey === publicKey);
+      if (!device) throw new Error("that device is not approved for this game");
+      device.label = label;
+    },
+    async replaceLinkedInvitation(id, serverFingerprint, expiresInHours) {
+      await wait();
+      const game = linkedGame(id, serverFingerprint);
+      game.serverFingerprint = fingerprint(`${id}-${iso()}`);
+      game.expiresAt = expiresInHours === null ? null : iso(-expiresInHours * 3_600_000);
+    },
+    async linkedActivity() {
+      await wait();
+      return null;
     },
 
     async hostedGames() {
@@ -870,8 +922,32 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     async revokeHostedDevice(id, publicKey) {
       await wait();
       const game = hostedGame(id);
-      game.approved = game.approved.filter((device) => device.publicKey !== publicKey);
+      const device = game.approved.find((entry) => entry.publicKey === publicKey);
+      if (!device) throw new Error("device is not approved");
+      game.approved = game.approved.filter((entry) => entry !== device);
+      record("revoked", `Removed ${deviceName(device)} from ${game.name}`);
       updateHosting(game);
+    },
+    async renameHostedDevice(id, publicKey, label) {
+      await wait();
+      const game = hostedGame(id);
+      const device = game.approved.find((entry) => entry.publicKey === publicKey);
+      if (!device) throw new Error("device is not approved");
+      const previous = deviceName(device);
+      device.label = label;
+      record("renamed", `Renamed ${previous} to ${deviceName(device)} on ${game.name}`);
+    },
+    async replaceHostedInvitation(id, expiresInHours) {
+      await wait();
+      const game = hostedGame(id);
+      game.serverFingerprint = fingerprint(`${id}-${iso()}`);
+      game.expiresAt = expiresInHours === null ? null : iso(-expiresInHours * 3_600_000);
+      game.pending = [];
+      record("rotated", `Replaced the invitation for ${game.name}`);
+    },
+    async hostedActivity() {
+      await wait();
+      return clone(history);
     },
     async setHostingEnabled(id, enabled) {
       await wait();

@@ -2,24 +2,23 @@ import { useState } from "react";
 import { Button } from "../components/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { CopyButton } from "../components/CopyButton";
+import { DeviceList } from "../components/DeviceList";
 import { ErrorState } from "../components/ErrorState";
 import { Field, inputCls } from "../components/Field";
 import { Header } from "../components/Header";
+import { HostHistory } from "../components/HostHistory";
+import { InvitationExpiry } from "../components/InvitationExpiry";
 import { Modal } from "../components/Modal";
+import { RenameDeviceModal } from "../components/RenameDeviceModal";
+import { ReplaceInvitationModal } from "../components/ReplaceInvitationModal";
 import { RequestInstructions } from "../components/RequestInstructions";
 import { Skeleton } from "../components/Skeleton";
+import { Timestamp } from "../components/Timestamp";
+import { shortKey } from "../lib/format";
 import { useNav } from "../lib/nav";
 import { useAppState, useStore } from "../lib/store";
-import type { HostedDevice, HostedGame, PendingDevice } from "../lib/types";
+import type { HostedDevice, PendingDevice } from "../lib/types";
 import { hostingError, LEGACY_AGENT_UPDATE, useHostedGames, useLinkedGames } from "../lib/useHostedGames";
-
-function shortKey(publicKey: string) {
-  return publicKey.replace(/^nodekey:/, "").slice(0, 12) + "…";
-}
-
-function Timestamp({ value }: { value: string }) {
-  return <time dateTime={value}>{new Date(value).toLocaleString()}</time>;
-}
 
 function PendingRequests({ pending, busy, onReview, onDismiss }: {
   pending: PendingDevice[];
@@ -46,7 +45,12 @@ function PendingRequests({ pending, busy, onReview, onDismiss }: {
   );
 }
 
-type GameForApproval = Pick<HostedGame, "id" | "name">;
+interface Game {
+  id: string;
+  name: string;
+  /** Set for a game on the linked node: proves which of its games is meant. */
+  serverFingerprint?: string;
+}
 
 export function PeopleScreen() {
   const { ready, identity } = useAppState();
@@ -55,16 +59,21 @@ export function PeopleScreen() {
   const hosted = useHostedGames(backend);
   const linked = useLinkedGames(backend, 5000);
   const linkedGames = (linked.games ?? []).filter((game) => game.serverFingerprint || game.legacyAgent);
-  const [approval, setApproval] = useState<{ game: GameForApproval; request?: PendingDevice; serverFingerprint?: string }>();
-  const legacyApproval = Boolean(approval?.serverFingerprint) && linkedGames.some((game) => game.id === approval?.game.id && game.legacyAgent);
+  const [approval, setApproval] = useState<{ game: Game; request?: PendingDevice }>();
+  const legacyApproval = Boolean(approval?.game.serverFingerprint) && linkedGames.some((game) => game.id === approval?.game.id && game.legacyAgent);
   const [publicKey, setPublicKey] = useState("");
   const [label, setLabel] = useState("");
-  const [revoking, setRevoking] = useState<{ game: HostedGame; device: HostedDevice }>();
+  const [revoking, setRevoking] = useState<{ game: Game; device: HostedDevice }>();
+  const [renaming, setRenaming] = useState<{ game: Game; device: HostedDevice }>();
+  const [replacing, setReplacing] = useState<Game>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // A dialog covers the page, so it shows its own error.
+  const dialog = approval || renaming || replacing;
 
-  async function act(action: () => Promise<void>, message: string, refresh = hosted.refresh) {
+  async function act(action: () => Promise<void>, message: string, game?: Game) {
+    const { refresh } = game?.serverFingerprint ? linked : hosted;
     setBusy(true);
     setNotice("");
     setError("");
@@ -79,27 +88,57 @@ export function PeopleScreen() {
     }
   }
 
-  function askApproval(game: GameForApproval, request?: PendingDevice, serverFingerprint?: string) {
-    setPublicKey(request?.publicKey ?? "");
-    setLabel("");
+  function open(show: () => void) {
     setError("");
     setNotice("");
-    setApproval({ game, request, serverFingerprint });
+    show();
+  }
+
+  function askApproval(game: Game, request?: PendingDevice) {
+    open(() => {
+      setPublicKey(request?.publicKey ?? "");
+      setLabel("");
+      setApproval({ game, request });
+    });
   }
 
   function approve() {
     if (busy || !approval || legacyApproval || !publicKey.trim()) return;
-    const { game, request, serverFingerprint } = approval;
+    const { game, request } = approval;
     void act(async () => {
-      if (request && serverFingerprint) {
-        await backend.approveLinkedRequest(game.id, serverFingerprint, request, label.trim());
+      if (request && game.serverFingerprint) {
+        await backend.approveLinkedRequest(game.id, game.serverFingerprint, request, label.trim());
       } else if (request) {
         await backend.approveHostedRequest(game.id, request.id, label.trim());
       } else {
         await backend.approveHostedDevice(game.id, publicKey.trim(), label.trim());
       }
       setApproval(undefined);
-    }, request ? `Device approved for ${game.name}. Your friend can join now. If GameLink does not connect them by itself, ask them to press Join again.` : `Device approved for ${game.name}.`, serverFingerprint ? linked.refresh : hosted.refresh);
+    }, request ? `Device approved for ${game.name}. Your friend can join now. If GameLink does not connect them by itself, ask them to press Join again.` : `Device approved for ${game.name}.`, game);
+  }
+
+  function revoke({ game, device }: { game: Game; device: HostedDevice }) {
+    const { serverFingerprint } = game;
+    return serverFingerprint
+      // The node answers as soon as the change is saved and then applies it.
+      ? act(() => backend.revokeLinkedDevice(game.id, serverFingerprint, device.publicKey), `Device revoked from ${game.name}. Its sessions end within a few seconds.`, game)
+      : act(() => backend.revokeHostedDevice(game.id, device.publicKey), `Device revoked from ${game.name}.`);
+  }
+
+  function rename({ game, device }: { game: Game; device: HostedDevice }, name: string) {
+    void act(async () => {
+      if (game.serverFingerprint) await backend.renameLinkedDevice(game.id, game.serverFingerprint, device.publicKey, name);
+      else await backend.renameHostedDevice(game.id, device.publicKey, name);
+      setRenaming(undefined);
+    }, name ? `Device renamed to ${name}.` : "Device name removed.", game);
+  }
+
+  function replaceInvitation(game: Game, expiresInHours: number | null) {
+    void act(async () => {
+      if (game.serverFingerprint) await backend.replaceLinkedInvitation(game.id, game.serverFingerprint, expiresInHours);
+      else await backend.replaceHostedInvitation(game.id, expiresInHours);
+      setReplacing(undefined);
+    }, `Invitation replaced for ${game.name}. Copy the new one and send it to your friends.`, game);
   }
 
   return (
@@ -111,7 +150,7 @@ export function PeopleScreen() {
             <h2 id="game-access" className="font-semibold">Access to your hosted games</h2>
             <Button variant="ghost" size="sm" onClick={() => go("host")}>Go to Host</Button>
           </div>
-          {(!approval && error) || hosted.error ? <p role="alert" className="mt-3 text-sm text-danger">{(!approval && error) || hosted.error}</p> : null}
+          {(!dialog && error) || hosted.error ? <p role="alert" className="mt-3 text-sm text-danger">{(!dialog && error) || hosted.error}</p> : null}
           {notice && <p role="status" className="mt-3 text-sm text-accent">{notice}</p>}
           {hosted.games && (hosted.games.length === 0 ? <p className="mt-3 text-sm text-muted">No games hosted on this PC.</p> : (
             <div className="mt-2 divide-y divide-line">
@@ -121,28 +160,20 @@ export function PeopleScreen() {
                     <h3 id={`access-${game.id}`} className="min-w-0 font-medium [overflow-wrap:anywhere]">{game.name}</h3>
                     {game.paused && <span className="rounded bg-warn/15 px-1.5 py-0.5 text-xs text-warn">Sharing paused</span>}
                     <div className="flex flex-wrap gap-2">
+                      <Button size="sm" variant="ghost" disabled={busy} onClick={() => open(() => setReplacing({ id: game.id, name: game.name }))}>Replace invitation</Button>
                       <Button size="sm" disabled={busy} onClick={() => void act(() => backend.copyHostedInvitation(game.id), "Invitation copied. Share it privately.")}>Copy invitation</Button>
-                      <Button size="sm" variant="primary" disabled={busy} onClick={() => askApproval(game)}>Approve device</Button>
+                      <Button size="sm" variant="primary" disabled={busy} onClick={() => askApproval({ id: game.id, name: game.name })}>Approve device</Button>
                     </div>
                   </div>
+                  <InvitationExpiry expiresAt={game.expiresAt} />
                   <PendingRequests pending={game.pending} busy={busy}
-                    onReview={(request) => askApproval(game, request)}
+                    onReview={(request) => askApproval({ id: game.id, name: game.name }, request)}
                     onDismiss={(request) => void act(() => backend.dismissHostedRequest(game.id, request.id), "Join request dismissed.")}
                   />
-                  <h4 className="mt-3 text-xs font-semibold text-muted">Approved devices</h4>
-                  {game.approved.length === 0 ? <p className="mt-2 text-sm text-muted">No approved devices.</p> : (
-                    <ul className="mt-1 divide-y divide-line">
-                      {game.approved.map((device) => (
-                        <li key={device.publicKey} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                          <div className="min-w-0">
-                            <p className="text-sm [overflow-wrap:anywhere]">{device.label || "Unnamed device"} · <code>{shortKey(device.publicKey)}</code></p>
-                            <p className="text-xs text-muted">Last connected {device.lastConnected ? <Timestamp value={device.lastConnected} /> : "· No connection recorded"}</p>
-                          </div>
-                          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setRevoking({ game, device })}>Revoke</Button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                  <DeviceList devices={game.approved} busy={busy}
+                    onRename={(device) => open(() => setRenaming({ game: { id: game.id, name: game.name }, device }))}
+                    onRevoke={(device) => setRevoking({ game: { id: game.id, name: game.name }, device })}
+                  />
                 </article>
               ))}
             </div>
@@ -156,20 +187,45 @@ export function PeopleScreen() {
             {linked.refreshing && <p role="status" className="mt-3 text-sm text-muted">Refreshing…</p>}
             {linked.error && <p role="alert" className="mt-3 text-sm text-danger">Could not read linked game access. {linked.error}</p>}
             <div className="mt-2 divide-y divide-line">
-              {linkedGames.map((game) => (
-                <article key={game.id} aria-labelledby={`linked-access-${game.id}`} className="py-4">
-                  <h3 id={`linked-access-${game.id}`} className="font-medium [overflow-wrap:anywhere]">{game.name}</h3>
-                  <p className="mt-1 text-xs text-muted">{game.approvedDevices} approved {game.approvedDevices === 1 ? "device" : "devices"}</p>
-                  {game.legacyAgent && <p className="mt-1 text-sm text-muted">{LEGACY_AGENT_UPDATE}</p>}
-                  <PendingRequests pending={game.pending ?? []} busy={busy || Boolean(game.legacyAgent)}
-                    onReview={(request) => askApproval(game, request, game.serverFingerprint ?? undefined)}
-                    onDismiss={(request) => void act(() => backend.dismissLinkedRequest(game.id, game.serverFingerprint ?? "", request), "Join request dismissed.", linked.refresh)}
-                  />
-                </article>
-              ))}
+              {linkedGames.map((game) => {
+                const target = { id: game.id, name: game.name, serverFingerprint: game.serverFingerprint ?? undefined };
+                const manageable = !game.legacyAgent && Boolean(game.serverFingerprint) && Boolean(game.devices);
+                return (
+                  <article key={game.id} aria-labelledby={`linked-access-${game.id}`} className="py-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h3 id={`linked-access-${game.id}`} className="min-w-0 font-medium [overflow-wrap:anywhere]">{game.name}</h3>
+                      {manageable && !game.disabled && (
+                        <div className="flex flex-wrap gap-2">
+                          <Button size="sm" variant="ghost" disabled={busy} onClick={() => open(() => setReplacing(target))}>Replace invitation</Button>
+                          {game.canCopyInvitation && <Button size="sm" disabled={busy} onClick={() => void act(() => backend.copyLinkedInvitation(game.id, target.serverFingerprint ?? ""), "Invitation copied. Share it privately.", target)}>Copy invitation</Button>}
+                        </div>
+                      )}
+                    </div>
+                    <InvitationExpiry expiresAt={game.expiresAt} />
+                    {game.legacyAgent && <p className="mt-1 text-sm text-muted">{LEGACY_AGENT_UPDATE}</p>}
+                    <PendingRequests pending={game.pending ?? []} busy={busy || Boolean(game.legacyAgent)}
+                      onReview={(request) => askApproval(target, request)}
+                      onDismiss={(request) => void act(() => backend.dismissLinkedRequest(game.id, target.serverFingerprint ?? "", request), "Join request dismissed.", target)}
+                    />
+                    {manageable && game.devices ? (
+                      <DeviceList devices={game.devices} busy={busy}
+                        onRename={(device) => open(() => setRenaming({ game: target, device }))}
+                        onRevoke={(device) => setRevoking({ game: target, device })}
+                      />
+                    ) : (
+                      <p className="mt-1 text-xs text-muted">
+                        {game.approvedDevices} approved {game.approvedDevices === 1 ? "device" : "devices"}
+                        {!game.legacyAgent && game.approvedDevices > 0 && ". To rename or remove devices here, update the GameLink agent on this node."}
+                      </p>
+                    )}
+                  </article>
+                );
+              })}
             </div>
           </section>
         )}
+
+        <HostHistory backend={backend} />
 
         <section aria-labelledby="your-device" className="rounded-xl border border-line bg-surface p-5">
           <h2 id="your-device" className="font-semibold">Your public key</h2>
@@ -212,8 +268,16 @@ export function PeopleScreen() {
         <ConfirmDialog title="Revoke device access" message={`Revoke ${revoking.device.label || shortKey(revoking.device.publicKey)} from ${revoking.game.name}? Current sessions will close.`} confirmLabel="Revoke device"
           onClose={() => setRevoking(undefined)} onConfirm={() => {
             setRevoking(undefined);
-            return act(() => backend.revokeHostedDevice(revoking.game.id, revoking.device.publicKey), `Device revoked from ${revoking.game.name}.`);
+            return revoke(revoking);
           }} />
+      )}
+      {renaming && (
+        <RenameDeviceModal device={renaming.device} game={renaming.game.name} busy={busy} error={error}
+          onRename={(name) => rename(renaming, name)} onClose={() => setRenaming(undefined)} />
+      )}
+      {replacing && (
+        <ReplaceInvitationModal game={replacing.name} busy={busy} error={error}
+          onReplace={(hours) => replaceInvitation(replacing, hours)} onClose={() => setReplacing(undefined)} />
       )}
     </>
   );

@@ -8,6 +8,7 @@ import type {
   PanelConnection,
   PanelInventorySnapshot,
   HostedGame,
+  HostActivity,
   HostedGameForm,
   LanWorld,
   IdentityView,
@@ -80,6 +81,12 @@ export interface Backend {
   copyLinkedInvitation(id: string, serverFingerprint: string): Promise<void>;
   approveLinkedRequest(id: string, serverFingerprint: string, request: PendingDevice, label: string): Promise<void>;
   dismissLinkedRequest(id: string, serverFingerprint: string, request: PendingDevice): Promise<void>;
+  revokeLinkedDevice(id: string, serverFingerprint: string, publicKey: string): Promise<void>;
+  renameLinkedDevice(id: string, serverFingerprint: string, publicKey: string, label: string): Promise<void>;
+  /** Null hours: works until it is replaced again. */
+  replaceLinkedInvitation(id: string, serverFingerprint: string, expiresInHours: number | null): Promise<void>;
+  /** Null if the linked node has no record to show. */
+  linkedActivity(): Promise<HostActivity[] | null>;
 
   hostedGames(): Promise<HostedGame[]>;
   createHostedGame(form: HostedGameForm): Promise<CreatedGame>;
@@ -90,6 +97,10 @@ export interface Backend {
   dismissHostedRequest(id: string, requestId: number): Promise<void>;
   approveHostedDevice(id: string, publicKey: string, label: string): Promise<void>;
   revokeHostedDevice(id: string, publicKey: string): Promise<void>;
+  renameHostedDevice(id: string, publicKey: string, label: string): Promise<void>;
+  /** Null hours: works until it is replaced again. */
+  replaceHostedInvitation(id: string, expiresInHours: number | null): Promise<void>;
+  hostedActivity(): Promise<HostActivity[]>;
   setHostingEnabled(id: string, enabled: boolean): Promise<void>;
   removeHostedGame(id: string): Promise<void>;
   copyHostedInvitation(id: string): Promise<void>;
@@ -175,6 +186,10 @@ export const backend: Backend = {
   copyLinkedInvitation: lazy((b) => b.copyLinkedInvitation.bind(b)),
   approveLinkedRequest: lazy((b) => b.approveLinkedRequest.bind(b)),
   dismissLinkedRequest: lazy((b) => b.dismissLinkedRequest.bind(b)),
+  revokeLinkedDevice: lazy((b) => b.revokeLinkedDevice.bind(b)),
+  renameLinkedDevice: lazy((b) => b.renameLinkedDevice.bind(b)),
+  replaceLinkedInvitation: lazy((b) => b.replaceLinkedInvitation.bind(b)),
+  linkedActivity: lazy((b) => b.linkedActivity.bind(b)),
   hostedGames: lazy((b) => b.hostedGames.bind(b)),
   createHostedGame: lazy((b) => b.createHostedGame.bind(b)),
   shareLanWorld: lazy((b) => b.shareLanWorld.bind(b)),
@@ -184,6 +199,9 @@ export const backend: Backend = {
   dismissHostedRequest: lazy((b) => b.dismissHostedRequest.bind(b)),
   approveHostedDevice: lazy((b) => b.approveHostedDevice.bind(b)),
   revokeHostedDevice: lazy((b) => b.revokeHostedDevice.bind(b)),
+  renameHostedDevice: lazy((b) => b.renameHostedDevice.bind(b)),
+  replaceHostedInvitation: lazy((b) => b.replaceHostedInvitation.bind(b)),
+  hostedActivity: lazy((b) => b.hostedActivity.bind(b)),
   setHostingEnabled: lazy((b) => b.setHostingEnabled.bind(b)),
   removeHostedGame: lazy((b) => b.removeHostedGame.bind(b)),
   copyHostedInvitation: lazy((b) => b.copyHostedInvitation.bind(b)),

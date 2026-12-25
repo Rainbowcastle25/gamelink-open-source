@@ -440,6 +440,7 @@ fn is_passive(method: &str) -> bool {
             | "diagnostics"
             | "previewInvite"
             | "hostedGames"
+            | "hostedActivity"
             | "scanLanWorlds"
             | "stopLanScan"
     )
@@ -1240,6 +1241,7 @@ impl App {
         }
         match method {
             "hostedGames"
+            | "hostedActivity"
             | "createHostedGame"
             | "shareLanWorld"
             | "scanLanWorlds"
@@ -1248,6 +1250,8 @@ impl App {
             | "dismissHostedRequest"
             | "approveHostedDevice"
             | "revokeHostedDevice"
+            | "renameHostedDevice"
+            | "replaceHostedInvitation"
             | "setHostingEnabled"
             | "removeHostedGame"
             | "hostedInvitation" => return self.hosting.command(r, region),
@@ -3288,6 +3292,7 @@ mod tests {
             "overview",
             "activity",
             "hostedGames",
+            "hostedActivity",
             "settings",
         ] {
             e.command(json!({"method":method})).unwrap();
@@ -3542,6 +3547,7 @@ mod tests {
             ("overview", json!({"method":"overview"})),
             ("settings", json!({"method":"settings"})),
             ("hostedGames", json!({"method":"hostedGames"})),
+            ("hostedActivity", json!({"method":"hostedActivity"})),
             (
                 "previewInvite",
                 json!({"method":"previewInvite","text":rotated}),

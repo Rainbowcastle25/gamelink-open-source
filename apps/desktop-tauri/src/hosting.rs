@@ -1,7 +1,9 @@
 //! Desktop adapter for the shared host config and supervisor.
 use crate::bridge;
 use gamelink_core::{
-    config, pure,
+    config,
+    history::{self, Entry, History, Sessions},
+    pure,
     requests::{Scope, Store},
     storage,
     supervisor::{self, Effect, Event, State},
@@ -51,7 +53,10 @@ fn is_lan(game: &Value) -> bool {
 }
 
 fn desktop_game_type(game: &str) -> Result<()> {
-    if matches!(game, "minecraft-java" | "minecraft-bedrock" | "factorio") {
+    if matches!(
+        game,
+        "minecraft-java" | "minecraft-bedrock" | "factorio" | "custom"
+    ) {
         Ok(())
     } else {
         Err("Choose a supported game".into())
@@ -131,6 +136,7 @@ pub struct Hosting {
     running_identities: BTreeMap<String, String>,
     /// When a friend last arrived at a game that did not answer.
     dial_failures: BTreeMap<String, String>,
+    history: Option<History>,
     issue: Option<String>,
 }
 
@@ -166,6 +172,7 @@ impl Hosting {
             scopes: Scopes::new(),
             running_identities: BTreeMap::new(),
             dial_failures: BTreeMap::new(),
+            history: None,
             issue: None,
         }
     }
@@ -513,7 +520,45 @@ impl Hosting {
         self.games = seen.games;
         self.lan_live = seen.lan_live;
         self.save_connections();
+        if !seen.stale {
+            self.record_history();
+        }
         sampled
+    }
+
+    /// Only informs the host, so a problem with the file is tried again on the
+    /// next pass and never affects a game.
+    fn record_history(&mut self) {
+        let path = self.dir.join(history::FILE);
+        if self.history.is_none() {
+            self.history = History::load(&path).ok();
+        }
+        let Some(history) = &mut self.history else {
+            return;
+        };
+        let sessions: Sessions = self
+            .connections
+            .iter()
+            .map(|(id, peers)| {
+                let times = peers
+                    .iter()
+                    .filter_map(|(key, time)| Some((key.clone(), time.parse().ok()?)));
+                (id.clone(), times.collect())
+            })
+            .collect();
+        history.observe(
+            rows(&self.games),
+            &self.scopes,
+            &self.requests,
+            &sessions,
+            chrono::Utc::now(),
+        );
+        let _ = history.save(&path);
+    }
+
+    fn activity(&self) -> Value {
+        let entries = self.history.iter().flat_map(|h| h.newest(100, |_| true));
+        entries.map(activity_view).collect()
     }
 
     fn apply_grants(&mut self, effects: Vec<Effect>, games: &Value) -> Result<Vec<Effect>> {
@@ -597,6 +642,9 @@ impl Hosting {
         self.running_identities.clear();
         self.connections_saved = None;
         self.save_connections();
+        if self.issue.is_none() && self.history.is_some() {
+            self.record_history();
+        }
         stopped.map(|_| ())
     }
 
@@ -790,6 +838,16 @@ impl Hosting {
                 Ok(Value::Null)
             }
             "approveHostedRequest" | "dismissHostedRequest" => self.resolve_request(id, request),
+            "renameHostedDevice" => {
+                self.game(id)?;
+                self.mutate(
+                    "rename",
+                    json!({"id":id,"publicKey":request["publicKey"],"label":request["label"]}),
+                )?;
+                Ok(Value::Null)
+            }
+            "replaceHostedInvitation" => self.replace_invitation(id, &request["expiresInHours"]),
+            "hostedActivity" => Ok(self.activity()),
             "setHostingEnabled" => {
                 let game = self.game(id)?;
                 let enabled = request["enabled"]
@@ -944,10 +1002,15 @@ impl Hosting {
             )?;
         }
         let id = config::dispatch("config.new_id", Value::Null)?;
+        // Other games have no standard port, so friends get the server's own.
+        let custom = game_type == "custom";
+        let tunnel_port = if custom { port } else { 0 };
+        let protocol = if custom { text(request, "proto") } else { "" };
         let mut game = config::dispatch(
             "config.game_prepare",
             json!({
-                "value":{"id":id,"name":name,"type":game_type,"tunnelPort":0,"dest":dest},"region":region
+                "value":{"id":id,"name":name,"type":game_type,"protocol":protocol,
+                    "tunnelPort":tunnel_port,"dest":dest},"region":region
             }),
         )?;
         let mut keys = bridge::call(json!({"method":"host_generate"}))?;
@@ -970,6 +1033,27 @@ impl Hosting {
             result["checkPort"] = json!(port);
         }
         Ok(result)
+    }
+
+    /// Gives the game a new identity. Whoever holds the old invitation can no
+    /// longer reach it, and approved friends need the new one.
+    fn replace_invitation(&mut self, id: &str, hours: &Value) -> Result<Value> {
+        let game = self.game(id)?.clone();
+        let expires_at = pure::invite_expiry(hours)?;
+        let keys = self
+            .keys(id)
+            .map_err(|_| "Could not unlock this game's keys")?;
+        let fresh = bridge::call(json!({"method":"host_generate"}))?;
+        let mut new = keys.clone();
+        new["privateKey"] = fresh["privateKey"].clone();
+        new["presharedKey"] = fresh["presharedKey"].clone();
+        new["created"] = json!(chrono::Utc::now().to_rfc3339());
+        new["expiresAt"] = expires_at;
+        self.mutate(
+            "invite",
+            json!({"id":id,"expectedGame":game,"expectedKeys":keys,"keys":new,"sealed":true}),
+        )?;
+        Ok(Value::Null)
     }
 
     fn invitation(&mut self, game: &Value) -> Result<Value> {
@@ -999,9 +1083,15 @@ impl Hosting {
             .iter()
             .map(|game| text(game, "id").to_owned())
             .collect();
-        let fingerprints: Vec<_> = ids.iter().map(|id| self.fingerprint(id)).collect();
+        let identities: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let expires = self.keys(id).map(|keys| keys["expiresAt"].clone());
+                (self.fingerprint(id), expires.unwrap_or_default())
+            })
+            .collect();
         let mut result = Vec::new();
-        for (game, fingerprint) in rows(&self.games).iter().zip(fingerprints) {
+        for (game, (fingerprint, expires_at)) in rows(&self.games).iter().zip(identities) {
             let id = text(game, "id");
             let status = &self.statuses[id];
             let approved: Vec<_> = rows(&game["devices"])
@@ -1030,7 +1120,8 @@ impl Hosting {
                 text(status, "detail")
             };
             result.push(json!({
-                "serverFingerprint":fingerprint,"id":id,"name":game["name"],"game":game["type"],"port":port,"lan":is_lan(game),
+                "serverFingerprint":fingerprint,"expiresAt":expires_at,"id":id,"name":game["name"],
+                "game":game["type"],"proto":game["protocol"],"port":port,"lan":is_lan(game),
                 "enabled":shared,"paused":paused,"state":status["state"],"detail":detail,"approved":approved,"pending":pending,
                 // An unanswered UDP packet proves nothing.
                 "dialFailed":self.dial_failures.get(id).filter(|_| shared && game["protocol"] == "tcp")
@@ -1038,6 +1129,11 @@ impl Hosting {
         }
         json!(result)
     }
+}
+
+/// What the People screen shows for one entry.
+pub fn activity_view(entry: &Entry) -> Value {
+    json!({"time":entry.time,"kind":entry.kind,"message":entry.message()})
 }
 
 #[cfg(test)]
@@ -2005,6 +2101,145 @@ mod tests {
         let revoke = json!({"method":"revokeHostedDevice","id":h.id,"publicKey":h.device});
         h.hosting.command(&revoke, None).unwrap();
         assert_eq!(h.hosting.view()[0]["dialFailed"], Value::Null);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn what_happens_to_a_hosted_game_is_recorded_for_the_host() {
+        let mut h = Hosted::new();
+        let log = |h: &mut Hosted| {
+            let shown = h
+                .hosting
+                .command(&json!({"method":"hostedActivity"}), None)
+                .unwrap();
+            let mut lines: Vec<_> = rows(&shown)
+                .iter()
+                .map(|entry| text(entry, "message").to_owned())
+                .collect();
+            lines.reverse();
+            lines
+        };
+        assert_eq!(
+            log(&mut h),
+            ["Started hosting Game", "Approved Friend for Game"]
+        );
+        let time = chrono::Utc::now().to_rfc3339();
+        *h.peers.borrow_mut() = json!({(&h.id):{"connected":{(&h.device):time}}});
+        h.refresh();
+        *h.peers.borrow_mut() = Value::Null;
+        let rename =
+            json!({"method":"renameHostedDevice","id":h.id,"publicKey":h.device,"label":"Sam"});
+        assert!(h.refresh().is_empty());
+        h.calls.borrow_mut().clear();
+        h.hosting.command(&rename, None).unwrap();
+        assert!(!h
+            .calls
+            .borrow()
+            .iter()
+            .any(|m| m == "host_start" || m == "host_stop"));
+        assert_eq!(h.hosting.view()[0]["approved"][0]["label"], "Sam");
+        let revoke = json!({"method":"revokeHostedDevice","id":h.id,"publicKey":h.device});
+        h.hosting.command(&revoke, None).unwrap();
+        let expected = [
+            "Started hosting Game",
+            "Approved Friend for Game",
+            "Started playing Game: Friend",
+            "Renamed Friend to Sam on Game",
+            "Removed Sam from Game",
+        ];
+        assert_eq!(log(&mut h), expected);
+        assert!(h.hosting.command(&rename, None).is_err());
+
+        // An unreadable file says nothing, and a new start continues.
+        std::fs::write(h.hosting.path(), "{").unwrap();
+        h.refresh();
+        assert_eq!(
+            h.hosting
+                .history
+                .as_ref()
+                .unwrap()
+                .newest(9, |_| true)
+                .len(),
+            5
+        );
+        let mut reopened = Hosting::new(h.dir.path().join("hosting"));
+        reopened.refresh();
+        assert!(reopened.issue.is_some());
+        let saved = History::load(&h.dir.path().join("hosting").join(history::FILE)).unwrap();
+        assert_eq!(saved.newest(9, |_| true).len(), 5);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn replacing_an_invitation_restarts_the_game_with_a_protected_identity() {
+        let mut h = Hosted::new();
+        let old = h.hosting.keys(&h.id.clone()).unwrap();
+        let replace = |hours: Value| json!({"method":"replaceHostedInvitation","id":h.id,"expiresInHours":hours});
+        let (day, never, bad) = (replace(json!(24)), replace(Value::Null), replace(json!(0)));
+        assert!(h.hosting.command(&bad, None).is_err());
+        assert_eq!(h.hosting.keys(&h.id.clone()).unwrap(), old);
+
+        h.calls.borrow_mut().clear();
+        h.hosting.command(&day, None).unwrap();
+        let effects: Vec<_> = h
+            .calls
+            .borrow()
+            .iter()
+            .filter(|m| matches!(m.as_str(), "host_start" | "host_stop"))
+            .cloned()
+            .collect();
+        assert_eq!(effects, ["host_stop", "host_start"]);
+        let new = h.hosting.keys(&h.id.clone()).unwrap();
+        assert_ne!(new["privateKey"], old["privateKey"]);
+        assert_ne!(new["presharedKey"], old["presharedKey"]);
+        let raw = std::fs::read_to_string(h.hosting.keys_path(&h.id)).unwrap();
+        assert!(raw.contains("sealed") && !raw.contains(text(&new, "privateKey")));
+        let game = h.hosting.view()[0].clone();
+        assert_eq!(game["state"], "serving");
+        assert_eq!(game["expiresAt"], new["expiresAt"]);
+        assert!(game["expiresAt"].is_string());
+        assert_eq!(game["approved"][0]["publicKey"], h.device);
+
+        // An expired invitation stops the game until it is replaced.
+        let mut expired = new.clone();
+        expired["expiresAt"] = json!("2026-01-01T00:00:00Z");
+        let sealed = json!({"sealed":storage::seal(&expired.to_string()).unwrap()});
+        let path = h.hosting.keys_path(&h.id);
+        storage::write_atomic(&path, sealed.to_string().as_bytes()).unwrap();
+        h.refresh();
+        assert_ne!(h.state(), "serving");
+        h.hosting.command(&never, None).unwrap();
+        assert_eq!(h.state(), "serving");
+        assert_eq!(h.hosting.view()[0]["expiresAt"], Value::Null);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn any_game_can_be_hosted_by_its_port_and_protocol() {
+        let mut h = Hosted::new();
+        let region = json!({"RegionID":1,"Nodes":[{}]});
+        let create = |proto: &str, port: u16| json!({"method":"createHostedGame","game":"custom","name":"Crusader","port":port,"proto":proto});
+        for proto in ["", "icmp"] {
+            assert!(h
+                .hosting
+                .command(&create(proto, 47624), Some(&region))
+                .is_err());
+        }
+        for proto in ["tcp", "udp"] {
+            let new = h
+                .hosting
+                .command(&create(proto, 47624), Some(&region))
+                .unwrap();
+            assert_eq!(new["checkPort"].is_null(), proto == "udp");
+            let config = h.hosting.game(text(&new, "id")).unwrap();
+            assert_eq!(config["protocol"], proto);
+            assert_eq!(config["tunnelPort"], 47624);
+            assert_eq!(config["dest"], "127.0.0.1:47624");
+            let shown = h.hosting.view();
+            let shown = rows(&shown).iter().find(|g| g["id"] == new["id"]).unwrap();
+            assert_eq!(shown["game"], "custom");
+            assert_eq!(shown["proto"], proto);
+        }
     }
 
     fn generated_public_key() -> String {

@@ -323,6 +323,10 @@ export interface HostGame {
   legacyAgent?: boolean;
   canCopyInvitation?: boolean;
   pending?: PendingDevice[];
+  /** Missing or null if the node reports only how many there are. */
+  devices?: HostedDevice[] | null;
+  /** When the current invitation stops working. */
+  expiresAt?: string | null;
   state: string;
   detail: string;
 }
@@ -333,12 +337,12 @@ export interface HostSnapshot {
   refreshing?: boolean;
 }
 
-export type DesktopGameType = Exclude<GameId, "custom">;
-
 export interface HostedGameForm {
   name: string;
-  game: DesktopGameType;
+  game: GameId;
   port: number;
+  /** Only for "custom". Every other game has its own. */
+  proto?: Proto;
 }
 
 export interface LanWorld {
@@ -352,6 +356,14 @@ export interface HostedDevice {
   lastConnected: string | null;
 }
 
+/** One entry of what happened to the games shared from here. */
+export interface HostActivity {
+  time: string;
+  /** added, removed, rotated, requested, dismissed, approved, renamed, revoked, connected */
+  kind: string;
+  message: string;
+}
+
 export interface PendingDevice {
   id: number;
   publicKey: string;
@@ -361,6 +373,8 @@ export interface PendingDevice {
 export interface HostedGame extends HostedGameForm {
   id: string;
   serverFingerprint?: string | null;
+  /** When the current invitation stops working. */
+  expiresAt?: string | null;
   lan: boolean;
   enabled: boolean;
   /** A shared LAN world stopped announcing; the tunnel waits for it on the same port. */
