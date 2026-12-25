@@ -28,17 +28,17 @@ schema. The version, date and digest below are examples.
 ```json
 {
   "schemaVersion": 1,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "releaseDate": "2026-11-17",
   "severity": "security",
-  "releaseNotesUrl": "https://github.com/Rainbowcastle25/gamelink-open-source/releases/tag/v0.3.0",
+  "releaseNotesUrl": "https://github.com/Rainbowcastle25/gamelink-open-source/releases/tag/v0.3.1",
   "artifacts": [
     {
       "name": "gamelink-agent-linux-amd64",
       "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     },
     {
-      "name": "gamelink-agent_0.3.0_amd64.deb",
+      "name": "gamelink-agent_0.3.1_amd64.deb",
       "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
     }
   ]
@@ -70,7 +70,7 @@ signer's Minisign public file:
 ```sh
 minisign -Vm release-manifest.json -P "$release_public_key"
 minisign -Vm gamelink-agent-linux-amd64 -P "$release_public_key"
-minisign -Vm gamelink-agent_0.3.0_amd64.deb -P "$release_public_key"
+minisign -Vm gamelink-agent_0.3.1_amd64.deb -P "$release_public_key"
 ```
 
 Tauri signs the Windows x64 NSIS installer and Linux x86_64 AppImage, producing
