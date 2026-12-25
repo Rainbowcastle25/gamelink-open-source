@@ -189,7 +189,7 @@ export function PeopleScreen() {
             <div className="mt-2 divide-y divide-line">
               {linkedGames.map((game) => {
                 const target = { id: game.id, name: game.name, serverFingerprint: game.serverFingerprint ?? undefined };
-                const manageable = !game.legacyAgent && Boolean(game.serverFingerprint) && Boolean(game.devices);
+                const manageable = !game.legacyAgent && Boolean(game.serverFingerprint) && Boolean(game.manageable);
                 return (
                   <article key={game.id} aria-labelledby={`linked-access-${game.id}`} className="py-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -215,7 +215,9 @@ export function PeopleScreen() {
                     ) : (
                       <p className="mt-1 text-xs text-muted">
                         {game.approvedDevices} approved {game.approvedDevices === 1 ? "device" : "devices"}
-                        {!game.legacyAgent && game.approvedDevices > 0 && ". To rename or remove devices here, update the GameLink agent on this node."}
+                        {!game.legacyAgent && game.approvedDevices > 0 && (manageable
+                          ? ". This node has too many to list here. Use gamelink-agent devices on the node to rename or remove them."
+                          : ". To rename or remove devices here, update the GameLink agent on this node.")}
                       </p>
                     )}
                   </article>

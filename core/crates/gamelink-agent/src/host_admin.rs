@@ -490,6 +490,7 @@ impl Host {
             .unwrap_or_default();
         // Without a readable history only the times are missing.
         let history = self.history().unwrap_or_default();
+        let time = chrono::Utc::now();
         let list_devices = games()
             .map(|game| rows(&game["devices"]).len())
             .sum::<usize>()
@@ -509,7 +510,7 @@ impl Host {
             let key = keys.and_then(|keys| game_fingerprint(&keys)).map_or(Value::Null, Value::from);
             let devices = list_devices.then(|| rows(&game["devices"]).iter().map(|device| {
                 let key = s(device, "publicKey");
-                json!({"publicKey":key,"label":s(device, "label"),"lastConnected":history.last_connected(id, key)})
+                json!({"publicKey":key,"label":s(device, "label"),"lastConnected":history.last_connected(id, key, time)})
             }).collect::<Vec<_>>());
             let pending: Vec<_> = pending.iter().filter(|request| request["game"] == id)
                 .map(|request| json!({"id":request["id"],"publicKey":request["publicKey"],"lastSeen":request["lastSeen"]}))
@@ -517,7 +518,9 @@ impl Host {
             json!({
                 "id":id,"name":game["name"],"type":game["type"],"proto":game["protocol"],"port":game["tunnelPort"],
                 "disabled":game["disabled"]==true,"approvedDevices":rows(&game["devices"]).len(),
-                "devices":devices,"expiresAt":expires_at,
+                // Says that this agent has the routes below, even for a node
+                // with too many devices to list.
+                "manageable":true,"devices":devices,"expiresAt":expires_at,
                 "state":state,"detail":detail,"serverFingerprint":key,
                 "canCopyInvitation":scopes.contains_key(id) && !key.is_null(),"pending":pending
             })
@@ -578,6 +581,9 @@ impl Host {
             .any(|device| device["publicKey"] == body["publicKey"])
         {
             return Err(NOT_APPROVED.into());
+        }
+        if action == "rename" && !body["label"].is_string() {
+            return Err("missing device name".into()); // an empty one removes it
         }
         self.cli().mutate(
             action,
@@ -824,6 +830,11 @@ mod tests {
         assert_eq!(left[0]["publicKey"], KEY_B);
         assert_eq!(status(&mut host, "two")["approvedDevices"], 2);
 
+        let unnamed = json!({"gameId":"one","serverFingerprint":print,"publicKey":KEY_B});
+        let error = ask(&mut host, "POST", "/v2/host/devices/rename", unnamed).unwrap_err();
+        assert_eq!(error.0, 400);
+        assert_eq!(status(&mut host, "one")["devices"][0]["label"], "Kim");
+
         for path in ["/v2/host/devices/rename", "/v2/host/devices/revoke"] {
             let error = ask(&mut host, "POST", path, body.clone()).unwrap_err();
             assert_eq!(error, (400, NOT_APPROVED.into()));
@@ -957,6 +968,7 @@ mod tests {
         storage::write_atomic(&dir.path().join("agent.json"), cfg.to_string().as_bytes()).unwrap();
         let game = status(&mut host, "one");
         assert_eq!(game["devices"], Value::Null);
+        assert_eq!(game["manageable"], true);
         assert_eq!(game["approvedDevices"], 513);
     }
 

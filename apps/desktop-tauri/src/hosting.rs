@@ -519,41 +519,48 @@ impl Hosting {
         }
         self.games = seen.games;
         self.lan_live = seen.lan_live;
+        // Saving forgets devices that were removed a moment ago.
+        let sessions = self.sessions();
         self.save_connections();
         if !seen.stale {
-            self.record_history();
+            self.record_history(&sessions, false);
         }
         sampled
     }
 
+    fn sessions(&self) -> Sessions {
+        let games = self.connections.iter().map(|(id, peers)| {
+            let times = peers
+                .iter()
+                .filter_map(|(key, time)| Some((key.clone(), time.parse().ok()?)));
+            (id.clone(), times.collect())
+        });
+        games.collect()
+    }
+
     /// Only informs the host, so a problem with the file is tried again on the
-    /// next pass and never affects a game.
-    fn record_history(&mut self) {
+    /// next pass and never affects a game. Until then the app shows the entries
+    /// that it could not save.
+    fn record_history(&mut self, sessions: &Sessions, stopping: bool) {
         let path = self.dir.join(history::FILE);
         if self.history.is_none() {
-            self.history = History::load(&path).ok();
+            self.history = History::open(&path).ok();
         }
         let Some(history) = &mut self.history else {
             return;
         };
-        let sessions: Sessions = self
-            .connections
-            .iter()
-            .map(|(id, peers)| {
-                let times = peers
-                    .iter()
-                    .filter_map(|(key, time)| Some((key.clone(), time.parse().ok()?)));
-                (id.clone(), times.collect())
-            })
-            .collect();
         history.observe(
             rows(&self.games),
             &self.scopes,
             &self.requests,
-            &sessions,
+            sessions,
             chrono::Utc::now(),
         );
-        let _ = history.save(&path);
+        let _ = if stopping {
+            history.flush(&path)
+        } else {
+            history.save(&path)
+        };
     }
 
     fn activity(&self) -> Value {
@@ -641,9 +648,10 @@ impl Hosting {
         }
         self.running_identities.clear();
         self.connections_saved = None;
+        let sessions = self.sessions();
         self.save_connections();
         if self.issue.is_none() && self.history.is_some() {
-            self.record_history();
+            self.record_history(&sessions, true);
         }
         stopped.map(|_| ())
     }
@@ -2167,6 +2175,29 @@ mod tests {
         assert!(reopened.issue.is_some());
         let saved = History::load(&h.dir.path().join("hosting").join(history::FILE)).unwrap();
         assert_eq!(saved.newest(9, |_| true).len(), 5);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_history_that_cannot_be_saved_never_affects_hosting() {
+        let mut h = Hosted::new();
+        let path = h.dir.path().join("hosting").join(history::FILE);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let time = chrono::Utc::now().to_rfc3339();
+        *h.peers.borrow_mut() = json!({(&h.id):{"connected":{(&h.device):time}}});
+        // Revoked in the same pass that first reports the visit.
+        let revoke = json!({"method":"revokeHostedDevice","id":h.id,"publicKey":h.device});
+        h.hosting.next_poll = Instant::now() + Duration::from_secs(60);
+        h.hosting.command(&revoke, None).unwrap();
+        assert!(rows(&h.hosting.view()[0]["approved"]).is_empty());
+        let shown = h.hosting.activity().to_string();
+        assert!(shown.contains("Started playing Game: Friend"), "{shown}");
+        assert!(shown.contains("Removed Friend from Game"), "{shown}");
+        std::fs::remove_dir(&path).unwrap();
+        h.refresh();
+        let saved = History::load(&path).unwrap();
+        assert_eq!(saved.newest(9, |_| true).len(), 4);
     }
 
     #[test]

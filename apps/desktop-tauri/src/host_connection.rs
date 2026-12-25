@@ -72,7 +72,10 @@ struct HostGame {
     can_copy_invitation: bool,
     #[serde(default)]
     pending: Vec<PendingDevice>,
-    /// Missing from agents that cannot manage devices for the desktop.
+    /// Whether this agent can change devices and invitations for the desktop.
+    #[serde(default)]
+    manageable: bool,
+    /// Missing from older agents and from nodes with too many to list.
     #[serde(default)]
     devices: Option<Vec<LinkedDevice>>,
     #[serde(default)]

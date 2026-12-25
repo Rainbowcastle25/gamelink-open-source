@@ -812,9 +812,9 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       hostSnapshot = {
         refreshedAt: iso(),
         games: [
-          { id: "mock-host-minecraft", name: "Friends Minecraft", type: "minecraft-java", proto: Protocol.TCP, port: 25565, disabled: false, approvedDevices: 2, state: "running", detail: "Panel reported running", serverFingerprint: "c".repeat(64), canCopyInvitation: true, pending: [], expiresAt: null,
+          { id: "mock-host-minecraft", name: "Friends Minecraft", type: "minecraft-java", proto: Protocol.TCP, port: 25565, disabled: false, approvedDevices: 2, state: "running", detail: "Panel reported running", serverFingerprint: "c".repeat(64), canCopyInvitation: true, pending: [], expiresAt: null, manageable: true,
             devices: [{ publicKey: "nodekey:" + "1".repeat(64), label: "Demo: Sam", lastConnected: iso(3_600_000) }, { publicKey: "nodekey:" + "2".repeat(64), label: "", lastConnected: null }] },
-          { id: "mock-host-factorio", name: "Weekend Factorio", type: "factorio", proto: Protocol.UDP, port: 34197, disabled: false, approvedDevices: 1, state: "unknown", detail: "Status not available", serverFingerprint: "d".repeat(64), canCopyInvitation: true, pending: [], expiresAt: null,
+          { id: "mock-host-factorio", name: "Weekend Factorio", type: "factorio", proto: Protocol.UDP, port: 34197, disabled: false, approvedDevices: 1, state: "unknown", detail: "Status not available", serverFingerprint: "d".repeat(64), canCopyInvitation: true, pending: [], expiresAt: null, manageable: true,
             devices: [{ publicKey: "nodekey:" + "3".repeat(64), label: "Demo: Kim", lastConnected: null }] },
         ],
       };

@@ -193,9 +193,14 @@ impl Store {
         Ok(())
     }
 
-    /// Keys the host turned away since the invitation was last rotated.
-    pub fn dismissed(&self, game: &str) -> Option<&BTreeMap<String, DateTime<Utc>>> {
-        self.games.get(game).map(|requests| &requests.dismissed)
+    /// Keys the host turned away for this identity of the game.
+    pub fn dismissed(
+        &self,
+        game: &str,
+        identity: &str,
+    ) -> Option<&BTreeMap<String, DateTime<Utc>>> {
+        let requests = self.games.get(game)?;
+        (requests.identity == identity).then_some(&requests.dismissed)
     }
 
     /// A copy holding only dismissals, for hosts which keep pending requests

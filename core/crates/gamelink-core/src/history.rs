@@ -14,13 +14,20 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     path::Path,
+    time::{Duration, Instant},
 };
 
 pub const FILE: &str = "activity.json";
 
-/// Newest entries kept of each group. Strangers can only cause requests, so
-/// these can never push out who was approved, removed or playing.
+/// Newest entries kept of each group. Strangers can only cause requests and
+/// make the host dismiss them, so these share a group and can never push out
+/// who was approved, removed or playing.
+const GROUPS: usize = 3;
 const GROUP_LIMIT: usize = 200;
+
+/// When a device last played changes with every session. On its own that is
+/// not worth a write to the disk each time.
+const TIMES_INTERVAL: Duration = Duration::from_secs(60);
 
 /// A device that starts another session this soon is still on the same visit.
 const SAME_VISIT: TimeDelta = TimeDelta::minutes(5);
@@ -45,7 +52,7 @@ pub enum Kind {
 impl Kind {
     fn group(self) -> usize {
         match self {
-            Kind::Requested => 0,
+            Kind::Requested | Kind::Dismissed => 0,
             Kind::Connected => 1,
             _ => 2,
         }
@@ -122,9 +129,23 @@ pub struct History {
     /// Missing until the first comparison, which records nothing: what is
     /// already there did not just happen.
     games: Option<BTreeMap<String, Game>>,
+    #[serde(deserialize_with = "known_entries")]
     entries: Vec<Entry>,
     #[serde(skip)]
     unsaved: bool,
+    /// Only the time of a session changed.
+    #[serde(skip)]
+    unsaved_times: bool,
+    #[serde(skip)]
+    saved: Option<Instant>,
+}
+
+/// A later version may record kinds that this one does not know. They are left
+/// out instead of losing the rest.
+fn known_entries<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<Entry>, D::Error> {
+    let entries = Vec::<Value>::deserialize(decoder)?;
+    let known = entries.into_iter().map(serde_json::from_value);
+    Ok(known.filter_map(Result::ok).collect())
 }
 
 fn text<'a>(value: &'a Value, field: &str) -> &'a str {
@@ -136,26 +157,50 @@ fn rows(value: &Value) -> &[Value] {
 }
 
 impl History {
-    /// A damaged file starts a new history. A file that cannot be read right
-    /// now is an error, because saving would replace it.
+    /// A damaged file is an empty history. A file that cannot be read right now
+    /// is an error, because saving would replace it.
     pub fn load(path: &Path) -> Result<Self, String> {
+        Self::read(path).map(Option::unwrap_or_default)
+    }
+
+    /// Like `load`, for the host that will save the file again. It keeps a copy
+    /// of a damaged one.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let history = Self::read(path)?;
+        if history.is_none() && path.is_file() {
+            let _ = std::fs::rename(path, path.with_extension("damaged.json"));
+        }
+        Ok(history.unwrap_or_default())
+    }
+
+    fn read(path: &Path) -> Result<Option<Self>, String> {
         match storage::read_bounded(path) {
-            Ok(data) => Ok(serde_json::from_slice(&data).unwrap_or_default()),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
-                Ok(Self::default())
-            }
+            Ok(data) => Ok(serde_json::from_slice(&data).ok()),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => Ok(None),
             Err(e) => Err(format!("read activity history: {e}")),
         }
     }
 
-    /// Writes the file only if something changed since the last save.
+    /// Writes the file if there is a new entry, and at most once a minute if
+    /// only the time of a session changed.
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
-        if !self.unsaved {
-            return Ok(());
+        let due = |saved: Instant| saved.elapsed() >= TIMES_INTERVAL;
+        if self.unsaved || (self.unsaved_times && self.saved.is_none_or(due)) {
+            self.flush(path)
+        } else {
+            Ok(())
         }
-        let data = serde_json::to_vec(self).map_err(|_| "cannot encode activity history")?;
-        storage::write_atomic(path, &data)?;
-        self.unsaved = false;
+    }
+
+    /// Writes the file if anything changed, for a host that is about to stop.
+    pub fn flush(&mut self, path: &Path) -> Result<(), String> {
+        if self.unsaved || self.unsaved_times {
+            let data = serde_json::to_vec(self).map_err(|_| "cannot encode activity history")?;
+            storage::write_atomic(path, &data)?;
+            self.unsaved = false;
+            self.unsaved_times = false;
+            self.saved = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -207,12 +252,15 @@ impl History {
                     self.unsaved = true;
                 }
                 self.unsaved |= requested(game, id, &pending, &mut new);
-                self.unsaved |= dismissed(game, id, requests.dismissed(id), &mut new);
+                let turned_away = requests.dismissed(id, &scope.identity);
+                self.unsaved |= dismissed(game, id, turned_away, &mut new);
             }
+            let sessions = sessions.get(id);
+            // A device that was removed since the last call may have played
+            // before that, and a new one only after it was approved.
+            self.unsaved_times |= connected(game, id, sessions, now, &mut new);
             self.unsaved |= devices(game, config, now, &mut new);
-            if let Some(sessions) = sessions.get(id) {
-                self.unsaved |= connected(game, id, sessions, now, &mut new);
-            }
+            self.unsaved_times |= connected(game, id, sessions, now, &mut new);
         }
 
         self.games = Some(known);
@@ -221,7 +269,7 @@ impl History {
         }
         self.unsaved = true;
         self.entries.append(&mut new);
-        let mut kept = [0; 3];
+        let mut kept = [0; GROUPS];
         let mut keep: Vec<bool> = self
             .entries
             .iter()
@@ -235,7 +283,8 @@ impl History {
         self.entries.retain(|_| keep.pop().unwrap_or(true));
     }
 
-    /// The newest entries of the chosen games, newest first.
+    /// The newest entries of the chosen games, newest first. Each group is sure
+    /// of a third of them, so that many requests cannot hide the others.
     pub fn newest(&self, limit: usize, include: impl Fn(&str) -> bool) -> Vec<&Entry> {
         let mut entries: Vec<_> = self
             .entries
@@ -245,15 +294,37 @@ impl History {
             .collect();
         // Entries that were found late carry the time when they happened.
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.time));
-        entries.truncate(limit);
+        let mut seen = [0; GROUPS];
+        let sure: Vec<bool> = entries
+            .iter()
+            .map(|entry| {
+                let count = &mut seen[entry.kind.group()];
+                *count += 1;
+                *count <= limit / GROUPS
+            })
+            .collect();
+        let mut others = limit - sure.iter().filter(|sure| **sure).count().min(limit);
+        let mut sure = sure.into_iter();
+        entries.retain(|_| {
+            sure.next() == Some(true) || {
+                let fits = others > 0;
+                others -= usize::from(fits);
+                fits
+            }
+        });
         entries
     }
 
-    pub fn last_connected(&self, game: &str, public_key: &str) -> Option<DateTime<Utc>> {
+    /// Leaves out a time that was recorded while the clock was ahead.
+    pub fn last_connected(
+        &self,
+        game: &str,
+        public_key: &str,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
         let devices = &self.games.as_ref()?.get(game)?.devices;
-        devices
-            .get(&public_key.to_ascii_lowercase())?
-            .last_connected
+        let device = devices.get(&public_key.to_ascii_lowercase())?;
+        device.last_connected.filter(|time| *time <= now)
     }
 }
 
@@ -374,17 +445,20 @@ fn devices(game: &mut Game, config: &Value, now: DateTime<Utc>, new: &mut Vec<En
 fn connected(
     game: &mut Game,
     id: &str,
-    sessions: &BTreeMap<String, DateTime<Utc>>,
+    sessions: Option<&BTreeMap<String, DateTime<Utc>>>,
     now: DateTime<Utc>,
     new: &mut Vec<Entry>,
 ) -> bool {
     let mut changed = false;
-    for (key, time) in sessions {
-        let time = (*time).min(now);
+    for (key, &time) in sessions.into_iter().flatten() {
         let Some(device) = game.devices.get_mut(key) else {
-            continue; // removed a moment ago
+            continue; // not approved yet, or not any more
         };
-        let last = device.last_connected;
+        if time > now {
+            continue; // the clock was set back during this session
+        }
+        // A time from when the clock was ahead must not hide new sessions.
+        let last = device.last_connected.filter(|last| *last <= now);
         if last.is_some_and(|last| time <= last) {
             continue;
         }
@@ -470,6 +544,10 @@ mod tests {
             game.insert(key(letter), at(seconds));
         }
 
+        fn last(&self, id: &str, letter: &str, seconds: i64) -> Option<DateTime<Utc>> {
+            self.history.last_connected(id, &key(letter), at(seconds))
+        }
+
         /// Oldest first, as "kind label".
         fn log(&self) -> Vec<String> {
             let newest = self.history.newest(usize::MAX, |_| true);
@@ -488,7 +566,7 @@ mod tests {
         host.play("one", "a", -50);
         host.see(&[game("one", &[("a", "Sam")])], 1);
         assert!(host.log().is_empty());
-        assert_eq!(host.history.last_connected("one", &key("a")), Some(at(-50)));
+        assert_eq!(host.last("one", "a", 1), Some(at(-50)));
         host.see(&[game("one", &[("a", "Sam")])], 2);
         assert!(host.log().is_empty());
     }
@@ -596,28 +674,119 @@ mod tests {
             .map(|entry| entry.time)
             .collect();
         assert_eq!(times, [at(2000), at(10)]);
-        assert_eq!(
-            host.history
-                .last_connected("one", &key("a").to_ascii_uppercase()),
-            Some(at(2000))
-        );
+        let upper = key("a").to_ascii_uppercase();
+        let last = host.history.last_connected("one", &upper, at(2002));
+        assert_eq!(last, Some(at(2000)));
     }
 
     #[test]
-    fn strangers_cannot_push_out_other_entries() {
+    fn strangers_cannot_hide_or_push_out_other_entries() {
+        let mut host = Host::default();
+        host.see(&[], 0);
+        let games: Vec<_> = ["one", "two", "three", "four"]
+            .map(|id| game(id, &[("a", "Sam")]))
+            .into();
+        host.see(&games, 1);
+        // Strangers ask with ever new keys and the host turns each one away.
+        for n in 0..300 {
+            let stranger = format!("nodekey:{n:064x}");
+            let one = &host.history.games.as_ref().unwrap()["one"];
+            let at = at(10 + n);
+            let asked = device_entry(at, Kind::Requested, "one", one, &stranger);
+            let turned_away = device_entry(at, Kind::Dismissed, "one", one, &stranger);
+            host.history.entries.extend([asked, turned_away]);
+        }
+        host.see(&[game("one", &[]), games[1].clone()], 1000);
+        let kinds = |limit| {
+            let mut count = BTreeMap::new();
+            for entry in host.history.newest(limit, |_| true) {
+                *count.entry(entry.kind.group()).or_insert(0) += 1;
+            }
+            count
+        };
+        // Four games and approvals, a removal and two games that are gone.
+        assert_eq!(kinds(usize::MAX), [(0, GROUP_LIMIT), (2, 11)].into());
+        // What the command line, the app and the admin API show.
+        for limit in [50, 100] {
+            assert_eq!(kinds(limit), [(0, limit - 11), (2, 11)].into());
+        }
+        assert_eq!(kinds(1).len(), 1);
+        assert!(kinds(0).is_empty());
+        let shown = host.history.newest(50, |_| true);
+        assert!(shown.is_sorted_by(|a, b| a.time >= b.time));
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_does_not_hide_later_sessions() {
+        let mut host = Host::default();
+        let games = [game("one", &[("a", "Sam")])];
+        host.see(&games, 0);
+        let year = 365 * 86_400;
+        host.play("one", "a", year);
+        host.see(&games, year);
+        assert_eq!(host.log().len(), 1);
+        // Corrected while the same session is still reported.
+        host.history.unsaved_times = false;
+        host.see(&games, 10);
+        assert!(!host.history.unsaved_times);
+        assert_eq!(host.last("one", "a", 10), None);
+        host.play("one", "a", 20);
+        host.see(&games, 21);
+        assert_eq!(host.log().len(), 2);
+        assert_eq!(host.last("one", "a", 21), Some(at(20)));
+    }
+
+    #[test]
+    fn a_visit_that_ended_with_a_revocation_is_recorded() {
+        let mut host = Host::default();
+        let games = [game("one", &[("a", "Sam")])];
+        host.see(&games, 0);
+        host.play("one", "a", 1);
+        host.see(&[game("one", &[])], 3);
+        assert_eq!(host.log(), ["connected Sam", "revoked Sam"]);
+    }
+
+    #[test]
+    fn session_times_alone_are_saved_at_most_once_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut host = Host::default();
+        let games = [game("one", &[("a", "Sam")])];
+        host.see(&games, 0);
+        host.play("one", "a", 1);
+        host.see(&games, 1);
+        host.history.save(&path).unwrap();
+        let saved = |host: &Host| {
+            let file = History::load(&path).unwrap();
+            file.last_connected("one", &key("a"), at(99)) == host.last("one", "a", 99)
+        };
+        assert!(saved(&host), "a new entry is saved at once");
+        host.play("one", "a", 30);
+        host.see(&games, 30);
+        host.history.save(&path).unwrap();
+        assert!(!saved(&host), "a session that continues a visit can wait");
+        host.history.saved = Some(Instant::now() - TIMES_INTERVAL);
+        host.history.save(&path).unwrap();
+        assert!(saved(&host));
+        host.play("one", "a", 60);
+        host.see(&games, 60);
+        host.history.flush(&path).unwrap();
+        assert!(saved(&host), "a host that stops saves everything");
+    }
+
+    #[test]
+    fn entries_of_a_later_version_do_not_cost_the_others() {
         let mut host = Host::default();
         host.see(&[], 0);
         host.see(&[game("one", &[("a", "Sam")])], 1);
-        let games = host.history.games.clone().unwrap();
-        let request = |n| device_entry(at(n), Kind::Requested, "one", &games["one"], &key("b"));
-        host.history.entries.extend((2..1002).map(request));
-        host.see(&[game("one", &[("a", "Sam"), ("d", "Kim")])], 2000);
-        let log = host.log();
-        assert_eq!(log.len(), GROUP_LIMIT + 3);
-        for kept in ["added", "approved Sam", "approved Kim"] {
-            assert!(log.iter().any(|line| line == kept), "{kept}");
-        }
-        assert_eq!(host.history.newest(1, |_| true)[0].time, at(1001));
+        let mut file = json!(host.history);
+        file["entries"][0]["kind"] = json!("invented-later");
+        let host = Host {
+            history: serde_json::from_value(file).unwrap(),
+            ..Host::default()
+        };
+        assert_eq!(host.log(), ["approved Sam"]);
+        assert!(host.history.games.is_some());
     }
 
     #[test]
@@ -651,9 +820,14 @@ mod tests {
         assert_eq!(host.log(), ["approved Sam", "added", "revoked Sam"]);
 
         std::fs::write(&path, &saved[..saved.len() / 2]).unwrap();
-        host.history = History::load(&path).unwrap();
+        assert!(History::load(&path).unwrap().entries.is_empty());
+        assert!(path.exists(), "reading leaves a damaged file alone");
+        host.history = History::open(&path).unwrap();
         host.see(&[game("one", &[])], 4);
         assert!(host.log().is_empty());
+        host.history.save(&path).unwrap();
+        let copy = std::fs::read(dir.path().join("activity.damaged.json")).unwrap();
+        assert_eq!(copy, saved[..saved.len() / 2]);
         assert!(History::load(dir.path()).is_err());
     }
 }

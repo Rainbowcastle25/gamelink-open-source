@@ -59,6 +59,9 @@ struct Runtime<'a> {
     requests: Store,
     history: Option<History>,
     history_failed: bool,
+    /// Who played since the history was last updated. Go forgets this when it
+    /// closes a game or removes a device.
+    sessions: Sessions,
     verbose: bool,
 }
 impl<'a> Runtime<'a> {
@@ -78,6 +81,7 @@ impl<'a> Runtime<'a> {
             requests: Store::default(),
             history: None,
             history_failed: false,
+            sessions: Sessions::new(),
             verbose,
         }
     }
@@ -111,10 +115,8 @@ impl<'a> Runtime<'a> {
         }
         let _ = drain_logs();
         self.publish_requests();
-        // Who played since the last heartbeat. Closing the games must not depend on it.
-        if let Ok(mut stats) = bridge::call(json!({"method":"stats"})) {
-            self.record_history(&take_sessions(&mut stats));
-        }
+        self.note_sessions();
+        self.record_history(true);
         let out = self.reduce(Event::Shutdown)?;
         // Ending a busy game's sessions takes seconds, so end them all at once.
         // The stops below then find nothing left to wait for.
@@ -278,8 +280,24 @@ impl<'a> Runtime<'a> {
         }
         self.request_store_failed = failed;
     }
+    /// Closing games and removing access must not depend on this.
+    fn note_sessions(&mut self) {
+        if let Ok(mut stats) = bridge::call(json!({"method":"stats"})) {
+            self.add_sessions(&mut stats);
+        }
+    }
+    /// Keeps what a game reported before it was restarted.
+    fn add_sessions(&mut self, stats: &mut Value) {
+        for (id, times) in take_sessions(stats) {
+            self.sessions.entry(id).or_default().extend(times);
+        }
+    }
     fn finish_effects(&mut self, effects: &[Effect]) -> Result<bool> {
         let mut stopped = false;
+        let ends_sessions = |e: &Effect| matches!(e, Effect::Stop { .. } | Effect::Revoke { .. });
+        if effects.iter().any(ends_sessions) {
+            self.note_sessions();
+        }
         for effect in effects {
             match effect {
                 Effect::Log { message } => {
@@ -382,24 +400,29 @@ impl<'a> Runtime<'a> {
     }
     /// The history only informs the owner, so a problem with it is logged and
     /// never affects a game.
-    fn record_history(&mut self, sessions: &Sessions) {
+    fn record_history(&mut self, stopping: bool) {
         let Some(games) = &self.configured else {
             return; // an unusable configuration does not remove anyone
         };
         let path = self.dir.join(history::FILE);
         let saved = match &mut self.history {
             Some(history) => Ok(history),
-            none => History::load(&path).map(|loaded| none.insert(loaded)),
+            none => History::open(&path).map(|opened| none.insert(opened)),
         }
         .and_then(|history| {
             history.observe(
                 games,
                 &self.request_scopes,
                 &self.requests,
-                sessions,
+                &self.sessions,
                 chrono::Utc::now(),
             );
-            history.save(&path)
+            self.sessions.clear();
+            if stopping {
+                history.flush(&path)
+            } else {
+                history.save(&path)
+            }
         });
         match &saved {
             Err(error) if !self.history_failed => log(&format!(
@@ -414,7 +437,8 @@ impl<'a> Runtime<'a> {
     /// full disk, must not end anyone's session.
     fn publish(&mut self) -> Result<()> {
         let mut stats = bridge::call(json!({"method":"stats"}))?;
-        self.record_history(&take_sessions(&mut stats));
+        self.add_sessions(&mut stats);
+        self.record_history(false);
         let mut games = self.games.clone();
         for game in &mut games {
             game["stats"] = if stats[s(game, "id")].is_null() {
@@ -729,30 +753,76 @@ mod tests {
         assert_eq!(recorded(dir.path()).len(), 4);
     }
 
+    /// Go drops the time together with the device, so it has to be read first.
     #[test]
-    fn a_history_that_cannot_be_saved_never_affects_games() {
-        let dir = dir_with_game(&[KEY_A]);
-        let path = dir.path().join(history::FILE);
-        fs::create_dir(&path).unwrap();
+    fn a_visit_just_before_a_revocation_is_recorded() {
+        let dir = dir_with_game(&[KEY_A, KEY_B]);
         let script = script();
         let _bridge = fake(&script);
         let mut rt = runtime(dir.path());
-        LOGGED.take();
         rt.reconcile().unwrap();
+        script.borrow_mut().stats = json!({"x":{"connected":{KEY_A:now()}}});
+        write_agent(dir.path(), &[KEY_B]);
+        script.borrow_mut().calls.clear();
+        rt.reconcile().unwrap();
+        let order: Vec<_> = script
+            .borrow()
+            .calls
+            .iter()
+            .map(|call| s(call, "method").to_owned())
+            .filter(|method| method == "stats" || method == "revoke")
+            .collect();
+        assert_eq!(order[..2], ["stats", "revoke"]);
+        script.borrow_mut().stats = json!({});
         rt.publish().unwrap();
-        assert_eq!(lifecycle(&script), ["start:\"x\":1"]);
-        assert_eq!(runtime_json(dir.path())["games"][0]["state"], "serving");
-        fs::remove_dir(&path).unwrap();
-        rt.publish().unwrap();
-        assert!(path.is_file());
-        let logged = LOGGED.take();
-        let about = |text: &str| logged.iter().filter(|line| line.contains(text)).count();
         assert_eq!(
-            about("could not save the activity history"),
-            1,
-            "{logged:?}"
+            recorded(dir.path()),
+            ["Started playing Game: a", "Removed a from Game"]
         );
-        assert_eq!(about("history is being saved again"), 1, "{logged:?}");
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_read_or_saved_never_affects_games() {
+        // Replacing a directory fails like a full disk does. Before the first
+        // pass it cannot be read either.
+        for readable in [false, true] {
+            let dir = dir_with_game(&[KEY_A]);
+            let path = dir.path().join(history::FILE);
+            let script = script();
+            let _bridge = fake(&script);
+            let mut rt = runtime(dir.path());
+            if readable {
+                rt.reconcile().unwrap();
+                fs::remove_file(&path).unwrap();
+            }
+            fs::create_dir(&path).unwrap();
+            LOGGED.take();
+            write_agent(dir.path(), &[KEY_A, KEY_B]);
+            rt.reconcile().unwrap();
+            rt.publish().unwrap();
+            rt.publish().unwrap();
+            assert_eq!(runtime_json(dir.path())["games"][0]["state"], "serving");
+            assert_eq!(runtime_json(dir.path())["games"][0]["approved"], 2);
+            assert!(!lifecycle(&script).iter().any(|e| e.starts_with("stop")));
+            fs::remove_dir(&path).unwrap();
+            rt.publish().unwrap();
+            assert!(path.is_file());
+            if readable {
+                assert_eq!(
+                    recorded(dir.path()),
+                    ["Approved a for Game"],
+                    "nothing is lost"
+                );
+            }
+            let logged = LOGGED.take();
+            let about = |text: &str| logged.iter().filter(|line| line.contains(text)).count();
+            assert_eq!(
+                about("could not save the activity history"),
+                1,
+                "{logged:?}"
+            );
+            assert_eq!(about("history is being saved again"), 1, "{logged:?}");
+        }
     }
 
     #[test]

@@ -570,11 +570,22 @@ describe("Managing who can play", () => {
   it("explains a node whose agent only reports the number of devices", async () => {
     const backend = await linkedBackend();
     const status = await backend.hostStatus();
-    vi.spyOn(backend, "hostStatus").mockResolvedValue({ ...status, games: [{ ...status.games[0], devices: undefined }] });
+    vi.spyOn(backend, "hostStatus").mockResolvedValue({ ...status, games: [{ ...status.games[0], devices: undefined, manageable: undefined }] });
     renderApp(<PeopleScreen />, { backend });
     const game = await screen.findByRole("article", { name: "Friends Minecraft" });
     expect(game).toHaveTextContent("2 approved devices. To rename or remove devices here, update the GameLink agent on this node.");
     expect(within(game).queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("still replaces invitations on a node with too many devices to list", async () => {
+    const backend = await linkedBackend();
+    const status = await backend.hostStatus();
+    vi.spyOn(backend, "hostStatus").mockResolvedValue({ ...status, games: [{ ...status.games[0], devices: null, approvedDevices: 1025 }] });
+    renderApp(<PeopleScreen />, { backend });
+    const game = await screen.findByRole("article", { name: "Friends Minecraft" });
+    expect(game).toHaveTextContent("1025 approved devices. This node has too many to list here.");
+    expect(game).not.toHaveTextContent("update the GameLink agent");
+    expect(within(game).getByRole("button", { name: "Replace invitation" })).toBeEnabled();
   });
 
   it("lists what happened on both hosts, newest first", async () => {

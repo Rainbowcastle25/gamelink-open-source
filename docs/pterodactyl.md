@@ -234,12 +234,13 @@ enabled.
 - `/v2/host/requests/approve` approves a pending device.
 - `/v2/host/requests/dismiss` dismisses a pending request.
 - `/v2/host/import` approves the importing device and returns its invitation.
-- `/v2/host/invitation/replace` gives the game a new identity and keeps its
-  approvals. `expiresInHours` limits it to that time, from one hour to 366 days.
+- `/v2/host/invitation/replace` gives the game a new identity, keeps its
+  approvals and enables join requests. `expiresInHours` limits it to that time, from one hour to 366 days.
   The answer does not contain the invitation.
 - `/v2/host/devices/revoke` removes an approved device. The agent ends its
   sessions within a few seconds.
-- `/v2/host/devices/rename` changes the name of an approved device.
+- `/v2/host/devices/rename` changes the name of an approved device to `label`.
+  An empty one removes the name.
 
 These actions require an updated desktop and agent. The agent rejects the
 previous `/v1` routes for these actions. The admin token also authorizes

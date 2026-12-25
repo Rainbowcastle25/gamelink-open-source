@@ -179,10 +179,13 @@ in `activity.json`, next to the agent's configuration or in the desktop app's
 you gave to devices and their public keys. It never contains invitations,
 Tailcat addresses, private keys or IP addresses, and GameLink sends it nowhere:
 only the linked-node admin API returns the part about its managed games to
-someone with the admin token. Join requests, play and all other entries are
-limited to the newest 200 each, so a stranger who sends many requests cannot
-push out the record of who was approved or removed. Play through the Console
-Bridge is not recorded. Delete the file while GameLink is stopped to clear it.
+someone with the admin token. Three groups are limited to the newest 200 entries
+each: join requests with their dismissals, play, and everything else. Every list
+reserves a third of its places for each group. A stranger who sends many
+requests therefore cannot push out or hide who was approved or removed. Play
+through the Console Bridge is not recorded. A damaged file is set aside as
+`activity.damaged.json`. Delete both files while GameLink is stopped to clear
+the history.
 
 ## Known limitations and risks (read these)
 

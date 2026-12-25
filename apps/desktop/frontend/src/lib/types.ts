@@ -323,6 +323,8 @@ export interface HostGame {
   legacyAgent?: boolean;
   canCopyInvitation?: boolean;
   pending?: PendingDevice[];
+  /** Whether the node's agent can change devices and invitations for this app. */
+  manageable?: boolean;
   /** Missing or null if the node reports only how many there are. */
   devices?: HostedDevice[] | null;
   /** When the current invitation stops working. */

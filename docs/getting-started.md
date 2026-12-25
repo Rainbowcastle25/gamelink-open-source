@@ -42,7 +42,8 @@ GameLink can use a folder at a time.
    the game and enter its port. For any other game, choose **Other** and enter
    the port and protocol from the server's settings. GameLink shares that one
    port, so games that need several ports, or that find servers only on the
-   local network, do not work. The server must accept traffic on
+   local network, do not work. Remove games added as **Other** before you go
+   back to GameLink 0.2.0, which stops all hosting when it finds one. The server must accept traffic on
    `127.0.0.1` on that PC. Desktop hosting uses the single-port forwarding
    path and does not enable the Android Console Bridge.
 3. Open **Dashboard** → **Your Servers** or **Servers**. Choose **Copy
