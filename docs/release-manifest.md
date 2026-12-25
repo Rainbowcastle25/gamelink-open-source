@@ -171,8 +171,9 @@ environment secrets. Keep the tag ruleset that blocks updating and deleting
 The pipeline passes the checked-in Minisign public key lines as
 `GAMELINK_UPDATE_PUBLIC_KEYS` to both the agent and desktop builds. It injects
 the checked-in Tauri key as `plugins.updater.pubkey` at build and bundle time.
-Both workflows pin Actions to full commit SHAs. The build runner checks
-SHA-256 digests for the fixed-release packaging downloads. The preflight
+Both workflows pin Actions to full commit SHAs. The build restores no caches,
+because other CI jobs can write them. The build runner checks SHA-256 digests
+for the Zig compiler and the fixed-release packaging downloads. The preflight
 rechecks the two signer executables and inspects the AppImage, installer
 payload and the raw and Debian-packaged agent binaries for the selected
 pins. The signing runner rechecks the signer hashes and verifies each

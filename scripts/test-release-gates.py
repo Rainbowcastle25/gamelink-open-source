@@ -341,6 +341,24 @@ class ReleaseGates(unittest.TestCase):
         self.assertEqual(re.findall(r"-tags (.*?) -buildmode", desktop), ['"$(tr -d \'\\r\\n\' < build-tags.txt)"'])
         self.assertEqual(release_sbom.go_tags("desktop"), base)
 
+    def test_release_jobs_restore_no_shared_cache(self):
+        """Ordinary CI jobs can write the caches that a tag build could restore."""
+        workflows = release.ROOT / ".github/workflows"
+        for name in ("release.yml", "sign-release.yml", "apt-repo.yml", "reproducible.yml"):
+            with self.subTest(workflow=name):
+                steps = re.split(r"^      - ", (workflows / name).read_text(), flags=re.M)[1:]
+                self.assertTrue(steps)
+                for step in steps:
+                    if not (action := re.match(r"uses: (\S+)", step)):
+                        continue
+                    self.assertRegex(action[1], r"^[\w-]+/[\w-]+@[0-9a-f]{40}$")
+                    # setup-zig restores the compiler itself, whatever its inputs say.
+                    self.assertNotRegex(action[1], r"^(actions/cache|Swatinem/rust-cache|mlugg/setup-zig)@")
+                    if action[1].startswith("actions/setup-go@"):
+                        self.assertRegex(step, r"(?m)^          cache: false$")
+                    else:
+                        self.assertNotRegex(step, r"(?m)^ +cache:")
+
     def test_sbom_lists_only_shipped_packages(self):
         locked = {
             ("example", "1.0.0+build"): {"source": "registry+https://github.com/rust-lang/crates.io-index",
