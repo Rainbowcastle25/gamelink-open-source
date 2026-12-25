@@ -180,8 +180,8 @@ you gave to devices and their public keys. It never contains invitations,
 Tailcat addresses, private keys or IP addresses, and GameLink sends it nowhere:
 only the linked-node admin API returns the part about its managed games to
 someone with the admin token. Three groups are limited to the newest 200 entries
-each: join requests with their dismissals, play, and everything else. Every list
-reserves a third of its places for each group. A stranger who sends many
+each: join requests with their dismissals, play, and everything else. Every
+shortened list also keeps places for each group. A stranger who sends many
 requests therefore cannot push out or hide who was approved or removed. Play
 through the Console Bridge is not recorded. A damaged file is set aside as
 `activity.damaged.json`. Delete both files while GameLink is stopped to clear
