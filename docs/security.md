@@ -184,10 +184,13 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
    message; this is good against probing and bad for support. GameLink words its
    error as "no response from the server: it may be offline, or this device has
    not been approved for this game".
-3. **Relay metadata.** Public relays learn that key A talked to key B. Use
-   `--relay-host` to run your own DERP if that matters to you.
-4. **Public relay availability.** If the public relays are unreachable and a
-   direct path cannot be made, nobody can connect.
+3. **Relay metadata.** Public relays learn that key A talked to key B. If that
+   matters to you, [run your own relay](self-hosted-relay.md) and use
+   `--relay-host`. It is a separate public server, and anyone who finds it can
+   use its bandwidth.
+4. **Relay availability.** A game uses one relay region. If that relay is
+   unreachable, new connections fail, and so do existing ones without a direct
+   path.
 5. **Tailcat is young and the wrapper has not been hardened for hostile
    parties.** We rely on WireGuard/Tailscale's data plane for cryptography; we
    have not audited it. We validated the API behaviour from its source, and
@@ -235,7 +238,9 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
 13. **Dependency risk.** The Windows/Linux builds include Go packages; Android
     also includes pinned Rust/JNI and AndroidX/Kotlin libraries. The desktop
     ships a small React stack. Versions and license notices are in
-    [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). `chrono` is marked
+    [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), and each release
+    after 0.2.0 has a [machine-readable list](release-manifest.md#software-bill-of-materials)
+    of what it contains. `chrono` is marked
     unmaintained upstream (RUSTSEC-2026-0543). It has no known vulnerability,
     and `deny.toml` records it as an exception to the weekly audit.
 14. **Agent status heartbeat.** `gamelink-agent status` reports "running" for up

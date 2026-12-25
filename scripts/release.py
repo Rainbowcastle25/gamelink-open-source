@@ -4,6 +4,7 @@
 import argparse
 import base64
 from datetime import datetime, timezone
+import gzip
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import tomllib
 
 from release_deb import ARCHES, build_deb, check_deb_pins, deb_name
 from release_pins import check_binary_pins, check_bundle_pins
+from release_sbom import SBOM_ASSET, check_sbom, write_sbom
 from release_tools import NFPM, bundle_environment, install_signers, install_tool, sha256, verify_signers
 
 
@@ -25,6 +27,8 @@ KEYS = ROOT / "release/keys"
 SOURCE_TAG = "refs/gamelink/release-tag"
 SUMMARY_ASSET = "release-summary.txt"
 LICENSES_ASSET = "GameLink-licenses.tar.gz"
+# Releases up to this one were published without an SBOM.
+LAST_WITHOUT_SBOM = (0, 2, 0)
 SECRET_NAMES = (
     "GAMELINK_RELEASE_SIGNING_KEY",
     "TAURI_SIGNING_PRIVATE_KEY",
@@ -166,26 +170,56 @@ def agent_name(arch):
     return f"gamelink-agent-linux-{arch}"
 
 
+def write_licenses(path, epoch):
+    """Pack the license texts so that the same commit gives the same bytes."""
+    def normalize(member):
+        member.uid = member.gid = 0
+        member.uname = member.gname = ""
+        member.mtime = epoch
+        member.mode = 0o755 if member.isdir() else 0o644
+        return member
+
+    # gzip.open would store the output's file name and the current time.
+    with path.open("wb") as raw, \
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=epoch) as compressed, \
+            tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        # TarFile.add sorts the entries of each directory.
+        for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/licenses"):
+            archive.add(ROOT / name, arcname=name, filter=normalize)
+
+
+def commit_epoch(env):
+    """The commit's own time stands in for the build time in every package."""
+    return run("git", "log", "-1", "--format=%ct", env=env, capture_output=True, text=True).stdout.strip()
+
+
 def build_release(version, linux_only, work, out, tools, pins, env):
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise ValueError(f"release output directory must be empty: {out}")
 
     manifest_pins, tauri_public, _ = pins
+    epoch = commit_epoch(env)
     build_env = env | {"GAMELINK_UPDATE_PUBLIC_KEYS": " ".join(manifest_pins)}
     config = work / "tauri-release.json"
     write_json(config, {"plugins": {"updater": {"pubkey": tauri_public}}})
 
     nfpm = install_tool("nfpm", NFPM, work, work, env)
     licenses = out / LICENSES_ASSET
-    with tarfile.open(licenses, "w:gz") as archive:
-        for path in ("LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/licenses"):
-            archive.add(ROOT / path, arcname=path)
+    write_licenses(licenses, int(epoch))
+    # First, so that an unlisted package fails before the long builds.
+    write_sbom(
+        out / SBOM_ASSET, version,
+        [(agent_name(arch), arch, deb_name(version, arch)) for arch in agent_arches(linux_only)],
+        [(name, target) for _, target, _, name in bundles(version, linux_only)],
+        build_env,
+    )
 
     for arch in agent_arches(linux_only):
         binary = out / agent_name(arch)
         run("bash", "scripts/build-agent.sh", arch, binary, env=build_env)
-        build_deb(nfpm, binary, licenses, work, version, arch, out / deb_name(version, arch), build_env)
+        build_deb(nfpm, binary, licenses, work, version, arch, out / deb_name(version, arch),
+                  build_env | {"SOURCE_DATE_EPOCH": epoch})
 
     bundle_env = bundle_environment(work, build_env, windows=not linux_only)
     for _, target, bundle, name in bundles(version, linux_only):
@@ -235,10 +269,16 @@ def unsigned_assets(version, linux_only, out):
     agents = [out / agent_name(arch) for arch in agent_arches(linux_only)]
     debs = [out / deb_name(version, arch) for arch in agent_arches(linux_only)]
     payloads = sorted([*installers.values(), *agents, *debs, out / LICENSES_ASSET])
+    sbom = out / SBOM_ASSET
+    # Newer scripts still check and sign a tag from before the SBOM existed.
+    if sbom.exists() or tuple(map(int, version.partition("-")[0].split("."))) > LAST_WITHOUT_SBOM:
+        payloads = sorted([*payloads, sbom])
     if out.is_symlink() or set(out.iterdir()) != set(payloads) or any(
         path.is_symlink() or not path.is_file() or path.stat().st_size == 0 for path in payloads
     ):
         raise ValueError(f"expected only the complete set of unsigned release assets in {out}")
+    if sbom in payloads:
+        check_sbom(sbom, version, [path.name for path in (*installers.values(), *agents, *debs)])
     return installers, agents, debs, payloads
 
 
