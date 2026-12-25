@@ -1025,11 +1025,7 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                     if games.iter().any(|g| g["id"] == v["id"]) {
                         return Err(format!("a game with id {:?} already exists", text(v, "id")));
                     }
-                    let keys = if input["sealed"] == true {
-                        json!({"sealed": storage::seal(&input["keys"].to_string())?})
-                    } else {
-                        input["keys"].clone()
-                    };
+                    let keys = key_file(&input["keys"], input["sealed"] == true)?;
                     let key_path = dir.join("keys").join(format!("{}.json", text(v, "id")));
                     save(key_path.to_str().ok_or("invalid path")?, &keys)?;
                     games.push(v.clone());
@@ -1086,7 +1082,9 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                         return Err("game settings changed; try again".into());
                     }
                     let key_path = dir.join("keys").join(format!("{id}.json"));
-                    let keys = checked_current_keys(&key_path, &id, &input["expectedKeys"], false)?;
+                    let sealed = input["sealed"] == true;
+                    let keys =
+                        checked_current_keys(&key_path, &id, &input["expectedKeys"], sealed)?;
                     let replacement = &input["keys"];
                     pure::check_invite_expiry(&replacement["expiresAt"])?;
                     if g["knockEnabled"] != true {
@@ -1096,7 +1094,8 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                         save(&path, &cfg)?;
                     }
                     if replacement != &keys {
-                        save(key_path.to_str().ok_or("invalid path")?, replacement)?;
+                        let stored = key_file(replacement, sealed)?;
+                        save(key_path.to_str().ok_or("invalid path")?, &stored)?;
                     }
                     saved = true;
                 }
@@ -1150,6 +1149,29 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                         }
                     }
                 }
+                "rename" => {
+                    let public = check("identity.public_key", json!({"text":input["publicKey"]}))?;
+                    let label = text(&input, "label").trim().to_owned();
+                    display("label", &label, 64, false)?;
+                    let game = array(&mut cfg["games"])
+                        .iter_mut()
+                        .find(|g| g["id"] == id)
+                        .ok_or_else(|| format!("no game with id {id:?}"))?;
+                    // A hand-edited file can list one key several times.
+                    for device in array(&mut game["devices"])
+                        .iter_mut()
+                        .filter(|d| d["publicKey"] == public)
+                    {
+                        device["label"] = json!(label);
+                        result = device.clone();
+                    }
+                    if result.is_null() {
+                        return Err(format!(
+                            "device {} is not approved for {id:?}",
+                            public.as_str().unwrap_or("")
+                        ));
+                    }
+                }
                 "sync_managed" => {
                     result = sync_managed(dir, &mut cfg, &input)?;
                     saved = true;
@@ -1162,6 +1184,15 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
             Ok(result)
         }
         _ => Err("unknown config method".into()),
+    }
+}
+/// A game's keys as they are stored: protected by the desktop's user account,
+/// or as they are on a server, where only the file's owner can read them.
+fn key_file(keys: &Value, sealed: bool) -> Result<Value, String> {
+    if sealed {
+        Ok(json!({"sealed": storage::seal(&keys.to_string())?}))
+    } else {
+        Ok(keys.clone())
     }
 }
 fn checked_current_keys(
@@ -2683,6 +2714,95 @@ mod behaviour {
         assert!(mutate(&dir, "revoke", id, json!({"publicKey":KEY_A}))
             .unwrap_err()
             .contains("is not approved"));
+    }
+
+    #[test]
+    fn renaming_changes_only_the_label_of_an_approved_device() {
+        let (_root, dir) = fresh_agent();
+        add_game(&dir, json!({"type":"factorio"})).unwrap();
+        approve(&dir, "factorio", KEY_B, "Sam").unwrap();
+        let before = load(&dir).unwrap()["games"][0].clone();
+        let rename = |key: &str, label: &str| {
+            mutate(
+                &dir,
+                "rename",
+                "factorio",
+                json!({"publicKey":key,"label":label}),
+            )
+        };
+        assert_eq!(rename(KEY_B, "  Sam's PC ").unwrap()["label"], "Sam's PC");
+        let mut after = load(&dir).unwrap()["games"][0].clone();
+        assert_eq!(after["devices"][0]["label"], "Sam's PC");
+        after["devices"][0]["label"] = json!("Sam");
+        assert_eq!(after, before);
+        // Approving again keeps the old name; renaming can clear it.
+        assert_eq!(rename(KEY_B, "").unwrap()["label"], "");
+
+        assert!(rename(KEY_B, &"x".repeat(65)).is_err());
+        assert!(rename(KEY_B, "two\nlines").is_err());
+        let stranger = format!("nodekey:{:064x}", 7);
+        let error = rename(&stranger, "Eve").unwrap_err();
+        assert!(error.contains("is not approved"), "{error}");
+        assert_eq!(rows_of(&dir), 1, "a rename must never approve a device");
+        assert!(mutate(
+            &dir,
+            "rename",
+            "gone",
+            json!({"publicKey":KEY_B,"label":"x"})
+        )
+        .is_err());
+    }
+
+    fn rows_of(dir: &Path) -> usize {
+        load(dir).unwrap()["games"][0]["devices"]
+            .as_array()
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn a_protected_identity_is_replaced_and_stays_protected() {
+        let (_root, dir) = fresh_agent();
+        let game = json!({"id":"one","name":"One","type":"factorio","protocol":"udp","tunnelPort":34197,"dest":"127.0.0.1:34197","devices":[]});
+        mutate(
+            &dir,
+            "add",
+            "",
+            json!({"value":game,"keys":keys(),"sealed":true}),
+        )
+        .unwrap();
+        approve(&dir, "one", KEY_B, "Sam").unwrap();
+        let path = dir.join("keys/one.json");
+        let load_keys = || {
+            dispatch(
+                "config.keys_load",
+                json!({"id":"one","path":path,"sealed":true}),
+            )
+            .unwrap()["keys"]
+                .clone()
+        };
+        let old = load_keys();
+        let mut new = old.clone();
+        new["presharedKey"] = json!(format!("privkey:{}", "7".repeat(64)));
+        let rotate = |expected: &Value, new: &Value| {
+            mutate(
+                &dir,
+                "invite",
+                "one",
+                json!({"expectedGame":game,"expectedKeys":expected,"keys":new,"sealed":true}),
+            )
+        };
+        rotate(&old, &new).unwrap();
+        let stored = fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("\"sealed\": \"gls1:"), "{stored}");
+        assert!(!stored.contains("privateKey"), "{stored}");
+        assert_eq!(load_keys(), new);
+        assert_eq!(rows_of(&dir), 1, "approvals are kept");
+        // Someone else replaced it first.
+        assert_eq!(
+            rotate(&old, &old).unwrap_err(),
+            "game identity changed; try again"
+        );
     }
 
     #[test]

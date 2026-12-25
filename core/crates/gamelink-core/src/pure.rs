@@ -336,6 +336,25 @@ pub fn check_invite_expiry(expires_at: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The longest time an invitation can be limited to from an app: a year.
+pub const MAX_EXPIRY_HOURS: i64 = 366 * 24;
+
+/// When an invitation made now stops working. Null means never.
+pub fn invite_expiry(hours: &Value) -> Result<Value, String> {
+    if hours.is_null() {
+        return Ok(Value::Null);
+    }
+    let hours = hours
+        .as_i64()
+        .filter(|hours| (1..=MAX_EXPIRY_HOURS).contains(hours))
+        .ok_or("choose an invitation lifetime from one hour to a year")?;
+    let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
+    let expiry = now + chrono::TimeDelta::hours(hours);
+    Ok(json!(
+        expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    ))
+}
+
 fn invite_fields(v: &Value) -> Result<(), String> {
     let b = number(v, "consoleBridge");
     if !(0..=1).contains(&b) {
@@ -708,6 +727,26 @@ mod tests {
             "security.display",
             json!({"field":"name","text":text,"maxRunes":10,"required":true}),
         )
+    }
+
+    #[test]
+    fn invitation_lifetimes_are_bounded_and_count_from_now() {
+        assert_eq!(invite_expiry(&Value::Null), Ok(Value::Null));
+        let day = invite_expiry(&json!(24)).unwrap();
+        let ends = chrono::DateTime::parse_from_rfc3339(day.as_str().unwrap()).unwrap();
+        let left = ends.to_utc() - chrono::DateTime::from(std::time::SystemTime::now());
+        assert!((23 * 60 + 58..=24 * 60).contains(&left.num_minutes()));
+        assert_eq!(check_invite_expiry(&day), Ok(()));
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(8785),
+            json!(1.5),
+            json!("24"),
+            json!(true),
+        ] {
+            assert!(invite_expiry(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -193,6 +193,11 @@ impl Store {
         Ok(())
     }
 
+    /// Keys the host turned away since the invitation was last rotated.
+    pub fn dismissed(&self, game: &str) -> Option<&BTreeMap<String, DateTime<Utc>>> {
+        self.games.get(game).map(|requests| &requests.dismissed)
+    }
+
     /// A copy holding only dismissals, for hosts which keep pending requests
     /// in memory but must remember dismissals across restarts.
     pub fn dismissals(&self) -> Self {

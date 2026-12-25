@@ -5,6 +5,7 @@ use crate::{
     self_update, Cli, Result, VERSION,
 };
 use gamelink_core::{
+    history::{self, History},
     requests::{server_fingerprint, Scope},
     update::valid_release_version,
 };
@@ -313,6 +314,12 @@ pub const LEFT_BEHIND: &str =
 const UNKNOWN_GAME: &str = "unknown or disabled managed game";
 const CHANGED_GAME: &str = "the selected game identity has changed";
 const NOT_PENDING: &str = "request is no longer pending for that device and game";
+const NOT_APPROVED: &str = "that device is not approved for this game";
+
+/// Devices named in one status answer. The desktop reads at most 1 MiB, so a
+/// node with more than this shows counts and is managed from the command line.
+const MAX_LISTED_DEVICES: usize = 1024;
+const MAX_ACTIVITY: usize = 100;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -377,6 +384,12 @@ impl Host {
         }
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/v1/host/status") => {}
+            ("GET", "/v2/host/activity") => {
+                return self
+                    .activity()
+                    .map(|value| (200, value))
+                    .map_err(|_| (500, "Could not read the activity history".into()))
+            }
             ("POST", "/v2/host/update") => {
                 return request_update(&request.body, self_update::queue)
             }
@@ -389,6 +402,9 @@ impl Host {
                 "POST",
                 "/v2/host/import"
                 | "/v2/host/invitation"
+                | "/v2/host/invitation/replace"
+                | "/v2/host/devices/revoke"
+                | "/v2/host/devices/rename"
                 | "/v2/host/requests/approve"
                 | "/v2/host/requests/dismiss",
             ) => {
@@ -397,17 +413,21 @@ impl Host {
                 let result = match request.path.as_str() {
                     "/v2/host/import" => self.import(&body),
                     "/v2/host/invitation" => self.invitation(&body),
+                    "/v2/host/invitation/replace" => self.replace_invitation(&body),
+                    "/v2/host/devices/revoke" => self.change_device(&body, "revoke"),
+                    "/v2/host/devices/rename" => self.change_device(&body, "rename"),
                     "/v2/host/requests/approve" => self.resolve_request(&body, true),
                     _ => self.resolve_request(&body, false),
                 };
                 // Only fixed selection errors are specific; others stay generic.
                 return result.map(|value| (200, value)).map_err(|error| {
-                    let message =
-                        if [UNKNOWN_GAME, CHANGED_GAME, NOT_PENDING].contains(&error.as_str()) {
-                            error
-                        } else {
-                            "Could not complete the action for the selected enabled game".into()
-                        };
+                    let message = if [UNKNOWN_GAME, CHANGED_GAME, NOT_PENDING, NOT_APPROVED]
+                        .contains(&error.as_str())
+                    {
+                        error
+                    } else {
+                        "Could not complete the action for the selected enabled game".into()
+                    };
                     (400, message)
                 });
             }
@@ -417,7 +437,11 @@ impl Host {
                 | "/v1/host/refresh"
                 | "/v2/host/import"
                 | "/v2/host/update"
+                | "/v2/host/activity"
                 | "/v2/host/invitation"
+                | "/v2/host/invitation/replace"
+                | "/v2/host/devices/revoke"
+                | "/v2/host/devices/rename"
                 | "/v2/host/requests/approve"
                 | "/v2/host/requests/dismiss",
             ) => return Err((405, "Unsupported host request method".into())),
@@ -464,6 +488,12 @@ impl Host {
         let pending = requests::load(&self.dir)
             .map(|store| store.list(&scopes, chrono::Utc::now()))
             .unwrap_or_default();
+        // Without a readable history only the times are missing.
+        let history = self.history().unwrap_or_default();
+        let list_devices = games()
+            .map(|game| rows(&game["devices"]).len())
+            .sum::<usize>()
+            <= MAX_LISTED_DEVICES;
         let games: Vec<_> = games().map(|game| {
             let id = s(game, "id");
             let status = rows(&self.statuses).iter().find(|v| v["gameId"] == game["id"]);
@@ -474,14 +504,20 @@ impl Host {
             } else {
                 ("unknown", "Click Refresh to check the Panel")
             };
-            let key = invitations::load_keys(&self.dir, id)
-                .and_then(|keys| game_fingerprint(&keys)).map_or(Value::Null, Value::from);
+            let keys = invitations::load_keys(&self.dir, id);
+            let expires_at = keys.as_ref().map_or(Value::Null, |keys| keys["expiresAt"].clone());
+            let key = keys.and_then(|keys| game_fingerprint(&keys)).map_or(Value::Null, Value::from);
+            let devices = list_devices.then(|| rows(&game["devices"]).iter().map(|device| {
+                let key = s(device, "publicKey");
+                json!({"publicKey":key,"label":s(device, "label"),"lastConnected":history.last_connected(id, key)})
+            }).collect::<Vec<_>>());
             let pending: Vec<_> = pending.iter().filter(|request| request["game"] == id)
                 .map(|request| json!({"id":request["id"],"publicKey":request["publicKey"],"lastSeen":request["lastSeen"]}))
                 .collect();
             json!({
                 "id":id,"name":game["name"],"type":game["type"],"proto":game["protocol"],"port":game["tunnelPort"],
                 "disabled":game["disabled"]==true,"approvedDevices":rows(&game["devices"]).len(),
+                "devices":devices,"expiresAt":expires_at,
                 "state":state,"detail":detail,"serverFingerprint":key,
                 "canCopyInvitation":scopes.contains_key(id) && !key.is_null(),"pending":pending
             })
@@ -492,15 +528,77 @@ impl Host {
         }))
     }
 
-    fn selected_game(&self, body: &Value) -> Result<(Value, Value)> {
+    fn history(&self) -> Result<History> {
+        History::load(&self.dir.join(history::FILE))
+    }
+
+    /// What happened to the games this API manages, newest first.
+    fn activity(&self) -> Result<Value> {
         let cfg = self.cli().load()?;
-        let game = rows(&cfg["games"])
+        let ids: Vec<_> = rows(&cfg["games"])
             .iter()
-            .find(|game| game["id"] == body["gameId"] && managed(game) && game["disabled"] != true)
-            .ok_or(UNKNOWN_GAME)?;
-        let keys = invitations::load_keys(&self.dir, s(game, "id"))?;
+            .filter(|game| managed(game))
+            .map(|game| s(game, "id"))
+            .collect();
+        let history = self.history()?;
+        Ok(json!({"activity":history.newest(MAX_ACTIVITY, |id| ids.contains(&id))}))
+    }
+
+    fn managed_game(&self, body: &Value) -> Result<Value> {
+        rows(&self.cli().load()?["games"])
+            .iter()
+            .find(|game| game["id"] == body["gameId"] && managed(game))
+            .cloned()
+            .ok_or_else(|| UNKNOWN_GAME.into())
+    }
+
+    fn enabled_game(&self, body: &Value) -> Result<(Value, Value)> {
+        let game = self.managed_game(body)?;
+        if game["disabled"] == true {
+            return Err(UNKNOWN_GAME.into());
+        }
+        let keys = invitations::load_keys(&self.dir, s(&game, "id"))?;
+        Ok((game, keys))
+    }
+
+    fn selected_game(&self, body: &Value) -> Result<(Value, Value)> {
+        let (game, keys) = self.enabled_game(body)?;
         pure::check_invite_expiry(&keys["expiresAt"])?;
-        Ok((game.clone(), keys))
+        Ok((game, keys))
+    }
+
+    /// Unlike a grant, this also works on a disabled or expired game: taking
+    /// access away must not depend on whether the game can be played right now.
+    fn change_device(&self, body: &Value, action: &str) -> Result<Value> {
+        let game = self.managed_game(body)?;
+        // The fingerprint shows that the owner chose this game on this node.
+        Self::check_selection(&invitations::load_keys(&self.dir, s(&game, "id"))?, body)?;
+        if !rows(&game["devices"])
+            .iter()
+            .any(|device| device["publicKey"] == body["publicKey"])
+        {
+            return Err(NOT_APPROVED.into());
+        }
+        self.cli().mutate(
+            action,
+            json!({"id":game["id"],"publicKey":body["publicKey"],"label":body["label"]}),
+        )?;
+        Ok(json!({}))
+    }
+
+    /// Works after expiry too, because that is when a new one is needed most.
+    fn replace_invitation(&self, body: &Value) -> Result<Value> {
+        let (game, keys) = self.enabled_game(body)?;
+        Self::check_selection(&keys, body)?;
+        let expires_at = pure::invite_expiry(&body["expiresInHours"])?;
+        let new = invitations::replacement(&keys, expires_at)?;
+        // Fail before anything changed if the new identity cannot be shared.
+        invitations::encode(&game, &new, s(&game, "name"), "", false)?;
+        self.cli().mutate(
+            "invite",
+            json!({"id":game["id"],"expectedGame":game,"expectedKeys":keys,"keys":new}),
+        )?;
+        Ok(json!({}))
     }
 
     fn check_selection(keys: &Value, body: &Value) -> Result<()> {
@@ -634,6 +732,234 @@ mod tests {
         assert!(!echoed.contains(&token), "{echoed}");
         assert_eq!(host.checked_at, "");
     }
+    const KEY_A: &str = "nodekey:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const KEY_B: &str = "nodekey:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// Two managed games and one added by hand, with a scripted bridge.
+    fn managed_host() -> (tempfile::TempDir, Host, bridge::fake::Installed) {
+        let fake = bridge::fake::install(|request| match s(request, "method") {
+            // Stands in for deriving the public key, so that a new private key
+            // has a new fingerprint.
+            "server_public_key" => {
+                let hash = gamelink_core::requests::identity(&request["keys"]);
+                Ok(json!(format!("nodekey:{hash}")))
+            }
+            "generate" => Ok(json!({"privateKey":"privkey:new","presharedKey":"new"})),
+            "address" => Ok(json!("tcAddress")),
+            method => Err(format!("unexpected {method}")),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let device = |key: &str, label: &str| json!({"publicKey":key,"label":label,"approvedAt":"2026-01-01T00:00:00Z"});
+        let game = |id: &str, origin: &str| {
+            json!({"id":id,"name":format!("{id} name"),"type":"minecraft-java","protocol":"tcp",
+                "tunnelPort":25565,"dest":"127.0.0.1:25565","origin":origin,
+                "devices":[device(KEY_A, "Sam"), device(KEY_B, "Kim")]})
+        };
+        let games = [game("one", "panel"), game("two", "panel"), game("mine", "")];
+        let config = json!({"version":1,"games":games});
+        storage::write_atomic(
+            &dir.path().join("agent.json"),
+            config.to_string().as_bytes(),
+        )
+        .unwrap();
+        for game in &games {
+            write_game_keys(dir.path(), s(game, "id"), Value::Null);
+        }
+        let host = Host {
+            dir: dir.path().to_owned(),
+            path: dir.path().join("host.json"),
+            token: "test-token".repeat(8),
+            checked_at: String::new(),
+            statuses: json!([]),
+        };
+        (dir, host, fake)
+    }
+
+    fn write_game_keys(dir: &Path, id: &str, expires_at: Value) {
+        let region = json!({"RegionID":900,"RegionCode":"custom","RegionName":"Custom",
+            "Nodes":[{"Name":"900a","RegionID":900,"HostName":"derp.example.com"}]});
+        let keys = json!({"privateKey":format!("privkey:{id}"),"presharedKey":"psk","region":region,
+            "created":"2026-01-01T00:00:00Z","expiresAt":expires_at});
+        let path = dir.join("keys").join(format!("{id}.json"));
+        storage::write_atomic(&path, keys.to_string().as_bytes()).unwrap();
+    }
+
+    fn ask(host: &mut Host, method: &str, path: &str, body: Value) -> ApiResult<Value> {
+        let request = Request {
+            method: method.into(),
+            path: path.into(),
+            authorization: format!("Bearer {}", host.token),
+            origin: false,
+            body: body.to_string().into_bytes(),
+        };
+        host.handle(request).map(|(code, value)| {
+            assert_eq!(code, 200);
+            value
+        })
+    }
+
+    fn status(host: &mut Host, id: &str) -> Value {
+        let snapshot = ask(host, "GET", "/v1/host/status", Value::Null).unwrap();
+        let game = rows(&snapshot["games"]).iter().find(|g| g["id"] == id);
+        game.cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn devices_are_listed_renamed_and_removed_on_the_chosen_game_only() {
+        let (dir, mut host, _fake) = managed_host();
+        let game = status(&mut host, "one");
+        assert_eq!(game["approvedDevices"], 2);
+        assert_eq!(
+            game["devices"][0],
+            json!({"publicKey":KEY_A,"label":"Sam","lastConnected":null})
+        );
+        let print = &game["serverFingerprint"];
+        let body =
+            json!({"gameId":"one","serverFingerprint":print,"publicKey":KEY_A,"label":"Sam's PC"});
+        ask(&mut host, "POST", "/v2/host/devices/rename", body.clone()).unwrap();
+        assert_eq!(status(&mut host, "one")["devices"][0]["label"], "Sam's PC");
+        ask(&mut host, "POST", "/v2/host/devices/revoke", body.clone()).unwrap();
+        let left = status(&mut host, "one")["devices"].clone();
+        assert_eq!(rows(&left).len(), 1);
+        assert_eq!(left[0]["publicKey"], KEY_B);
+        assert_eq!(status(&mut host, "two")["approvedDevices"], 2);
+
+        for path in ["/v2/host/devices/rename", "/v2/host/devices/revoke"] {
+            let error = ask(&mut host, "POST", path, body.clone()).unwrap_err();
+            assert_eq!(error, (400, NOT_APPROVED.into()));
+            // Chosen from a list that is out of date or belongs to another node.
+            let mut stale = body.clone();
+            stale["publicKey"] = json!(KEY_B);
+            stale["serverFingerprint"] = json!("0".repeat(64));
+            let error = ask(&mut host, "POST", path, stale.clone()).unwrap_err();
+            assert_eq!(error, (400, CHANGED_GAME.into()));
+            // Games that Refresh did not register stay out of reach.
+            stale["gameId"] = json!("mine");
+            let error = ask(&mut host, "POST", path, stale).unwrap_err();
+            assert_eq!(error, (400, UNKNOWN_GAME.into()));
+            assert_eq!(ask(&mut host, "GET", path, Value::Null).unwrap_err().0, 405);
+        }
+        let cfg = host.cli().load().unwrap();
+        assert_eq!(rows(&cfg["games"][2]["devices"]).len(), 2);
+        drop(dir);
+    }
+
+    #[test]
+    fn access_can_be_removed_from_a_disabled_or_expired_game() {
+        let (dir, mut host, _fake) = managed_host();
+        write_game_keys(dir.path(), "one", json!("2026-01-02T00:00:00Z"));
+        host.cli()
+            .mutate(
+                "set_disabled",
+                json!({"id":"one","value":{"disabled":true}}),
+            )
+            .unwrap();
+        let game = status(&mut host, "one");
+        assert_eq!(game["expiresAt"], "2026-01-02T00:00:00Z");
+        let body =
+            json!({"gameId":"one","serverFingerprint":game["serverFingerprint"],"publicKey":KEY_A});
+        ask(&mut host, "POST", "/v2/host/devices/revoke", body).unwrap();
+        assert_eq!(status(&mut host, "one")["approvedDevices"], 1);
+    }
+
+    #[test]
+    fn replacing_an_invitation_keeps_approvals_and_ends_the_old_identity() {
+        let (dir, mut host, _fake) = managed_host();
+        write_game_keys(dir.path(), "one", json!("2026-01-02T00:00:00Z"));
+        let game = status(&mut host, "one");
+        let path = "/v2/host/invitation/replace";
+        let mut body = json!({"gameId":"one","serverFingerprint":game["serverFingerprint"]});
+        for hours in [json!(0), json!("24"), json!(1_000_000)] {
+            body["expiresInHours"] = hours;
+            assert_eq!(
+                ask(&mut host, "POST", path, body.clone()).unwrap_err().0,
+                400
+            );
+        }
+        assert_eq!(status(&mut host, "one"), game, "nothing changed");
+
+        body["expiresInHours"] = json!(24);
+        // The invitation itself is only ever returned by the copy request.
+        assert_eq!(
+            ask(&mut host, "POST", path, body.clone()).unwrap(),
+            json!({})
+        );
+        let new = status(&mut host, "one");
+        assert_ne!(new["serverFingerprint"], game["serverFingerprint"]);
+        assert_eq!(new["devices"], game["devices"]);
+        assert!(pure::check_invite_expiry(&new["expiresAt"]).is_ok());
+        assert_eq!(new["canCopyInvitation"], true);
+        // A second press on the old button must not replace it again.
+        let error = ask(&mut host, "POST", path, body.clone()).unwrap_err();
+        assert_eq!(error, (400, CHANGED_GAME.into()));
+
+        body["serverFingerprint"] = new["serverFingerprint"].clone();
+        body["expiresInHours"] = Value::Null;
+        ask(&mut host, "POST", path, body.clone()).unwrap();
+        assert_eq!(status(&mut host, "one")["expiresAt"], Value::Null);
+        body["gameId"] = json!("mine");
+        assert_eq!(
+            ask(&mut host, "POST", path, body).unwrap_err(),
+            (400, UNKNOWN_GAME.into())
+        );
+    }
+
+    #[test]
+    fn activity_covers_only_managed_games() {
+        let (dir, mut host, _fake) = managed_host();
+        let empty = ask(&mut host, "GET", "/v2/host/activity", Value::Null).unwrap();
+        assert_eq!(empty, json!({"activity":[]}));
+        let mut history = History::default();
+        let (none, store) = Default::default();
+        let sessions = [(
+            "one".to_owned(),
+            [(KEY_A.to_owned(), chrono::Utc::now())].into(),
+        )]
+        .into();
+        history.observe(&[], &none, &store, &Default::default(), chrono::Utc::now());
+        let cfg = host.cli().load().unwrap();
+        let games = rows(&cfg["games"]);
+        history.observe(games, &none, &store, &sessions, chrono::Utc::now());
+        history.save(&dir.path().join(history::FILE)).unwrap();
+
+        let answer = ask(&mut host, "GET", "/v2/host/activity", Value::Null).unwrap();
+        let entries = rows(&answer["activity"]);
+        assert_eq!(entries.len(), 7, "{answer}");
+        assert!(entries.iter().all(|entry| entry["game"] != "mine"));
+        assert!(entries.iter().any(|entry| entry["kind"] == "connected"));
+        let devices = status(&mut host, "one")["devices"].clone();
+        assert!(devices[0]["lastConnected"].is_string());
+        assert!(devices[1]["lastConnected"].is_null());
+        assert_eq!(
+            ask(&mut host, "POST", "/v2/host/activity", json!({}))
+                .unwrap_err()
+                .0,
+            405
+        );
+    }
+
+    #[test]
+    fn a_node_with_very_many_devices_reports_only_their_number() {
+        let (dir, mut host, _fake) = managed_host();
+        let mut cfg = host.cli().load().unwrap();
+        for game in cfg["games"].as_array_mut().unwrap() {
+            for n in 0..510 {
+                let device = json!({"publicKey":format!("nodekey:{n:064x}"),"label":""});
+                game["devices"].as_array_mut().unwrap().push(device);
+            }
+        }
+        storage::write_atomic(&dir.path().join("agent.json"), cfg.to_string().as_bytes()).unwrap();
+        assert!(status(&mut host, "one")["devices"].is_array());
+        cfg["games"][0]["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"publicKey":KEY_A,"label":""}));
+        storage::write_atomic(&dir.path().join("agent.json"), cfg.to_string().as_bytes()).unwrap();
+        let game = status(&mut host, "one");
+        assert_eq!(game["devices"], Value::Null);
+        assert_eq!(game["approvedDevices"], 513);
+    }
+
     #[test]
     fn games_left_at_another_panel_address_are_logged_and_shown() {
         let dir = tempfile::tempdir().unwrap();

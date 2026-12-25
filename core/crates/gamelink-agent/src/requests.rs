@@ -42,7 +42,7 @@ pub fn publish(
     dir: &Path,
     scopes: &BTreeMap<String, Scope>,
     running: &BTreeMap<String, String>,
-) -> Result<()> {
+) -> Result<Store> {
     let _lock = lock(dir)?;
     let existing = load(dir)?;
     let batches = if running.is_empty() {
@@ -56,7 +56,7 @@ pub fn publish(
     if store != existing {
         save(&store, dir)?;
     }
-    Ok(())
+    Ok(store)
 }
 
 pub(crate) fn scopes<'a>(

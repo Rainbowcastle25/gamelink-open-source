@@ -3,7 +3,11 @@
 use crate::{
     bridge, config, invitations, json, log, now, pure, redact, requests, rows, s, storage, Result,
 };
-use gamelink_core::supervisor::{self, Effect, Event, ObservedGame, State};
+use gamelink_core::{
+    history::{self, History, Sessions},
+    requests::Store,
+    supervisor::{self, Effect, Event, ObservedGame, State},
+};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -13,19 +17,7 @@ use std::{
 };
 
 pub fn serve(dir: &Path, stopping: &AtomicBool, verbose: bool) -> Result<()> {
-    let mut runtime = Runtime {
-        dir,
-        state: State::default(),
-        origin: Instant::now(),
-        started: now(),
-        games: vec![],
-        request_scopes: BTreeMap::new(),
-        running_identities: BTreeMap::new(),
-        request_store_failed: false,
-        status_write_failed: false,
-        config_problem: None,
-        verbose,
-    };
+    let mut runtime = Runtime::new(dir, verbose);
     let result = runtime.run(stopping);
     // Always release resources, including a successful start whose completion
     // could not be reduced. Dropping the outer Host repeats this idempotently.
@@ -39,6 +31,18 @@ fn drain_logs() -> Result<()> {
     }
     Ok(())
 }
+/// Moves out when each device last started to play. runtime.json holds only
+/// counters.
+fn take_sessions(stats: &mut Value) -> Sessions {
+    let mut sessions = Sessions::new();
+    for (id, stats) in stats.as_object_mut().into_iter().flatten() {
+        let connected = stats.as_object_mut().and_then(|s| s.remove("connected"));
+        if let Some(Ok(connected)) = connected.map(serde_json::from_value) {
+            sessions.insert(id.clone(), connected);
+        }
+    }
+    sessions
+}
 struct Runtime<'a> {
     dir: &'a Path,
     state: State,
@@ -50,9 +54,33 @@ struct Runtime<'a> {
     request_store_failed: bool,
     status_write_failed: bool,
     config_problem: Option<String>,
+    /// The games of the last configuration, if it was valid.
+    configured: Option<Vec<Value>>,
+    requests: Store,
+    history: Option<History>,
+    history_failed: bool,
     verbose: bool,
 }
-impl Runtime<'_> {
+impl<'a> Runtime<'a> {
+    fn new(dir: &'a Path, verbose: bool) -> Self {
+        Self {
+            dir,
+            state: State::default(),
+            origin: Instant::now(),
+            started: now(),
+            games: vec![],
+            request_scopes: BTreeMap::new(),
+            running_identities: BTreeMap::new(),
+            request_store_failed: false,
+            status_write_failed: false,
+            config_problem: None,
+            configured: None,
+            requests: Store::default(),
+            history: None,
+            history_failed: false,
+            verbose,
+        }
+    }
     fn tick_ns(&self) -> i64 {
         self.origin.elapsed().as_nanos().min(i64::MAX as u128) as i64
     }
@@ -83,6 +111,10 @@ impl Runtime<'_> {
         }
         let _ = drain_logs();
         self.publish_requests();
+        // Who played since the last heartbeat. Closing the games must not depend on it.
+        if let Ok(mut stats) = bridge::call(json!({"method":"stats"})) {
+            self.record_history(&take_sessions(&mut stats));
+        }
         let out = self.reduce(Event::Shutdown)?;
         // Ending a busy game's sessions takes seconds, so end them all at once.
         // The stops below then find nothing left to wait for.
@@ -95,7 +127,12 @@ impl Runtime<'_> {
             json!({"path":self.dir.join("agent.json")}),
         );
         self.request_scopes.clear();
-        let observed = cfg.and_then(|cfg| self.observe_games(&cfg));
+        self.configured = None;
+        let observed = cfg.and_then(|cfg| {
+            let observed = self.observe_games(&cfg)?;
+            self.configured = Some(rows(&cfg["games"]).to_vec());
+            Ok(observed)
+        });
         let (event, games) = match observed {
             Err(cause) => {
                 // A partly read file must not grant anything.
@@ -231,8 +268,11 @@ impl Runtime<'_> {
         Ok(())
     }
     fn publish_requests(&mut self) {
-        let failed =
-            requests::publish(self.dir, &self.request_scopes, &self.running_identities).is_err();
+        let published = requests::publish(self.dir, &self.request_scopes, &self.running_identities);
+        let failed = published.is_err();
+        if let Ok(store) = published {
+            self.requests = store;
+        }
         if failed && !self.request_store_failed {
             log("could not publish join requests");
         }
@@ -340,10 +380,41 @@ impl Runtime<'_> {
             .insert(id.to_owned(), requests::identity(&keys));
         Ok(())
     }
+    /// The history only informs the owner, so a problem with it is logged and
+    /// never affects a game.
+    fn record_history(&mut self, sessions: &Sessions) {
+        let Some(games) = &self.configured else {
+            return; // an unusable configuration does not remove anyone
+        };
+        let path = self.dir.join(history::FILE);
+        let saved = match &mut self.history {
+            Some(history) => Ok(history),
+            none => History::load(&path).map(|loaded| none.insert(loaded)),
+        }
+        .and_then(|history| {
+            history.observe(
+                games,
+                &self.request_scopes,
+                &self.requests,
+                sessions,
+                chrono::Utc::now(),
+            );
+            history.save(&path)
+        });
+        match &saved {
+            Err(error) if !self.history_failed => log(&format!(
+                "could not save the activity history; games are not affected: {error}"
+            )),
+            Ok(()) if self.history_failed => log("the activity history is being saved again"),
+            _ => {}
+        }
+        self.history_failed = saved.is_err();
+    }
     /// Only `status` reads the file, so failing to write it, for example on a
     /// full disk, must not end anyone's session.
     fn publish(&mut self) -> Result<()> {
-        let stats = bridge::call(json!({"method":"stats"}))?;
+        let mut stats = bridge::call(json!({"method":"stats"}))?;
+        self.record_history(&take_sessions(&mut stats));
         let mut games = self.games.clone();
         for game in &mut games {
             game["stats"] = if stats[s(game, "id")].is_null() {
@@ -516,19 +587,7 @@ mod tests {
         dir
     }
     fn runtime(dir: &Path) -> Runtime<'_> {
-        Runtime {
-            dir,
-            state: State::default(),
-            origin: Instant::now(),
-            started: now(),
-            games: vec![],
-            request_scopes: BTreeMap::new(),
-            running_identities: BTreeMap::new(),
-            request_store_failed: false,
-            status_write_failed: false,
-            config_problem: None,
-            verbose: false,
-        }
+        Runtime::new(dir, false)
     }
     fn runtime_json(dir: &Path) -> Value {
         serde_json::from_slice(&fs::read(dir.join("runtime.json")).unwrap()).unwrap()
@@ -614,6 +673,86 @@ mod tests {
             .errors
             .insert("stats".into(), "bridge down".into());
         assert_eq!(rt.publish().unwrap_err(), "bridge down");
+    }
+
+    fn recorded(dir: &Path) -> Vec<String> {
+        let history = History::load(&dir.join(history::FILE)).unwrap();
+        let mut lines: Vec<_> = history
+            .newest(99, |_| true)
+            .iter()
+            .map(|entry| entry.message())
+            .collect();
+        lines.reverse();
+        lines
+    }
+
+    #[test]
+    fn access_changes_and_play_are_recorded_and_stay_out_of_runtime_json() {
+        let dir = dir_with_game(&[KEY_A]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        assert!(recorded(dir.path()).is_empty(), "nothing happened yet");
+
+        script.borrow_mut().stats =
+            json!({"x":{"active":1,"accepted":1,"connected":{KEY_A:now()}}});
+        rt.publish().unwrap();
+        let published = runtime_json(dir.path());
+        assert_eq!(published["games"][0]["stats"]["active"], 1);
+        assert!(!published.to_string().contains(KEY_A), "{published}");
+
+        // An unusable file says nothing about who has access.
+        fs::write(dir.path().join("agent.json"), "{").unwrap();
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        write_agent(dir.path(), &[KEY_A, KEY_B]);
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        write_agent(dir.path(), &[KEY_B]);
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        assert_eq!(
+            recorded(dir.path()),
+            [
+                "Started playing Game: a",
+                "Approved a for Game",
+                "Removed a from Game"
+            ]
+        );
+
+        // A new process continues from the file.
+        write_agent(dir.path(), &[]);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        assert_eq!(recorded(dir.path()).len(), 4);
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_saved_never_affects_games() {
+        let dir = dir_with_game(&[KEY_A]);
+        let path = dir.path().join(history::FILE);
+        fs::create_dir(&path).unwrap();
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        LOGGED.take();
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        assert_eq!(lifecycle(&script), ["start:\"x\":1"]);
+        assert_eq!(runtime_json(dir.path())["games"][0]["state"], "serving");
+        fs::remove_dir(&path).unwrap();
+        rt.publish().unwrap();
+        assert!(path.is_file());
+        let logged = LOGGED.take();
+        let about = |text: &str| logged.iter().filter(|line| line.contains(text)).count();
+        assert_eq!(
+            about("could not save the activity history"),
+            1,
+            "{logged:?}"
+        );
+        assert_eq!(about("history is being saved again"), 1, "{logged:?}");
     }
 
     #[test]

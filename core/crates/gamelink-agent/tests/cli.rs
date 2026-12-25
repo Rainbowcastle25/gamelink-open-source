@@ -22,7 +22,7 @@ fn ok(dir: &Path, args: &[&str]) -> Output {
 }
 fn legacy_help(text: &str) -> String {
     // Keep the frozen Go oracle for existing text; only the explicitly added
-    // host, request, invitation and update features are outside that contract.
+    // host, request, invitation, activity, rename and update features are outside that contract.
     text.replace(
         "revoke a device (a running agent ends its session; others stay connected)",
         "revoke a device (a running agent restarts that game and ends the session)",
@@ -49,9 +49,12 @@ fn legacy_help(text: &str) -> String {
     )
     .replace("  update install-apt            install the staged Debian package (root helper)\n", "")
     .replace(
-        "\nMachine-readable output: status, games list, devices list, requests list and host refresh accept --json.\n  host detect --panel-url URL --token-file PATH [--node-id N] [--out PATH] [--json]\n  host check --config PATH [--listen 127.0.0.1:8467] [--json]\nDetect exits 3 when a node decision is needed; check exits 1 if any check fails.\n",
+        "\nMachine-readable output: status, activity, games list, devices list, requests list and host refresh accept --json.\n  host detect --panel-url URL --token-file PATH [--node-id N] [--out PATH] [--json]\n  host check --config PATH [--listen 127.0.0.1:8467] [--json]\nDetect exits 3 when a node decision is needed; check exits 1 if any check fails.\n",
         "",
     )
+    .replace("  devices rename                change the name you remember a device by\n", "")
+    .replace("  activity [--game ID]          show who asked to join, was approved or removed, and played\n", "")
+    .replace("approve|revoke|rename|list", "approve|revoke|list")
     .replace("  requests list [--game ID]     list pending join requests\n", "")
     .replace("  requests approve <id|key>    approve a pending device for its game (optional --label)\n", "")
     .replace("  requests dismiss <id|key>    remove a pending request from the list\n", "")
@@ -257,6 +260,55 @@ fn migrated_admin_flow_and_private_storage() {
     ok(&dir, &["games", "remove", "survival-world"]);
     assert!(!dir.join("keys/survival-world.json").exists());
 }
+#[test]
+fn devices_are_renamed_and_activity_is_readable_without_a_running_agent() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("agent");
+    ok(&dir, &["init"]);
+    let host = "derp.example.com";
+    ok(
+        &dir,
+        &["games", "add", "--type", "factorio", "--relay-host", host],
+    );
+    let key = format!("nodekey:{}", "a".repeat(64));
+    let device = ["--game", "factorio", "--key", &key];
+    let rename = |label: &[&str]| run(&dir, &[&["devices", "rename"], &device[..], label].concat());
+    assert!(!rename(&["--label", "Sam"]).status.success());
+    ok(&dir, &[&["devices", "approve"], &device[..]].concat());
+    assert!(!rename(&[]).status.success(), "a name must be given");
+    assert!(rename(&["--label", "Sam's PC"]).status.success());
+    let listed = ok(&dir, &["devices", "list", "--json"]).stdout;
+    let listed: Value = serde_json::from_slice(&listed).unwrap();
+    assert_eq!(listed["devices"][0]["label"], "Sam's PC");
+    assert!(rename(&["--label", ""]).status.success());
+
+    let empty = ok(&dir, &["activity"]).stdout;
+    assert!(String::from_utf8_lossy(&empty).starts_with("No activity recorded."));
+    let entry = |game: &str, kind: &str, time: &str| json!({"time":time,"kind":kind,"game":game,"gameName":"Factory","publicKey":key,"label":"Sam"});
+    let history = json!({"games":{},"entries":[
+        entry("factorio", "approved", "2026-12-01T10:00:00Z"),
+        entry("factorio", "connected", "2026-12-02T10:00:00Z"),
+        entry("other", "revoked", "2026-12-03T10:00:00Z")
+    ]});
+    std::fs::write(dir.join("activity.json"), history.to_string()).unwrap();
+    let text = ok(&dir, &["activity", "--game", "factorio"]).stdout;
+    let text = String::from_utf8(text).unwrap();
+    let lines: Vec<_> = text.lines().map(str::trim_end).collect();
+    assert_eq!(
+        lines,
+        [
+            "TIME                  ACTIVITY",
+            "2026-12-02T10:00:00Z  Started playing Factory: Sam",
+            "2026-12-01T10:00:00Z  Approved Sam for Factory"
+        ]
+    );
+    let newest = ok(&dir, &["activity", "--limit", "1", "--json"]).stdout;
+    let newest: Value = serde_json::from_slice(&newest).unwrap();
+    assert_eq!(newest["activity"].as_array().unwrap().len(), 1);
+    assert_eq!(newest["activity"][0]["kind"], "revoked");
+    assert!(!run(&dir, &["activity", "--limit", "-1"]).status.success());
+}
+
 #[test]
 fn migrated_bad_inputs_and_go_flag_quirks() {
     let dir = tempfile::tempdir().unwrap();
