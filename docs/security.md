@@ -170,6 +170,20 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
   packet for Factorio and the first data sent for other games. Server checks
   and server list refreshes do not count.
 
+## Activity history
+
+Both hosts keep a history of join requests, approvals, renames, removals,
+invitation replacements and when approved devices started to play. It is stored
+in `activity.json`, next to the agent's configuration or in the desktop app's
+`hosting` folder, readable only by its owner. It contains game names, the names
+you gave to devices and their public keys. It never contains invitations,
+Tailcat addresses, private keys or IP addresses, and GameLink sends it nowhere:
+only the linked-node admin API returns the part about its managed games to
+someone with the admin token. Join requests, play and all other entries are
+limited to the newest 200 each, so a stranger who sends many requests cannot
+push out the record of who was approved or removed. Play through the Console
+Bridge is not recorded. Delete the file while GameLink is stopped to clear it.
+
 ## Known limitations and risks (read these)
 
 1. **The invitation/address is a bearer secret for the handshake.** Share it only
@@ -178,8 +192,8 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
    it without losing device approvals. Rotation closes existing sessions on
    reload. Expiry applies to the entire identity and ends all sessions at the
    deadline. All copies of that identity's invitation share the deadline.
-   On desktop, remove and recreate the game in **Host** to replace its
-   identity, then approve devices for the new game.
+   On desktop, use **Replace invitation** in **People**, for games on this PC
+   and on a linked node.
 2. **"Unauthorized" looks like "offline".** The protocol gives no rejection
    message; this is good against probing and bad for support. GameLink words its
    error as "no response from the server: it may be offline, or this device has

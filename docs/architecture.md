@@ -130,6 +130,15 @@ failing to write it is logged without affecting games. The agent collects bounde
 request batches from Go during reconciliation and persists them separately
 from status. Rotation or expiry discards requests for the retired identity.
 
+Both hosts keep an [activity history](security.md#activity-history). The
+running host is its only writer. After each pass over a valid configuration it
+compares the games, devices, identities and requests with the ones it saw last
+and records the differences. Changes made by the command line, the admin API or
+a text editor, or while the host was stopped, are therefore recorded the same
+way, and an unusable configuration records nothing. The Linux agent compares
+with each heartbeat and state change, the desktop once a second. A problem with
+the file never affects a game.
+
 ## Optional Pterodactyl host administration
 
 The [Host screen](pterodactyl.md) triggers discovery, registration, and power
@@ -242,6 +251,7 @@ does not approve a phone by itself; the host must approve its public key.
 | Android identity and invitations | app `noBackupFilesDir` | Android Keystore AES-GCM; backup disabled |
 | Host per-game keys | `keys/<id>.json` | 0600 file, 0700 config directory, atomic replacement |
 | Host pending join requests | `requests.json` | 0600 file, 0700 config directory, atomic replacement |
+| Host activity history | `activity.json` (desktop: in `hosting`) | 0600 file, 0700 config directory, atomic replacement |
 | Logs and diagnostics | app data | secrets and bridge signaling redacted |
 
 Non-Windows development builds use owner-only files instead of DPAPI.

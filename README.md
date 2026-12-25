@@ -58,8 +58,9 @@ Other games come later; see the [roadmap](docs/roadmap.md).
   **Play** does both in one click: it connects, then starts the game pointed at
   the server (Factorio and Minecraft Bedrock join by themselves; see below).
   The **Host** tab can detect a Minecraft Java world opened to LAN on this PC,
-  or share a local server by port. Use **People** to copy private invitations,
-  approve or dismiss join requests, and manage approved devices.
+  or share any local server that uses one TCP or UDP port. Use **People** to
+  copy or replace private invitations, approve or dismiss join requests, rename
+  or remove approved devices, and see who asked to join and played.
 - **Tailcat** provides the encrypted transport: WireGuard, direct UDP
   hole-punching, and a DERP relay fallback when a direct path is impossible.
 - **Android Console Bridge** is an explicit LAN-to-LAN extension for Bedrock
@@ -83,7 +84,7 @@ approved.
 | Identity | Windows device and hosted-game keys sealed with DPAPI; Android bridge key protected by Android Keystore; separate key per hosted game |
 | Desktop app | Dashboard, Servers, Host, People, Host admin, Settings; connection status with the real network path (direct or relay) and latency |
 | Resilience | Auto-reconnect with backoff, local port fallback if the preferred port is busy, diagnostics report with secrets redacted |
-| Agent CLI | `init`, `games add/list/remove`, `requests list/approve/dismiss`, `devices approve/revoke/list`, `invite`, `invite rotate`, `serve`, `status`, `update check`, `update stage` |
+| Agent CLI | `init`, `games add/list/remove`, `requests list/approve/dismiss`, `devices approve/revoke/rename/list`, `invite`, `invite rotate`, `activity`, `serve`, `status`, `update check`, `update stage` |
 | Multiple servers | Import several invitations; connect to several games at once |
 
 See [docs/getting-started.md](docs/getting-started.md) for the full tutorial.
@@ -238,9 +239,10 @@ diagnostics. GameLink is **not** "100% secure"; read the
 ## Alpha limitations
 
 - Verified with automated TCP and UDP echo/protocol tests through a real
-  Tailcat relay. **Not verified with the real game clients** (Minecraft Java,
-  Factorio, Minecraft Bedrock). See the [real-game validation matrix and test
-  procedure](docs/validation.md).
+  Tailcat relay. The maintainer has set up and tested an earlier build with a
+  Factorio server and a Minecraft Java server. **No run of the full checks with
+  the real game clients is recorded yet.** See the [real-game validation matrix
+  and test procedure](docs/validation.md).
 - The Windows desktop and Linux host agent are for PC play. Desktop hosting
   has automated tunnel and announcement coverage. The Android app is
   an experimental Bedrock console bridge; direct Xbox/PlayStation hardware,

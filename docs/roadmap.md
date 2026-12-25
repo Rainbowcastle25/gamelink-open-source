@@ -9,14 +9,24 @@ Run the [real-game validation procedure](validation.md) for Minecraft Java,
 Minecraft Bedrock on Windows, and Factorio. Record gameplay, revocation,
 reconnect after a host restart, and local-port fallback on both direct and
 forced DERP paths. Every matrix row is currently **not yet verified**.
+The maintainer has set up and tested an earlier build with a Factorio server
+and a Minecraft Java server. That run did not follow the procedure, so it does
+not fill in a row.
 
-## Near-term work in progress
+## 0.3 implementation
 
-- Knock-to-join requests
-- Rotatable and expiring invitations
-- Desktop hosting of LAN worlds with a People screen
-- Stable local ports and Minecraft server-list integration
-- Opt-in presence notifications
+- [x] Knock-to-join requests, with an optional notification for the host
+- [x] Rotatable and expiring invitations, from the command line and the app
+- [x] Desktop hosting of LAN worlds and local servers with a People screen
+- [x] Desktop hosting of any game that uses one TCP or UDP port
+- [x] Stable local ports and Minecraft server-list integration
+- [x] Opt-in presence notifications
+- [x] Host-side activity history and per-device names
+- [x] Renaming and removing devices, and replacing invitations, on a linked node
+- [x] Linux desktop app as an AppImage
+- [x] Prebuilt Linux agent binaries, `.deb` packages with systemd units and an
+  apt repository
+- [x] Signed release manifest, signatures and checksums
 
 ## 0.2 alpha implementation
 
@@ -62,10 +72,10 @@ for the ordered procedure and recording template.
 
 ## Later
 
-- Signed Windows installer and signed release checksums
-- Prebuilt Linux agent binaries and `.deb`/systemd packaging
-- Host-side activity history and per-device nicknames
-- macOS and Linux desktop clients
+- Authenticode signature for the Windows installer, so that SmartScreen stops
+  warning. This needs a code-signing certificate.
+- macOS desktop client. This needs a Mac to test on.
+- Games that need several ports, or that find servers only by LAN broadcast
 - Self-hosted DERP relay recipe, reproducible builds and an SBOM per release
 - Third-party security review of the Tailcat wrapper and console bridge
 - iOS client research only after a separate local-network permission and

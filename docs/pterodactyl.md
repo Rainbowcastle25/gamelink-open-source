@@ -185,7 +185,10 @@ card. Copying and reviewing join requests require the updated desktop and
 Linux agent. Your friend imports the invitation and clicks **Join** to request access.
 In **People**, review the request for that game, confirm the device's public
 key, and approve it, or dismiss it. Dismissal on the node needs the updated
-agent. The desktop manages one connected node at a time. Use **Active saved
+agent. **People** also lists the devices approved for each game on the node,
+where you can rename or revoke one, and **Replace invitation** gives a game a
+new invitation with an optional end date. An agent older than 0.3.0 reports
+only how many devices are approved. The desktop manages one connected node at a time. Use **Active saved
 host** in **Host admin** to switch between saved connections. Add a new
 endpoint with its own administrator token. **Remove host** forgets the shown
 connection and its token on this PC; it does not contact the server.
@@ -212,21 +215,31 @@ The agent logs the reason, and `POST /v1/host/refresh` returns it with HTTP 502
 as `{"error":"Refresh failed: <reason>. Previous registrations were kept."}`.
 Changes made in
 Pterodactyl between refreshes are intentionally not synchronized. To revoke
-access immediately between refreshes, use the existing local device-revocation
-commands or stop the agent. Rotating the host admin token requires restarting
+access between refreshes, use **Revoke** in **People** or `gamelink-agent devices
+revoke` on the node. Rotating the host admin token requires restarting
 the agent and updating the desktop connection.
 
 The authenticated interface serves cached status and pending join requests at
 `GET /v1/host/status` and explicit Refresh at `POST /v1/host/refresh`. Status
-identifies each game's server key by a one-way fingerprint. The following POST
-routes apply to enabled managed games and require the fingerprint of the game's
-current identity.
+identifies each game's server key by a one-way fingerprint. It names the
+approved devices of managed games, unless the node has more than 1,024 of them.
+`GET /v2/host/activity` returns the newest 100 entries of the
+[activity history](security.md#activity-history) for managed games. The following
+POST routes apply to managed games and require the fingerprint of the game's
+current identity. Except for removing and renaming devices, the game must be
+enabled.
 
 - `/v2/host/invitation` copies an invitation and enables join requests without
   granting access.
 - `/v2/host/requests/approve` approves a pending device.
 - `/v2/host/requests/dismiss` dismisses a pending request.
 - `/v2/host/import` approves the importing device and returns its invitation.
+- `/v2/host/invitation/replace` gives the game a new identity and keeps its
+  approvals. `expiresInHours` limits it to that time, from one hour to 366 days.
+  The answer does not contain the invitation.
+- `/v2/host/devices/revoke` removes an approved device. The agent ends its
+  sessions within a few seconds.
+- `/v2/host/devices/rename` changes the name of an approved device.
 
 These actions require an updated desktop and agent. The agent rejects the
 previous `/v1` routes for these actions. The admin token also authorizes
