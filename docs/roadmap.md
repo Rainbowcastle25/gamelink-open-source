@@ -27,6 +27,8 @@ not fill in a row.
 - [x] Prebuilt Linux agent binaries, `.deb` packages with systemd units and an
   apt repository
 - [x] Signed release manifest, signatures and checksums
+- [x] An SBOM per release and a reproducible Linux agent build
+- [x] [Recipe for a self-hosted relay](self-hosted-relay.md)
 
 ## 0.2 alpha implementation
 
@@ -76,7 +78,10 @@ for the ordered procedure and recording template.
   warning. This needs a code-signing certificate.
 - macOS desktop client. This needs a Mac to test on.
 - Games that need several ports, or that find servers only by LAN broadcast
-- Self-hosted DERP relay recipe, reproducible builds and an SBOM per release
+- Reproducible desktop installers, and a list of the Ubuntu libraries inside the
+  AppImage
+- Using a self-hosted relay for games hosted from the desktop app or registered
+  from Pterodactyl, and moving a game to another relay without adding it again
 - Third-party security review of the Tailcat wrapper and console bridge
 - iOS client research only after a separate local-network permission and
   background-networking design; no iOS bridge is currently planned for 0.2
