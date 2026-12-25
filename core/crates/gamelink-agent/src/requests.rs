@@ -7,13 +7,15 @@ pub use gamelink_core::requests::{identity, Scope};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     io::ErrorKind,
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    time::{Duration, Instant},
 };
 
-pub fn lock(dir: &Path) -> Result<File> {
+/// Returns nothing if another command keeps the lock for longer than `limit`.
+fn lock_within(dir: &Path, limit: Duration) -> Result<Option<File>> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -21,8 +23,21 @@ pub fn lock(dir: &Path) -> Result<File> {
         .mode(0o600)
         .open(dir.join("requests.lock"))
         .map_err(|e| format!("open request lock: {e}"))?;
-    file.lock().map_err(|e| format!("lock requests: {e}"))?;
-    Ok(file)
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::Error(e)) => return Err(format!("lock requests: {e}")),
+            Err(TryLockError::WouldBlock) if started.elapsed() >= limit => return Ok(None),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+pub fn lock(dir: &Path) -> Result<File> {
+    lock_within(dir, Duration::from_secs(5))?.ok_or_else(|| {
+        "could not lock the join requests (another gamelink-agent command is running?)".into()
+    })
 }
 
 pub(crate) fn load(dir: &Path) -> Result<Store> {
@@ -38,12 +53,17 @@ pub(crate) fn save(store: &Store, dir: &Path) -> Result<()> {
     storage::write_atomic(&dir.join("requests.json"), &bytes)
 }
 
+/// The agent's main loop calls this, and it also applies revocations. So if
+/// another command keeps the lock, this only reads what is saved, and new
+/// requests stay in Go until the next call.
 pub fn publish(
     dir: &Path,
     scopes: &BTreeMap<String, Scope>,
     running: &BTreeMap<String, String>,
 ) -> Result<Store> {
-    let _lock = lock(dir)?;
+    let Some(_lock) = lock_within(dir, Duration::from_millis(250))? else {
+        return load(dir);
+    };
     let existing = load(dir)?;
     let batches = if running.is_empty() {
         BTreeMap::new()
@@ -80,7 +100,7 @@ pub(crate) fn scopes<'a>(
 impl Cli {
     pub fn requests(&self, cmd: &str, m: &clap::ArgMatches) -> Result<()> {
         let list = cmd == "requests list";
-        let _lock = if list { None } else { Some(lock(&self.dir)?) };
+        let lock = if list { None } else { Some(lock(&self.dir)?) };
         let cfg = self.load()?;
         let filter = m.get_one::<String>("game").map(String::as_str);
         if let Some(id) =
@@ -139,15 +159,19 @@ impl Cli {
                 .unwrap_or("");
             self.approve_device(game, s(request, "publicKey"), label, &scopes[game].keys)?;
         }
+        // Printing can take as long as the terminal likes, so unlock first.
         if cmd == "requests approve" {
             store.remove(game, id);
+            let saved = save(&store, &self.dir);
+            drop(lock);
             println!("Approved request {id} for {game:?}. If the first attempt timed out, ask your friend to click Join again after the agent reloads.");
-            if save(&store, &self.dir).is_err() {
+            if saved.is_err() {
                 eprintln!("The approval was saved, but the request store could not be updated.");
             }
         } else {
             store.dismiss(game, id, chrono::Utc::now());
             save(&store, &self.dir)?;
+            drop(lock);
             println!("Dismissed request {id} for {game:?}. GameLink ignores this device for this game until you rotate its invitation.");
         }
         Ok(())
