@@ -13,7 +13,10 @@ esac
 bash scripts/build-rust-ffi.sh "$target"
 out="$PWD/.tools/agent-shim/$target"
 mkdir -p "$out"
-CGO_ENABLED=1 GOOS=linux GOARCH="$arch" CC="$cc" go build -trimpath -tags "$tags" -buildmode=c-archive -o "$out/libgamelink_agent.a" ./shim/agent
+# The build ID holds a hash of this checkout's path, and the VCS stamp depends on
+# the tags a clone has. Leave both out so that other checkouts build the same bytes.
+CGO_ENABLED=1 GOOS=linux GOARCH="$arch" CC="$cc" go build -trimpath -buildvcs=false -ldflags=-buildid= \
+    -tags "$tags" -buildmode=c-archive -o "$out/libgamelink_agent.a" ./shim/agent
 
 if [[ "$target" == *-musl ]]; then
     # Go assumes glibc-style argc/argv constructor arguments; musl supplies

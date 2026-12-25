@@ -217,9 +217,15 @@ Windows GNU artifacts include `WebView2Loader.dll` supplied by
 Its Microsoft redistributable SDK terms are copied unchanged under
 `third_party/licenses/microsoft/WebView2-SDK-1.0.3800.47/`, with the source
 package URL and DLL hash. The Rust bindings have their own MIT license. The
-Microsoft WebView2 system runtime remains separately installed. Linux GTK,
-WebKitGTK, JavaScriptCore and system libraries are dynamically linked platform
-prerequisites, not copied into the application artifact.
+Microsoft WebView2 system runtime remains separately installed.
+
+The Linux desktop program links dynamically to GTK, WebKitGTK, JavaScriptCore
+and other system libraries. The AppImage also contains copies of them, taken
+unchanged from the Ubuntu 24.04 packages of the build machine. They keep their
+own licenses, including the LGPL. The copyright files under `usr/share/doc`
+inside the AppImage name each package and its license, and Ubuntu publishes the
+source packages at https://packages.ubuntu.com/noble/. This file does not list
+them.
 
 Desktop presence notifications on Linux use `tauri-plugin-notification`
 and `notify-rust`, under their MIT or Apache-2.0 terms. The Windows

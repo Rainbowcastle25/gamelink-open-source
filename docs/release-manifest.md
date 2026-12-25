@@ -78,7 +78,7 @@ detached `.sig` files. The pipeline copies those signatures into `latest.json`
 with tag-specific download URLs. The [Tauri feed][tauri-feed] and [GameLink
 manifest feed][manifest] both use GitHub's latest stable release alias.
 `SHA256SUMS` covers all other uploaded files, including the two feeds,
-signatures and the license archive.
+signatures, the license archive and the software bill of materials.
 
 Once published, keep the artifacts and signed metadata immutable. Assign a
 newer version for any change. GitHub's latest alias excludes prereleases.
@@ -92,6 +92,40 @@ the signature.
 
 [manifest]: https://github.com/Rainbowcastle25/gamelink-open-source/releases/latest/download/release-manifest.json
 [tauri-feed]: https://github.com/Rainbowcastle25/gamelink-open-source/releases/latest/download/latest.json
+
+## Software bill of materials
+
+Releases after 0.2.0 include `GameLink-sbom.spdx.json`, an SPDX 2.3 document. It
+lists the packages in each release file, with versions, package URLs, checksums
+and licenses where they are known. The signed manifest and `SHA256SUMS` cover it.
+
+- Each agent and installer has a `CONTAINS` entry for every Rust crate and Go
+  module compiled into it for that platform. The desktop files add the npm
+  packages in the front end. The Windows installer adds `WebView2Loader.dll`.
+- Build tools, tests and packages for other platforms are left out.
+- Go licenses come from
+  [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). `NOASSERTION` means the
+  license is not recorded.
+- **The AppImage also bundles Ubuntu system libraries, such as WebKitGTK and
+  GTK, that the document does not list.** Their versions come from the build
+  machine, not from this repository. The AppImage's entry says so too.
+- C runtime code that the compilers add (musl, MinGW-w64, Zig) and the NSIS
+  installer program are not listed.
+
+For example, to list what the amd64 agent contains:
+
+```sh
+jq -r '(.packages | map({(.SPDXID): "\(.name) \(.versionInfo)"}) | add) as $names
+  | .relationships[]
+  | select(.spdxElementId == "SPDXRef-release-gamelink-agent-linux-amd64")
+  | $names[.relatedSpdxElement]' GameLink-sbom.spdx.json
+```
+
+[`scripts/release_sbom.py`](../scripts/release_sbom.py) writes the document from
+the lockfiles with `cargo tree`, `go list` and `package-lock.json`. The same
+commit and toolchain give the same bytes. The release build stops if the
+document does not describe exactly the staged files. Run
+`python3 scripts/release_sbom.py` to print it for a checkout.
 
 ## Set up the signing keys
 

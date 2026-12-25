@@ -226,6 +226,7 @@ diagnostics. GameLink is **not** "100% secure"; read the
 - [Getting started](docs/getting-started.md): the end-to-end tutorial
 - [Pterodactyl host administration](docs/pterodactyl.md): manual discovery and registration
 - [Server setup runbook for AI agents](docs/agent-setup.md)
+- [Run your own relay](docs/self-hosted-relay.md)
 - [Architecture](docs/architecture.md)
 - [Security and threat model](docs/security.md)
 - [Building and releasing](docs/building.md)
@@ -251,8 +252,8 @@ diagnostics. GameLink is **not** "100% secure"; read the
   server. That is deliberate (it reveals nothing to strangers) but means
   GameLink can only say "offline, or not approved".
 - Relays (DERP) can see that two keys talk and how much, though never the
-  contents. Using the public relays is a trust decision; you can run your own
-  with `--relay-host`.
+  contents. Using the public relays is a trust decision; you can
+  [run your own](docs/self-hosted-relay.md) with `--relay-host`.
 - The legacy UDP tunnel drops datagrams over 1232 bytes. The opt-in console
   bridge fragments and reassembles Bedrock media datagrams up to 65,507 bytes;
   desktop NetherNet frames media over authenticated TCP streams. TCP may add

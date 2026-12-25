@@ -55,6 +55,11 @@ APPIMAGE_TOOLS = (
     ),
 )
 
+NSIS_PLUGIN = (
+    "https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll",
+    "5ba143b5db4a87d32d6e7802e033330aae56cbceabe0d1e3ba41948385ad4709",
+)
+
 
 def sha256(path):
     with path.open("rb") as file:
@@ -110,11 +115,7 @@ def verify_signers(tools):
 
 def prepare_nsis(cache, work, env):
     plugins = cache / "NSIS/Plugins/x86-unicode/additional"
-    download(
-        "https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll",
-        "5ba143b5db4a87d32d6e7802e033330aae56cbceabe0d1e3ba41948385ad4709",
-        plugins / "nsis_tauri_utils.dll", env,
-    )
+    download(*NSIS_PLUGIN, plugins / "nsis_tauri_utils.dll", env)
     # Even when using the distribution's Linux makensis, Tauri probes NSIS.exe
     # to determine whether to recreate its tool cache and download the plugin.
     archive_path = work / "nsis-3.13.zip"

@@ -2,8 +2,10 @@
 """Exercise the release signing gates with local Git refs and fixture bytes."""
 
 import base64
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +14,7 @@ from unittest.mock import patch
 
 import apt_repo
 import release
+import release_sbom
 from release_deb import check_deb_pins
 from release_pins import check_binary_pins
 from release_tools import SIGNERS
@@ -62,7 +65,7 @@ class ReleaseGates(unittest.TestCase):
         run(cls.checkout, "git", "tag", "v1.0.0", cls.base)
         scripts = cls.checkout / "scripts"
         scripts.mkdir()
-        for name in ("release.py", "release_deb.py", "release_pins.py", "release_tools.py"):
+        for name in ("release.py", "release_deb.py", "release_pins.py", "release_sbom.py", "release_tools.py"):
             shutil.copyfile(release.ROOT / "scripts" / name, scripts / name)
 
     def source_check(self, tag, commit):
@@ -240,6 +243,157 @@ class ReleaseGates(unittest.TestCase):
         self.assertEqual(payloads[0].read_bytes(), summary.encode("utf-8"))
         with self.assertRaisesRegex(ValueError, "512 UTF-8 bytes"):
             release.add_release_summary("é" * 257, out, [])
+
+    def sbom_fixture(self, version, names, without=None):
+        agent = ["rust-std", "rustls", "go-stdlib", "tailscale.com", "github.com/tailscale/tailcat"]
+        desktop = [*agent, "tauri", "react", "tailwindcss"]
+
+        def contents(name):
+            for arch in release.ARCHES:
+                if name == release.deb_name(version, arch):
+                    return [release_sbom.product(release.agent_name(arch), version)]
+            listed = {".AppImage": [*desktop, "runtime-x86_64"], ".exe": [*desktop, "WebView2Loader.dll"]}
+            return [release_sbom.package("cargo", package, "1.0.0", f"pkg:cargo/{package}@1.0.0", "MIT")
+                    for package in listed.get(Path(name).suffix, agent) if (name, package) != without]
+
+        return release_sbom.sbom_document(
+            version, "a" * 40, "2026-01-01T00:00:00Z",
+            [(release_sbom.product(name, version), contents(name)) for name in names],
+        )
+
+    def staged_assets(self, case, version, sbom=True):
+        out = self.work / f"staged-{case}"
+        out.mkdir()
+        names = [name for *_, name in release.bundles(version, False)]
+        for arch in release.ARCHES:
+            names += [release.agent_name(arch), release.deb_name(version, arch)]
+        for name in (*names, release.LICENSES_ASSET):
+            (out / name).write_bytes(b"fixture")
+        if sbom:
+            release.write_json(out / release.SBOM_ASSET, self.sbom_fixture(version, names))
+        return out, names
+
+    def test_new_releases_must_stage_an_sbom(self):
+        out, _ = self.staged_assets("complete", "0.3.0")
+        payloads = release.unsigned_assets("0.3.0", False, out)[-1]
+        # The signed manifest and SHA256SUMS cover every payload.
+        self.assertIn(out / release.SBOM_ASSET, payloads)
+        for version in ("0.2.1", "0.3.0-rc.1", "1.0.0"):
+            with self.subTest(version=version):
+                out, _ = self.staged_assets(f"without-sbom-{version}", version, sbom=False)
+                with self.assertRaisesRegex(ValueError, "complete set of unsigned release assets"):
+                    release.unsigned_assets(version, False, out)
+
+    def test_release_from_before_the_sbom_still_passes(self):
+        out, names = self.staged_assets("published", "0.2.0", sbom=False)
+        payloads = release.unsigned_assets("0.2.0", False, out)[-1]
+        self.assertEqual({path.name for path in payloads}, {*names, release.LICENSES_ASSET})
+        (out / "unexpected").write_bytes(b"fixture")
+        with self.assertRaisesRegex(ValueError, "complete set of unsigned release assets"):
+            release.unsigned_assets("0.2.0", False, out)
+
+    def test_sbom_must_describe_the_staged_files(self):
+        out, names = self.staged_assets("sbom", "0.3.0")
+        path = out / release.SBOM_ASSET
+        good = path.read_text()
+        for case, text, error in (
+            ("missing file", json.dumps(self.sbom_fixture("0.3.0", names[1:])), "exactly the staged"),
+            ("extra file", json.dumps(self.sbom_fixture("0.3.0", [*names, "other"])), "exactly the staged"),
+            ("other version", json.dumps(self.sbom_fixture("0.3.1", names)), "GameLink 0.3.0"),
+            ("local path", good.replace("pkg:cargo/", "/home/builder/"), "local path"),
+        ):
+            with self.subTest(case=case):
+                path.write_text(text)
+                with self.assertRaisesRegex(ValueError, error):
+                    release.unsigned_assets("0.3.0", False, out)
+
+    def test_sbom_cannot_lose_a_whole_ecosystem(self):
+        out, names = self.staged_assets("sbom-contents", "0.3.0")
+        path = out / release.SBOM_ASSET
+        agent = "gamelink-agent-linux-arm64"
+        appimage, exe = "GameLink_0.3.0_amd64.AppImage", "GameLink_0.3.0_x64-setup.exe"
+        for without in (
+            (agent, "tailscale.com"), (agent, "rustls"), (agent, "go-stdlib"), (agent, "rust-std"),
+            (appimage, "react"), (appimage, "github.com/tailscale/tailcat"), (appimage, "runtime-x86_64"),
+            (exe, "tauri"), (exe, "WebView2Loader.dll"),
+        ):
+            with self.subTest(without=without):
+                release.write_json(path, self.sbom_fixture("0.3.0", names, without))
+                with self.assertRaisesRegex(ValueError, f"{without[0]} lacks {without[1]}"):
+                    release.unsigned_assets("0.3.0", False, out)
+
+        document = self.sbom_fixture("0.3.0", names)
+        for link in document["relationships"]:
+            if link["spdxElementId"].endswith("-amd64.deb") and link["relationshipType"] == "CONTAINS":
+                link["relatedSpdxElement"] = link["relatedSpdxElement"].replace("amd64", "arm64")
+        release.write_json(path, document)
+        with self.assertRaisesRegex(ValueError, "_amd64.deb lacks gamelink-agent-linux-amd64"):
+            release.unsigned_assets("0.3.0", False, out)
+
+    def test_sbom_lists_go_modules_for_the_tags_that_are_compiled(self):
+        base = (release.ROOT / "build-tags.txt").read_text().strip()
+        shim = (release.ROOT / "scripts/build-agent-shim.sh").read_text()
+        (always,) = re.findall(r'^tags="\$\(tr -d .* < build-tags\.txt\),(\S+)"$', shim, re.M)
+        musl = set(re.findall(r"-linux-musl\).* tags\+=,(\S+) ;;$", shim, re.M))
+        self.assertEqual(len(musl), 1)
+        self.assertEqual(release_sbom.go_tags("agent"), ",".join([base, always, *musl]))
+        desktop = (release.ROOT / "scripts/build-desktop.sh").read_text()
+        self.assertEqual(re.findall(r"-tags (.*?) -buildmode", desktop), ['"$(tr -d \'\\r\\n\' < build-tags.txt)"'])
+        self.assertEqual(release_sbom.go_tags("desktop"), base)
+
+    def test_sbom_lists_only_shipped_packages(self):
+        locked = {
+            ("example", "1.0.0+build"): {"source": "registry+https://github.com/rust-lang/crates.io-index",
+                                         "checksum": "a" * 64},
+            ("gamelink-core", "0.1.0"): {},
+            ("forked", "1.0.0"): {"source": "git+https://example.com/forked"},
+        }
+        (crate,) = release_sbom.crate_packages(
+            "example v1.0.0+build|MIT/Apache-2.0\n\n"
+            "gamelink-core v0.1.0 (/home/builder/core)|\nexample v1.0.0+build|MIT/Apache-2.0\n", locked)
+        self.assertEqual(crate["licenseDeclared"], "MIT OR Apache-2.0")
+        self.assertEqual(crate["externalRefs"][0]["referenceLocator"], "pkg:cargo/example@1.0.0%2Bbuild")
+        self.assertNotIn("/home", json.dumps(crate))
+        with self.assertRaisesRegex(ValueError, "unexpected source"):
+            list(release_sbom.crate_packages("forked v1.0.0|MIT\n", locked))
+
+        def entry(**fields):
+            return {"version": "1.0.0", "license": "MIT", "resolved": "https://registry.npmjs.org/x.tgz",
+                    "integrity": "sha512-" + base64.b64encode(b"x" * 64).decode()} | fields
+
+        lock = {"packages": {
+            "node_modules/@scope/app": entry(dependencies={"inner": "^1.0.0"}),
+            "node_modules/inner": entry(),
+            "node_modules/tailwindcss": entry(dev=True),
+            "node_modules/vite": entry(dev=True),
+        }}
+        found = list(release_sbom.npm_packages({"dependencies": {"@scope/app": "1.0.0"}}, lock))
+        self.assertEqual({package["name"] for package in found}, {"@scope/app", "inner", "tailwindcss"})
+        self.assertIn("pkg:npm/%40scope/app@1.0.0",
+                      [package["externalRefs"][0]["referenceLocator"] for package in found])
+
+    def test_every_go_module_license_applies(self):
+        licenses = release_sbom.notice_licenses(
+            "| `example.com/a` | MIT |\n| `example.com/a/internal` | BSD-3-Clause, MIT |\n"
+            "| `example.com/ab` | ISC |\n")
+        self.assertEqual(release_sbom.go_license("example.com/a", licenses), "BSD-3-Clause AND MIT")
+        self.assertEqual(release_sbom.go_license("example.com/c", licenses), "NOASSERTION")
+
+    def test_license_archive_ignores_file_times_and_modes(self):
+        root = self.work / "license-source"
+        (root / "third_party/licenses/b").mkdir(parents=True)
+        files = [root / name for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/licenses/b/LICENSE")]
+        archives = []
+        with patch.object(release, "ROOT", root):
+            for number, mode in ((1, 0o600), (2, 0o664)):
+                for path in files:
+                    path.write_text(path.name)
+                    path.chmod(mode)
+                    os.utime(path, (number, number))
+                # A different file name must not reach the gzip header either.
+                archives.append(self.work / f"licenses-{number}.tar.gz")
+                release.write_licenses(archives[-1], 1700000000)
+        self.assertEqual(archives[0].read_bytes(), archives[1].read_bytes())
 
 
 if __name__ == "__main__":

@@ -130,7 +130,9 @@ Added game "our-minecraft" (Our Minecraft)
 Nobody can reach it yet: no devices are approved.
 ```
 
-(Your nearest public relay is picked automatically. ✅)
+(Your nearest public relay is picked automatically. ✅ To use a relay of your
+own, see [run your own relay](self-hosted-relay.md) before you invite friends: a
+game keeps the relay it was added with.)
 
 The game port stays unreachable until the host approves at least one device. Issuing an invitation enables join requests. ✅
 
