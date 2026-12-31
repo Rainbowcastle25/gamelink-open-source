@@ -106,6 +106,10 @@ reuses that number, so Play won't accept the bundle over an earlier upload
 with the same version code. Start a **new run** instead. If replacing the
 workflow resets its counter, raise the offset above the last Play version code.
 
+The job follows the same rules as the other release jobs. It restores no shared
+caches and uses only actions that `scripts/test-release-gates.py` allows, with
+JDK 21 and the Android SDK from the runner image.
+
 Tags and manual builds share one queue to avoid overlapping Play edits.
 GitHub keeps one running and one pending build. A new run replaces an older
 pending one, even for a tag. Let the queue clear before dispatching.
