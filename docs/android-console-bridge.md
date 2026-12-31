@@ -1,8 +1,8 @@
 # Android Console Bridge
 
-**Frozen for maintenance only.** New bridge features are on hold until the PC
-path has been validated with real games using the
-[validation procedure](validation.md).
+**Internal beta scope.** See the [Android beta guide](android-beta.md)
+for the tester flow, Play bundle and remaining validation. Further bridge
+features stay on hold pending [PC game validation](validation.md).
 
 The Android app is an experimental LAN-to-LAN bridge for Bedrock consoles. It
 lets an Xbox or PlayStation discover a Bedrock Dedicated Server (BDS) on the
@@ -118,10 +118,10 @@ and multicast lock while active; measure battery and heat on the target phone.
 
 The Android API 37 16 KiB emulator instrumentation run passed storage, JNI,
 Go identity/error, DNS/TLS and a local Tailcat fixture that reached discovery,
-stopped, and released UDP 7551. The fixture reported an initial `path:
-unknown`; the Android UI does not currently show the direct/relay path. The
-local-network permission was pre-granted by instrumentation, so its interactive
-prompt remains untested. These emulator checks do not prove BDS media gameplay.
+stopped, and released UDP 7551. The fixture initially reported an unknown
+path. Check **Diagnostics** for the observed path. Instrumentation pre-granted
+local network access for this run. These emulator checks do not prove BDS
+media gameplay.
 
 Android Keystore AES-GCM protects the device identity and saved invitations in
 `noBackupFilesDir`. Backup and device transfer are disabled. The Go runtime
@@ -178,7 +178,7 @@ layout, observed Tailcat path, outcomes and logs with secrets removed.
 - [ ] On one Xbox, discover the BDS world over the same Wi-Fi and join. Verify
   gameplay and player identity/authentication.
 - [ ] Repeat with direct UDP connectivity available. Record the path using
-  host-side observation; the current app UI does not show the Go path status.
+  **Diagnostics** and confirm it on the host.
   Do not infer it from latency alone.
 - [ ] Prevent direct UDP while preserving DERP reachability. Confirm a DERP
   relay session can discover and play, and record the observed path.

@@ -17,6 +17,9 @@ coverage/
 .env.*
 !.env.example
 *.key
+*.jks
+*.keystore
+*.p12
 *.pem
 *.private.json
 # Agent / client state directories if someone runs with --dir inside the repo

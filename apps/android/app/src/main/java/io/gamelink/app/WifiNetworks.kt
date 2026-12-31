@@ -9,7 +9,7 @@ import java.net.Inet4Address
 
 data class WifiNetwork(val network: Network, val address: String, val prefix: Int,
                        val interfaceName: String) {
-    val id: String get() = network.networkHandle.toString()
+    val id: String get() = "${network.networkHandle}/$label"
     val label: String get() = "$interfaceName · $address/$prefix"
 }
 
@@ -36,18 +36,18 @@ class WifiNetworks(context: Context, private val changed: (List<WifiNetwork>) ->
     }
     fun close() { cm.unregisterNetworkCallback(callback); cm.unregisterNetworkCallback(defaultCallback) }
     private fun update() {
-        val list = cm.allNetworks.mapNotNull { n ->
-            if (n != cm.activeNetwork) return@mapNotNull null
-            val caps = cm.getNetworkCapabilities(n) ?: return@mapNotNull null
-            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
-            val props = cm.getLinkProperties(n) ?: return@mapNotNull null
-            val address = props.linkAddresses.firstOrNull {
-                it.address is Inet4Address && it.address.isSiteLocalAddress && !it.address.isLoopbackAddress
-            } ?: return@mapNotNull null
-            WifiNetwork(n, address.address.hostAddress!!, address.prefixLength,
-                props.interfaceName ?: "Wi-Fi")
-        }
-        changed(list)
+        changed(listOfNotNull(activeWifi()))
+    }
+
+    fun activeWifi(): WifiNetwork? {
+        val n = cm.activeNetwork ?: return null
+        val caps = cm.getNetworkCapabilities(n) ?: return null
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
+        val props = cm.getLinkProperties(n) ?: return null
+        val address = props.linkAddresses.firstOrNull {
+            it.address is Inet4Address && it.address.isSiteLocalAddress && !it.address.isLoopbackAddress
+        } ?: return null
+        return WifiNetwork(n, address.address.hostAddress!!, address.prefixLength, props.interfaceName ?: return null)
     }
 }

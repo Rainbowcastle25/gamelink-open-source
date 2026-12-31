@@ -8,7 +8,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK with API 37 and NDK 29.0.14206865}"
 : "${JAVA_HOME:?Set JAVA_HOME to JDK 21 or newer}"
-export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/29.0.14206865}"
+# Hosted runners preset ANDROID_NDK_HOME to an older NDK, whose linker leaves
+# libgojni.so with 4 KiB pages. Always use the pinned one.
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+[[ -f "$ANDROID_NDK_HOME/source.properties" ]] || { echo "Install NDK 29.0.14206865 in $ANDROID_HOME" >&2; exit 1; }
 export PATH="$JAVA_HOME/bin:$PATH"
 MOBILE_VERSION=v0.0.0-20261011034528-197770444867
 TOOL_BIN="$PWD/.tools/android/bin"
@@ -34,6 +37,18 @@ for spec in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
     cargo build --manifest-path core/Cargo.toml --locked --release -p gamelink-ffi --target "$target"
     mkdir -p "apps/android/app/src/main/jniLibs/$abi"
     cp "core/target/$target/release/libgamelink_ffi.so" "apps/android/app/src/main/jniLibs/$abi/"
+done
+# Phones with 16 KiB pages cannot load a library aligned for less.
+aligned="$(mktemp -d)"
+trap 'rm -rf -- "$aligned"' EXIT
+unzip -q apps/android/app/libs/gamelink.aar 'jni/*' -d "$aligned"
+for library in "$aligned"/jni/{arm64-v8a,x86_64}/libgojni.so apps/android/app/src/main/jniLibs/{arm64-v8a,x86_64}/libgamelink_ffi.so; do
+    segments="$("$NDK_BIN/llvm-readelf" -lW "$library" | awk '$1 == "LOAD" { print $NF }')"
+    [[ -n "$segments" ]] || { echo "No LOAD segments in $library" >&2; exit 1; }
+    for alignment in $segments; do
+        (( alignment >= 16384 )) || { echo "$library has $alignment alignment, needs 16 KiB" >&2; exit 1; }
+    done
+    echo "16 KiB aligned: ${library#"$aligned/"}"
 done
 cd apps/android
 ./gradlew --no-daemon assembleDebug lintDebug "$@"

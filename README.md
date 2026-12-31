@@ -231,6 +231,7 @@ diagnostics. GameLink is **not** "100% secure"; read the
 - [Architecture](docs/architecture.md)
 - [Security and threat model](docs/security.md)
 - [Building and releasing](docs/building.md)
+- [Android internal beta and Play setup](docs/android-beta.md)
 - [Android Console Bridge](docs/android-console-bridge.md)
 - [Roadmap](docs/roadmap.md)
 - [Contributing](CONTRIBUTING.md), [Security policy](SECURITY.md),

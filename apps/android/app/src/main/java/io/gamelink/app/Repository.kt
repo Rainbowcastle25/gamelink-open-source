@@ -7,6 +7,8 @@ import org.json.JSONObject
 import java.security.MessageDigest
 
 data class SavedServer(val id: String, val name: String, val game: String, val bridgeVersion: Int) {
+    val supportsBridge: Boolean get() = game == "minecraft-bedrock" && bridgeVersion == 1
+
     fun metadata() = JSONObject().put("id", id).put("name", name).put("game", game)
         .put("bridgeVersion", bridgeVersion)
 }
@@ -43,17 +45,16 @@ class Repository private constructor(context: Context) {
         val preview = GoTransport.preview(text)
         val id = MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .take(16).joinToString("") { "%02x".format(it) }
-        val record = JSONObject().put("id", id).put("name", preview.getString("name"))
-            .put("game", preview.getString("game"))
-            .put("bridgeVersion", preview.optInt("consoleBridge"))
-            .put("invitation", text)
+        val server = SavedServer(id, preview.getString("name"), preview.getString("game"), preview.optInt("consoleBridge"))
+        require(server.supportsBridge)
+        val record = server.metadata().put("invitation", text)
         val value = data()
         val list = value.getJSONArray("servers")
         val existing = (0 until list.length()).indexOfFirst { list.getJSONObject(it).getString("id") == id }
         if (existing >= 0) list.put(existing, record)
         else { require(list.length() < 32) { "At most 32 servers can be saved" }; list.put(record) }
         storage.write(value)
-        return SavedServer(id, preview.getString("name"), preview.getString("game"), preview.optInt("consoleBridge"))
+        return server
     }
     @Synchronized fun invitation(id: String): String {
         val list = data().getJSONArray("servers")

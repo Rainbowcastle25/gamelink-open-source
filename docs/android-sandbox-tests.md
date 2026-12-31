@@ -2,7 +2,8 @@
 
 `NativeSandboxTest` exercises the Android app process boundary. It checks
 Keystore-backed `SecretStore` encryption, the JNI lifecycle reducer, and Go
-identity/invitation validation. It zeroes its test private-key byte array and
+identity/invitation validation. It also checks the Play package, bundled
+privacy policy, server eligibility and Wi-Fi selection. It zeroes its test private-key byte array and
 asserts malformed invitations are not echoed in errors.
 
 The storage test creates
@@ -66,7 +67,7 @@ directly to the target app's private files directory over stdin and runs the
 instrumentation test. The fixture bytes are not printed:
 
 ```sh
-adb shell 'run-as io.gamelink.app sh -c "mkdir -p files; umask 077; cat > files/android-fixture.json"' < "$fixture"
+adb shell 'run-as com.ensignenterprises.gamelink sh -c "mkdir -p files; umask 077; cat > files/android-fixture.json"' < "$fixture"
 cd apps/android
 ./gradlew connectedDebugAndroidTest \
   -Pandroid.testInstrumentationRunnerArguments.fixture=true \

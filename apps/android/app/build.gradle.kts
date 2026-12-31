@@ -3,17 +3,58 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// The desktop and agent manifests carry the same release version.
+val repoVersion = rootProject.file("../../core/crates/gamelink-agent/Cargo.toml")
+    .readLines().first { it.startsWith("version = ") }.substringAfter('"').substringBefore('"')
+
+fun setting(name: String) = providers.environmentVariable(name)
+    .orElse(providers.gradleProperty(name)).orNull
+
+val keystorePath = setting("ANDROID_KEYSTORE_PATH")
+val keystorePassword = setting("ANDROID_KEYSTORE_PASSWORD")
+val uploadAlias = setting("ANDROID_KEY_ALIAS")
+val uploadPassword = setting("ANDROID_KEY_PASSWORD")
+val signingInputs = listOf(keystorePath, keystorePassword, uploadAlias, uploadPassword)
+require(signingInputs.all { it == null } || signingInputs.none { it.isNullOrBlank() }) {
+    "Supply all four Android signing settings or omit them for an unsigned build."
+}
+
+abstract class PrivacyAssets : DefaultTask() {
+    @get:InputFile abstract val policy: RegularFileProperty
+    @get:OutputDirectory abstract val output: DirectoryProperty
+
+    @TaskAction fun copyPolicy() {
+        policy.get().asFile.copyTo(output.file("PRIVACY.md").get().asFile, overwrite = true)
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val assets = tasks.register<PrivacyAssets>("packagePrivacyFor${variant.name.replaceFirstChar { it.uppercase() }}") {
+        policy.set(rootProject.file("../../PRIVACY.md"))
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(assets, PrivacyAssets::output)
+}
+
 android {
     namespace = "io.gamelink.app"
     compileSdk = 37
     defaultConfig {
-        applicationId = "io.gamelink.app"
+        applicationId = "com.ensignenterprises.gamelink"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.2.0-alpha"
+        versionCode = setting("ANDROID_VERSION_CODE")?.toInt() ?: 1
+        versionName = repoVersion
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+    if (keystorePath != null) {
+        val upload = signingConfigs.create("release") {
+            storeFile = file(keystorePath)
+            storePassword = keystorePassword
+            keyAlias = uploadAlias
+            keyPassword = uploadPassword
+        }
+        buildTypes.getByName("release").signingConfig = upload
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions {
