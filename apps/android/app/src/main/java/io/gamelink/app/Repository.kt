@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.security.MessageDigest
 
 data class SavedServer(val id: String, val name: String, val game: String, val bridgeVersion: Int) {
+    val supportsPhone: Boolean get() = game == "minecraft-bedrock" && bridgeVersion == 0
     val supportsBridge: Boolean get() = game == "minecraft-bedrock" && bridgeVersion == 1
 
     fun metadata() = JSONObject().put("id", id).put("name", name).put("game", game)
@@ -46,7 +47,7 @@ class Repository private constructor(context: Context) {
         val id = MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
             .take(16).joinToString("") { "%02x".format(it) }
         val server = SavedServer(id, preview.getString("name"), preview.getString("game"), preview.optInt("consoleBridge"))
-        require(server.supportsBridge)
+        require(server.supportsBridge || server.supportsPhone)
         val record = server.metadata().put("invitation", text)
         val value = data()
         val list = value.getJSONArray("servers")

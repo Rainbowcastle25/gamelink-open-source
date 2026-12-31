@@ -90,35 +90,18 @@ func TestAndroidTailcatFixture(t *testing.T) {
 	}
 	t.Cleanup(server.Close)
 
-	clientInfo, err := tailcat.ParseAddr(server.Addr())
-	if err != nil || len(clientInfo.Region) == 0 {
-		t.Fatal("cannot prepare emulator-only relay address")
-	}
-	// The native test process talks to the local DERP listener directly, while
-	// Android's emulator reaches that same host listener through 10.0.2.2.
-	// This rewrite applies only to the protected test fixture address.
-	for _, region := range clientInfo.Region {
-		for _, node := range region.Nodes {
-			if node.STUNOnly {
-				continue
-			}
-			node.HostName = "10.0.2.2"
-			node.IPv4 = "10.0.2.2"
-			node.IPv6 = "none"
-			node.CertName = ""
-		}
-	}
-	invitation, err := invite.Encode(invite.Invite{
-		Name: "Android bridge fixture", Game: games.MinecraftBedrock,
-		Proto: games.UDP, Port: 19132, Addr: string(clientInfo.Addr()), ConsoleBridge: 1,
-	}, invite.Options{AllowLocalRelay: true})
-	if err != nil {
-		t.Fatal("cannot encode protected Android fixture invitation")
-	}
+	dest, _ := syntheticBedrock(t)
+	agent := newAgentEnv(t, relay)
+	agent.addGame("phone", games.MinecraftBedrock, games.UDP, 19132, dest)
+	agent.approve("phone", deviceKey.Public().String(), "Android phone")
+	agent.serve()
+	phone := emulatorInvitation(t, agent.addr("phone"), 0)
+	invitation := emulatorInvitation(t, server.Addr(), 1)
 	fixture := struct {
 		Invitation string `json:"invitation"`
+		Phone      string `json:"phone"`
 		PrivateKey string `json:"privateKey"`
-	}{Invitation: invitation, PrivateKey: base64.StdEncoding.EncodeToString(deviceKeyBytes)}
+	}{Invitation: invitation, Phone: phone, PrivateKey: base64.StdEncoding.EncodeToString(deviceKeyBytes)}
 	encoded, err := json.Marshal(fixture)
 	if err != nil || os.WriteFile(fixturePath, encoded, 0600) != nil {
 		t.Fatal("cannot write protected Android fixture")
@@ -176,4 +159,34 @@ func serveFixtureDiscovery(upstream *net.UDPConn) {
 		}
 		_, _ = upstream.WriteToUDP(discovery.Marshal(&discovery.ResponsePacket{ApplicationData: data}, 42), source)
 	}
+}
+
+func emulatorInvitation(t *testing.T, addr tailcat.Addr, bridge int) string {
+	t.Helper()
+	clientInfo, err := tailcat.ParseAddr(addr)
+	if err != nil || len(clientInfo.Region) == 0 {
+		t.Fatal("cannot prepare emulator-only relay address")
+	}
+	// The native test process talks to the local DERP listener directly, while
+	// Android's emulator reaches that same host listener through 10.0.2.2.
+	// This rewrite applies only to the protected test fixture address.
+	for _, region := range clientInfo.Region {
+		for _, node := range region.Nodes {
+			if node.STUNOnly {
+				continue
+			}
+			node.HostName = "10.0.2.2"
+			node.IPv4 = "10.0.2.2"
+			node.IPv6 = "none"
+			node.CertName = ""
+		}
+	}
+	invitation, err := invite.Encode(invite.Invite{
+		Name: "Android fixture", Game: games.MinecraftBedrock,
+		Proto: games.UDP, Port: 19132, Addr: string(clientInfo.Addr()), ConsoleBridge: bridge,
+	}, invite.Options{AllowLocalRelay: true})
+	if err != nil {
+		t.Fatal("cannot encode protected Android fixture invitation")
+	}
+	return invitation
 }

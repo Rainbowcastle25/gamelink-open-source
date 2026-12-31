@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/gamelink-project/gamelink/shim/rustcore"
 	"golang.org/x/time/rate"
+	"tailscale.com/net/netmon"
 )
 
 const (
@@ -137,6 +139,17 @@ func mapSDP(data []byte, allowed []string, first, last uint16, relay netip.AddrP
 	return out.Data, targets, nil
 }
 func localIPs() ([]string, error) {
+	if runtime.GOOS == "android" {
+		// App UIDs cannot use netlink to enumerate addresses. The mobile
+		// binding registers Android's current interface with netmon.
+		ips := []string{"127.0.0.1"}
+		err := netmon.ForeachInterfaceAddress(func(_ netmon.Interface, p netip.Prefix) {
+			if ip := p.Addr().Unmap(); ip.Is4() && ip.IsGlobalUnicast() && len(ips) < 64 {
+				ips = append(ips, ip.String())
+			}
+		})
+		return ips, err
+	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
 		return nil, err
@@ -154,7 +167,7 @@ func localIPs() ([]string, error) {
 	return ips, nil
 }
 
-// Client serves HTTP on the desktop's loopback TCP listener. Each successful
+// Client serves HTTP on the player's loopback TCP listener. Each successful
 // offer owns its authenticated stream and UDP socket until idle or disconnected.
 type Client struct {
 	ctx     context.Context

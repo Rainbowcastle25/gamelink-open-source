@@ -90,7 +90,8 @@ display names with loopback addresses.
 Internet strangers ──X──► your server    (no public game listener; handshake needs the
                                            address secret AND an approved key)
 Approved PC ──────────────► one game port (desktop endpoint is loopback)
-Approved Android phone ───► one configured Bedrock bridge, while foreground service runs
+Approved Android phone ───► one Bedrock game or bridge, while foreground service runs
+Other apps on that phone ─► the same game through loopback, during phone play
 Console on phone's Wi-Fi ─► that phone's Bedrock game approval and server session
 Relay operator ───────────► sees: which keys talk, when, how much.   NOT: contents
 Invitation holder (not approved) ──X─►   (handshake gets no reply)
@@ -121,6 +122,9 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
   admission. The host restricts discovery to the configured BDS IPv4 on UDP
   7551 and media candidates to that same IP and a configured range of at most
   256 ports. It does not become a general LAN forwarder.
+- **An approved Android phone in phone play**: uses the same loopback tunnel as
+  the desktop, with an ordinary Bedrock invitation. Nothing listens on Wi-Fi or
+  mobile data. Any app on the phone can use the approval while it runs.
 - **A revoked friend**: loses access within a few seconds of the agent noticing
   (the revocation command prints when it will apply) and cannot reconnect.
 - **A relay (DERP) operator, public or yours**: can see metadata (public keys,
@@ -220,7 +224,7 @@ the history.
    another PC or user will not work; you must create a new identity and ask the
    host to approve it again. That is intentional. GameLink offers this when it
    starts, and renames the old file to `identity-old-<date>-<n>.json`.
-7. **Local-machine exposure.** Any program on the friend's PC can connect to the
+7. **Local-machine exposure.** Any program on the friend's PC or phone can connect to the
    loopback listener while it is open (loopback is not a security boundary
    against local software). On a shared computer, remember to disconnect.
    Web pages cannot use the Bedrock signaling port: it refuses requests that a
@@ -235,9 +239,9 @@ the history.
    reassembles IPv4 UDP datagrams up to 65,507 bytes in at most 55 Tailcat
    packets; it permits 64 incomplete reassemblies per peer for one second.
    Neither path has yet been validated with Xbox or PlayStation hardware.
-10. **Android lifecycle and battery.** The bridge requires explicit foreground
-    service start and local-network consent. A network/interface change stops
-    it and requires another user start. Tailcat connection loss retries with
+10. **Android lifecycle and battery.** Both modes require an explicit foreground
+    service start, and the bridge also local-network consent. A network/interface
+    change stops them and requires another user start. Tailcat connection loss retries with
     backoff. Screen-off, Doze, sustained battery use, thermal behavior, and
     two-console load remain unmeasured.
 11. **Android API 37 local-network permission.** Android API 37 prompts for
