@@ -365,7 +365,7 @@ class ReleaseGates(unittest.TestCase):
 
     def test_release_jobs_restore_no_shared_cache(self):
         """Ordinary CI jobs can write the caches that a tag build could restore."""
-        release_jobs = {"release.yml", "sign-release.yml", "apt-repo.yml", "reproducible.yml"}
+        release_jobs = {"release.yml", "sign-release.yml", "apt-repo.yml", "reproducible.yml", "android-release.yml"}
         for path in (release.ROOT / ".github/workflows").iterdir():
             text = path.read_text()
             if path.name in release_jobs:
@@ -373,6 +373,14 @@ class ReleaseGates(unittest.TestCase):
                     self.check_no_shared_cache(text)
             else:
                 self.assertNotRegex(text, r"scripts/(release|apt_repo)\.py|secrets\.|contents: write", path.name)
+
+        # The Android bundle has its own keys and must never touch the others.
+        android = (release.ROOT / ".github/workflows/android-release.yml").read_text()
+        self.assertNotRegex(android, r"scripts/(release|apt_repo)\.py|: write\b|secrets\[|secrets: |toJSON")
+        self.assertEqual(set(re.findall(r"secrets\.(\w+)", android)), {
+            "ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD",
+            "PLAY_SERVICE_ACCOUNT_JSON"})
+        self.assertEqual(re.findall(r"(?m)^    environment: (.*)$", android), ["android-beta"])
 
         good = (release.ROOT / ".github/workflows/release.yml").read_text()
         sha = "a" * 40
