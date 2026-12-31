@@ -75,8 +75,8 @@ pub fn call(request: Value) -> Result<Value, String> {
 }
 pub struct Session;
 impl Session {
-    pub fn open() -> Result<Self, String> {
-        crate::host::call(json!({"method":"init"}))?;
+    pub fn open() -> Result<Self, crate::startup::Failure> {
+        crate::host::open()?;
         Ok(Self)
     }
 }

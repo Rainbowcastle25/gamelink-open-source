@@ -1,6 +1,6 @@
 import { CircleCheck, LoaderCircle, ShieldCheck, TriangleAlert } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { errorMessage, parseOptionalPort, sentence } from "../lib/format";
+import { errorMessage, formatDateTime, parseOptionalPort, sentence } from "../lib/format";
 import { protoLabel } from "../lib/games";
 import { useAppState, useStore } from "../lib/store";
 import { toast } from "../lib/toast";
@@ -9,6 +9,7 @@ import { Button } from "./Button";
 import { Field, inputCls } from "./Field";
 import { GameThumb } from "./GameThumb";
 import { Modal } from "./Modal";
+import { SimilarServers } from "./SimilarServers";
 
 export function InvitePreviewCard({ preview, gameIcon }: { preview: InvitePreview; gameIcon?: string }) {
   const warnings = preview.warnings ?? [];
@@ -29,6 +30,7 @@ export function InvitePreviewCard({ preview, gameIcon }: { preview: InvitePrevie
       <p className="mt-3 truncate text-xs text-muted">
         Relay: <span className="font-mono text-fg/85">{relays || "unknown"}</span>
       </p>
+      {preview.expiresAt && <p className="mt-1 text-xs text-muted">Works until {formatDateTime(preview.expiresAt)}</p>}
       {preview.defaultRelay && (
         <p className="mt-2 flex items-start gap-2 text-[13px] text-muted">
           <ShieldCheck className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden />
@@ -96,15 +98,17 @@ export function ImportInviteModal({ onClose }: { onClose: () => void }) {
 
   const port = parseOptionalPort(portText);
   const portError = port === null ? "Enter a port between 1 and 65535, or leave this empty for automatic." : null;
-  const canSubmit = !!preview && !checking && port !== null && !submitting;
+  const saved = preview?.saved;
+  const canSubmit = !!preview && !checking && (port !== null || !!saved) && !submitting;
+  const similar = preview?.similar ?? [];
 
-  const submit = async () => {
-    if (!preview || port === null) return;
+  const submit = async (replace?: string) => {
+    if (!canSubmit) return;
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const added = await store.importInvite(text.trim(), port);
-      toast.success(`Added “${added.name}”`);
+      const added = await store.importInvite(text.trim(), (!saved && port) || 0, replace);
+      toast.success(`${added.updated ? "Updated" : "Added"} “${added.name}”`);
       onClose();
     } catch (e) {
       setSubmitError(sentence(errorMessage(e)));
@@ -123,7 +127,7 @@ export function ImportInviteModal({ onClose }: { onClose: () => void }) {
             Cancel
           </Button>
           <Button variant="primary" onClick={() => void submit()} disabled={!canSubmit} loading={submitting}>
-            Add server
+            {saved ? "Update server" : similar.length ? "Add as new" : "Add server"}
           </Button>
         </>
       }
@@ -158,6 +162,17 @@ export function ImportInviteModal({ onClose }: { onClose: () => void }) {
             <LoaderCircle className="size-4 animate-spin-slow text-accent" aria-hidden /> Checking the invitation...
           </p>
         )}
+
+        {preview && !checking && saved && (
+          <p className="flex items-start gap-2.5 rounded-lg border border-warn/30 bg-warn/8 px-3.5 py-3 text-[13px] leading-relaxed text-[#f6d38a]" role="status">
+            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden />
+            <span>
+              You already have this server as “{saved.name}”. Updating replaces its saved address, and keeps your name for it and its local port. Continue only if the host sent
+              you this invitation.
+            </span>
+          </p>
+        )}
+        {preview && !checking && similar.length > 0 && <SimilarServers similar={similar} busy={submitting} onReplace={(id) => void submit(id)} />}
         {preview && !checking && (
           <div className="space-y-1.5">
             <p className="flex items-center gap-1.5 text-[13px] text-ok">
@@ -167,7 +182,7 @@ export function ImportInviteModal({ onClose }: { onClose: () => void }) {
           </div>
         )}
 
-        <Field label="Local port (leave empty for automatic)" error={portError} hint="GameLink assigns a stable port when you leave this blank.">
+        {!saved && <Field label="Local port (leave empty for automatic)" error={portError} hint="GameLink assigns a stable port when you leave this blank.">
           {({ id, describedBy }) => (
             <input
               id={id}
@@ -180,7 +195,7 @@ export function ImportInviteModal({ onClose }: { onClose: () => void }) {
               className={`${inputCls} max-w-48`}
             />
           )}
-        </Field>
+        </Field>}
 
         {submitError && (
           <p role="alert" className="rounded-lg border border-danger/30 bg-danger/8 px-3.5 py-2.5 text-[13px] text-danger">

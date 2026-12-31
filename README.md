@@ -8,7 +8,7 @@ GameLink lets you host a game server on your own machine and let a few friends
 join it **without opening a single port on your router**. There is no account,
 no public server list and no cloud service of ours in the middle.
 
-> **Status: working alpha (0.2.0).** The Go transport, access control,
+> **Status: working alpha (0.3.1).** The Go transport, access control,
 > legacy TCP/UDP tunnels, and LAN-to-LAN Bedrock Console Bridge have automated
 > coverage. Android builds for arm64 and x86_64 are available for local
 > evaluation. Xbox and PlayStation hardware, screen-off play, and sustained
@@ -58,8 +58,9 @@ Other games come later; see the [roadmap](docs/roadmap.md).
   **Play** does both in one click: it connects, then starts the game pointed at
   the server (Factorio and Minecraft Bedrock join by themselves; see below).
   The **Host** tab can detect a Minecraft Java world opened to LAN on this PC,
-  or share a local server by port. Use **People** to copy private invitations,
-  approve or dismiss join requests, and manage approved devices.
+  or share any local server that uses one TCP or UDP port. Use **People** to
+  copy or replace private invitations, approve or dismiss join requests, rename
+  or remove approved devices, and see who asked to join and played.
 - **Tailcat** provides the encrypted transport: WireGuard, direct UDP
   hole-punching, and a DERP relay fallback when a direct path is impossible.
 - **Android Console Bridge** is an explicit LAN-to-LAN extension for Bedrock
@@ -83,7 +84,7 @@ approved.
 | Identity | Windows device and hosted-game keys sealed with DPAPI; Android bridge key protected by Android Keystore; separate key per hosted game |
 | Desktop app | Dashboard, Servers, Host, People, Host admin, Settings; connection status with the real network path (direct or relay) and latency |
 | Resilience | Auto-reconnect with backoff, local port fallback if the preferred port is busy, diagnostics report with secrets redacted |
-| Agent CLI | `init`, `games add/list/remove`, `requests list/approve/dismiss`, `devices approve/revoke/list`, `invite`, `invite rotate`, `serve`, `status`, `update check`, `update stage` |
+| Agent CLI | `init`, `games add/list/remove`, `requests list/approve/dismiss`, `devices approve/revoke/rename/list`, `invite`, `invite rotate`, `activity`, `serve`, `status`, `update check`, `update stage` |
 | Multiple servers | Import several invitations; connect to several games at once |
 
 See [docs/getting-started.md](docs/getting-started.md) for the full tutorial.
@@ -101,7 +102,7 @@ four hours while GameLink is open. You can turn checks off under
 **Settings → About → Check for updates**. When a release is available,
 **Update** in the app header downloads, verifies and installs it, then
 restarts GameLink. The Windows installer and Linux AppImage support this
-flow. Other builds with a release verification key show a release notes link.
+flow. Keep the AppImage in a folder that only you can change. Other builds with a release verification key show a release notes link.
 Checks use HTTPS GETs with a generic `GameLink` User-Agent.
 
 On Linux, `gamelink-agent update check [--json]` checks for a release and
@@ -159,7 +160,7 @@ tunnel is up, and starts the game:
 | Factorio | Starts `factorio.exe --mp-connect 127.0.0.1:<port>`; Factorio joins on start |
 | Minecraft Bedrock | Needs no program: opens a `minecraft://connect` link that joins the server |
 | Minecraft Java (official launcher) | Starts the launcher. With multiplayer list integration on, select `<server name> (GameLink)` in Multiplayer. Otherwise paste the address Play copies. |
-| Minecraft Java (Prism Launcher) | Use `-l <instance> -s {address}` to join directly, or configure your Prism instances folder in Settings and select the named entry in Multiplayer. |
+| Minecraft Java (Prism Launcher) | Use `-l "<instance>" -s {address}` to join directly (keep the quotes if the name has spaces), or configure your Prism instances folder in Settings and select the named entry in Multiplayer. |
 | Other | Your own connect arguments, with `{address}`, `{host}` or `{port}` |
 
 GameLink gives each saved server a stable local port. If the port is busy,
@@ -169,7 +170,9 @@ the tunnel without starting the game.
 Friends can also enable **Notify me when servers come online**. GameLink checks
 saved servers about every two minutes while the app is open and posts an OS
 notification when a previously offline server answers. Each check reveals to
-the host's agent that the player's device is online.
+the host's agent that the player's device is online. Hosts are notified when
+someone wants to join a game shared from their PC. **Notify me when someone
+wants to join** turns that off.
 
 To stop someone: `gamelink-agent devices revoke --game our-minecraft --key nodekey:...`
 
@@ -178,7 +181,7 @@ To stop someone: `gamelink-agent devices revoke --game our-minecraft --key nodek
 Requirements: Go 1.27+, Rust 1.100 with `llvm-tools`, Zig 0.15.1, Node 22+, and for the desktop app the
 GTK 3/WebKitGTK 4.1 on Linux, or MinGW-w64 gcc/binutils and the WebView2 runtime
 on Windows. See `scripts/build-desktop.sh` and the build guide.
-For Android builds, use Go 1.27.4, Rust 1.100, JDK 21, Android SDK 37,
+For Android builds, use Go 1.27.5, Rust 1.100, JDK 21, Android SDK 37,
 NDK 29.0.14206865, and the checked-in Gradle 9.9.1 wrapper; see
 [docs/building.md](docs/building.md).
 
@@ -224,6 +227,7 @@ diagnostics. GameLink is **not** "100% secure"; read the
 - [Getting started](docs/getting-started.md): the end-to-end tutorial
 - [Pterodactyl host administration](docs/pterodactyl.md): manual discovery and registration
 - [Server setup runbook for AI agents](docs/agent-setup.md)
+- [Run your own relay](docs/self-hosted-relay.md)
 - [Architecture](docs/architecture.md)
 - [Security and threat model](docs/security.md)
 - [Building and releasing](docs/building.md)
@@ -236,9 +240,10 @@ diagnostics. GameLink is **not** "100% secure"; read the
 ## Alpha limitations
 
 - Verified with automated TCP and UDP echo/protocol tests through a real
-  Tailcat relay. **Not verified with the real game clients** (Minecraft Java,
-  Factorio, Minecraft Bedrock). See the [real-game validation matrix and test
-  procedure](docs/validation.md).
+  Tailcat relay. The maintainer has set up and tested an earlier build with a
+  Factorio server and a Minecraft Java server. **No run of the full checks with
+  the real game clients is recorded yet.** See the [real-game validation matrix
+  and test procedure](docs/validation.md).
 - The Windows desktop and Linux host agent are for PC play. Desktop hosting
   has automated tunnel and announcement coverage. The Android app is
   an experimental Bedrock console bridge; direct Xbox/PlayStation hardware,
@@ -250,8 +255,8 @@ diagnostics. GameLink is **not** "100% secure"; read the
   server. That is deliberate (it reveals nothing to strangers) but means
   GameLink can only say "offline, or not approved".
 - Relays (DERP) can see that two keys talk and how much, though never the
-  contents. Using the public relays is a trust decision; you can run your own
-  with `--relay-host`.
+  contents. Using the public relays is a trust decision; you can
+  [run your own](docs/self-hosted-relay.md) with `--relay-host`.
 - The legacy UDP tunnel drops datagrams over 1232 bytes. The opt-in console
   bridge fragments and reassembles Bedrock media datagrams up to 65,507 bytes;
   desktop NetherNet frames media over authenticated TCP streams. TCP may add

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -74,6 +75,229 @@ func TestHostDisconnectsPeerWhenUpstreamNetworkIDChanges(t *testing.T) {
 	defer h.mu.Unlock()
 	if len(h.peers) != 0 {
 		t.Fatal("stale peer prevents a reconnect from learning new metadata")
+	}
+}
+
+// testHost is a host whose Bedrock server is the returned loopback socket.
+func testHost(t *testing.T) (*Host, *net.UDPConn) {
+	t.Helper()
+	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { upstream.Close() })
+	ip := netip.MustParseAddr("127.0.0.1")
+	h, err := NewHost(HostConfig{ServerIP: ip, BindIP: ip,
+		DiscoveryPort: uint16(upstream.LocalAddr().(*net.UDPAddr).Port), MediaPortFirst: 19132, MediaPortLast: 19132})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { h.Close() })
+	return h, upstream
+}
+
+// connectPhone completes the control handshake from a tunnel address. The
+// channel closes when the host has finished with the connection.
+func connectPhone(t *testing.T, h *Host, tunnelIP string) (net.Conn, <-chan struct{}) {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { b.Close() })
+	done := make(chan struct{})
+	go func() {
+		h.HandleTCP(remoteConn{a, &net.TCPAddr{IP: net.ParseIP(tunnelIP), Port: 12}})
+		close(done)
+	}()
+	b.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := WriteControl(b, ControlMessage{Version: 1, Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := ReadControl(b); err != nil || m.Type != "hello" {
+		t.Fatalf("no hello from the host: %+v %v", m, err)
+	}
+	return b, done
+}
+
+// answerAs waits for the host's next request and answers it with data.
+func answerAs(t *testing.T, upstream *net.UDPConn, data []byte) {
+	t.Helper()
+	buf := make([]byte, 4096)
+	upstream.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, peer, err := upstream.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream.WriteToUDP(discovery.Marshal(&discovery.ResponsePacket{ApplicationData: data}, 42), peer)
+}
+
+func advertisement(t *testing.T) []byte {
+	t.Helper()
+	data, err := (&discovery.ServerData{Nonce: "test", AcceptsOnlineAuth: true}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// A phone that lost its path comes back while the host still holds its old
+// connection. The newer one replaces it.
+//
+// Another device cannot use this to push a phone off. The host knows a phone
+// only by the source address of its tunnel connection. That address is derived
+// from the device's public key, WireGuard drops packets from any other source,
+// and GameServer.authorize has already checked it against the approved devices.
+// The hello message names no device, so there is nothing in it to forge.
+func TestReturningPhoneReplacesItsOldConnection(t *testing.T) {
+	h, upstream := testHost(t)
+	old, oldDone := connectPhone(t, h, "fd00::123")
+	other, otherDone := connectPhone(t, h, "fd00::456")
+	for range 2 {
+		answerAs(t, upstream, advertisement(t))
+	}
+	for _, c := range []net.Conn{old, other} {
+		if m, err := ReadControl(c); err != nil || m.Type != "advertisement" {
+			t.Fatalf("advertisement: %+v %v", m, err)
+		}
+	}
+	if err := WriteControl(old, ControlMessage{Version: 1, Type: "offer", Session: 7, PeerIP: "10.0.0.2", Data: "v=0\r\n"}); err != nil {
+		t.Fatal(err)
+	}
+	sessions := func() int { h.mu.Lock(); defer h.mu.Unlock(); return h.sessions }
+	waitUntil(t, "the first session", func() bool { return sessions() == 1 })
+
+	// The replacement also works at the limit of eight phones.
+	for i := range 6 {
+		connectPhone(t, h, fmt.Sprintf("fd00::%d", i+1))
+	}
+	_, newDone := connectPhone(t, h, "fd00::123")
+	select {
+	case <-oldDone:
+	case <-time.After(time.Second):
+		t.Fatal("the old connection is still open")
+	}
+	waitUntil(t, "the old session to end", func() bool { return sessions() == 0 })
+	select {
+	case <-newDone:
+		t.Fatal("closing the old connection ended the new one")
+	case <-otherDone:
+		t.Fatal("a returning phone ended another phone's connection")
+	default:
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.peers) != 8 || h.peers[netip.MustParseAddr("fd00::123")] == nil {
+		t.Fatalf("host kept %d phones, want 8", len(h.peers))
+	}
+}
+
+// A phone must not keep offering a world whose server has stopped.
+func TestHostDropsPhoneWhenServerStopsAnswering(t *testing.T) {
+	h, _ := testHost(t)
+	h.askEvery = 30 * time.Millisecond
+	// Nobody has answered this phone yet, so it has no world to withdraw.
+	_, waiting := connectPhone(t, h, "fd00::456")
+	select {
+	case <-waiting:
+		t.Fatal("dropped a phone that is still waiting for the server")
+	case <-time.After(5 * h.askEvery):
+	}
+
+	h, upstream := testHost(t)
+	h.askEvery = 30 * time.Millisecond
+	phone, done := connectPhone(t, h, "fd00::123")
+	answered := time.Now()
+	answerAs(t, upstream, advertisement(t))
+	if m, err := ReadControl(phone); err != nil || m.Type != "advertisement" {
+		t.Fatalf("advertisement: %+v %v", m, err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the phone still offers a stopped server")
+	}
+	if lasted := time.Since(answered); lasted < 3*h.askEvery {
+		t.Fatalf("dropped the phone after only %v", lasted)
+	}
+}
+
+// Game traffic proves that the server runs, even if it stops advertising.
+func TestHostKeepsPhoneWhileServerSendsMedia(t *testing.T) {
+	h, _ := testHost(t)
+	h.askEvery = 30 * time.Millisecond
+	_, done := connectPhone(t, h, "fd00::123")
+	h.mu.Lock()
+	p := h.peers[netip.MustParseAddr("fd00::123")]
+	h.mu.Unlock()
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow, phone := net.Pipe()
+	defer phone.Close()
+	go io.Copy(io.Discard, phone)
+	from := server.LocalAddr().(*net.UDPAddr).AddrPort()
+	s := &hostSession{peer: p, id: 1, socket: socket, targets: map[netip.AddrPort]bool{from: true}, touched: time.Now(), created: time.Now()}
+	p.mu.Lock()
+	p.remote, p.heard = 42, time.Now()
+	p.flow = packetConn{remoteConn{flow, &net.UDPAddr{}}}
+	p.sessions[1] = s
+	p.mu.Unlock()
+	h.mu.Lock()
+	h.sessions++
+	h.mu.Unlock()
+	p.wg.Add(1)
+	go func() { defer p.wg.Done(); s.readMedia() }()
+	for range 40 {
+		server.WriteToUDPAddrPort([]byte("game"), socket.LocalAddr().(*net.UDPAddr).AddrPort())
+		select {
+		case <-done:
+			t.Fatal("dropped a phone during play")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("kept the phone after the server stopped")
+	}
+}
+
+func TestHostReportsUnreadableAdvertisementOnce(t *testing.T) {
+	h, upstream := testHost(t)
+	h.askEvery = 10 * time.Millisecond
+	events := make(chan string, 8)
+	h.cfg.Event = func(kind, message string) { events <- kind + ": " + message }
+	phone, _ := connectPhone(t, h, "fd00::123")
+	future := advertisement(t)
+	future[0] = 8
+	for range 3 {
+		answerAs(t, upstream, future)
+	}
+	// The first message the phone gets is for the advertisement it can read.
+	readable := advertisement(t)
+	answerAs(t, upstream, readable)
+	m, err := ReadControl(phone)
+	if err != nil || m.Type != "advertisement" || m.Data != base64.StdEncoding.EncodeToString(readable) {
+		t.Fatalf("advertisement: %+v %v", m, err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("%d events, want 1", len(events))
+	}
+	if e := <-events; !strings.HasPrefix(e, "warning: ") || !strings.Contains(e, "version 8") {
+		t.Fatal(e)
+	}
+}
+
+func waitUntil(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
 	}
 }
 
@@ -165,7 +389,7 @@ func TestHostDiscoveryAndSignaling(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	payload := bytes.Repeat([]byte("x"), 3000)
-	packets, _ := Fragment(33, 1, payload)
+	packets := fragments(33, 1, payload)
 	for _, packet := range packets {
 		if _, err = b.Write(packet); err != nil {
 			t.Fatal(err)

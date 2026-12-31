@@ -116,6 +116,21 @@ func TestStartUnsupportedBridgeAndCancellableReconnect(t *testing.T) {
 	r.Stop()
 }
 
+func TestRetryDelayStartsOverAfterWorkingSession(t *testing.T) {
+	var delay time.Duration
+	for _, want := range []time.Duration{1, 2, 4, 8, 16, 30, 30} {
+		if delay = retryDelay(delay, false, time.Hour); delay != want*time.Second {
+			t.Fatalf("delay %v, want %v", delay, want*time.Second)
+		}
+	}
+	if delay = retryDelay(delay, true, time.Second); delay != 30*time.Second {
+		t.Fatalf("waits %v after a session that ended right away", delay)
+	}
+	if delay = retryDelay(delay, true, time.Minute); delay != time.Second {
+		t.Fatalf("waits %v after a session that worked", delay)
+	}
+}
+
 func TestPrivateLANValidation(t *testing.T) {
 	for _, tc := range []struct {
 		ip   string

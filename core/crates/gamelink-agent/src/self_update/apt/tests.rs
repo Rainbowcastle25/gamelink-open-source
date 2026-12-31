@@ -275,6 +275,62 @@ fn apt_scopes_downloads_and_installs_only_gamelink_then_rolls_back_on_failed_hea
 }
 
 #[test]
+fn a_release_too_old_to_roll_back_to_explains_the_manual_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = sandbox(dir.path());
+    let work = paths.update.join(WORK);
+    request(&paths, NEW, ID, ID);
+    // The repository no longer lists the installed version.
+    let packages = format!(
+        "Package: {PACKAGE}\nVersion: {NEW}\nArchitecture: amd64\nSHA256: {}\n",
+        "0".repeat(64)
+    );
+    let apt = Apt {
+        work: &work,
+        command: |program: &str, args: &[&str], dir: &Path| match program {
+            "apt-get" if args.last() == Some(&"update") => {
+                let lists = dir.parent().unwrap().join("lists");
+                fs::write(lists.join("repo_InRelease"), "signed data").unwrap();
+                fs::write(lists.join("repo_main_binary-amd64_Packages"), &packages).unwrap();
+                Ok(String::new())
+            }
+            "apt-cache" => Ok(format!("  Candidate: {NEW}\n")),
+            "gpgv" => {
+                let digest = Sha256::digest(packages.as_bytes());
+                let size = packages.len();
+                fs::write(
+                    dir.join("Release"),
+                    format!(
+                        "Suite: stable\nSHA256:\n {digest:x} {size} main/binary-amd64/Packages\n"
+                    ),
+                )
+                .unwrap();
+                Ok(String::new())
+            }
+            "dpkg-query" => Ok(format!("{PACKAGE} install ok installed {OLD}")),
+            "dpkg" if args == ["--print-architecture"] => Ok("amd64\n".into()),
+            _ => panic!("unexpected command {program} {args:?}"),
+        },
+    };
+    let reason = run(
+        &paths,
+        effective_uid(),
+        &apt,
+        &test_service(&Cell::new(Some(OLD))),
+        |_, _| Ok("0".repeat(64)),
+        || Ok(File::open(dir.path()).unwrap()),
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert!(reason.contains(OLD), "{reason}");
+    assert!(
+        reason.ends_with("sudo apt update && sudo apt install gamelink-agent"),
+        "{reason}"
+    );
+    assert_eq!(paths.status(effective_uid()).reason, Some(reason));
+}
+
+#[test]
 fn held_package_is_declined_before_fetch_or_install() {
     let dir = tempfile::tempdir().unwrap();
     let paths = sandbox(dir.path());

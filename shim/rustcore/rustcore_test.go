@@ -13,8 +13,11 @@ import (
 	"testing"
 )
 
-const startInput = `{"state":{"phase":"idle","generation":0,"message":null,"name":null,"serverId":null},` +
-	`"event":{"type":"start","server":{"id":"world-1","name":"World","game":"minecraft-bedrock","bridgeVersion":1},"localIpv4":"192.168.1.25"}}`
+// A method with the default input limit, and valid input for it.
+const (
+	method = "games.valid_protocol"
+	input  = `{"proto":"tcp"}`
+)
 
 func wantCode(t *testing.T, err error, code string) *Error {
 	t.Helper()
@@ -45,50 +48,32 @@ func TestVersion(t *testing.T) {
 	}
 }
 
-func TestLifecycleReduceRoundTrip(t *testing.T) {
-	out, err := Call("lifecycle.reduce", []byte(startInput))
-	if err != nil {
-		t.Fatal(err)
+func TestInvokeRoundTrip(t *testing.T) {
+	out, err := Call(method, []byte(input))
+	if err != nil || string(out) != `{"error":"","value":true}` {
+		t.Fatalf("unexpected result %s %v", out, err)
 	}
-	var r struct {
-		State struct {
-			Phase      string `json:"phase"`
-			Generation uint64 `json:"generation"`
-			ServerID   string `json:"serverId"`
-		} `json:"state"`
-		Effects []struct {
-			Type       string `json:"type"`
-			Generation uint64 `json:"generation"`
-			ServerID   string `json:"server_id"`
-			LocalIPv4  string `json:"local_ipv4"`
-		} `json:"effects"`
-	}
-	if err := json.Unmarshal(out, &r); err != nil {
-		t.Fatal(err)
-	}
-	if r.State.Phase != "connecting" || r.State.Generation != 1 || r.State.ServerID != "world-1" {
-		t.Fatalf("unexpected state %s", out)
-	}
-	if len(r.Effects) != 1 || r.Effects[0].Type != "start_transport" || r.Effects[0].Generation != 1 ||
-		r.Effects[0].ServerID != "world-1" || r.Effects[0].LocalIPv4 != "192.168.1.25" {
-		t.Fatalf("unexpected effects %s", out)
+	var text string
+	err = Invoke("invite.decode", map[string]string{"text": ""}, &text)
+	if err == nil || err.Error() != "paste an invitation first" {
+		t.Fatalf("domain error text changed: %v", err)
 	}
 }
 
-func TestInvalidReducerInput(t *testing.T) {
-	_, err := Call("lifecycle.reduce", []byte("{"))
+func TestMalformedInput(t *testing.T) {
+	_, err := Call(method, []byte("{"))
 	wantCode(t, err, "invalid_json")
 }
 
 func TestOversizedInput(t *testing.T) {
 	big := bytes.Repeat([]byte(" "), MaxInputBytes+1)
-	_, err := Call("lifecycle.reduce", big)
+	_, err := Call(method, big)
 	wantCode(t, err, "input_too_large")
 	// Rust enforces the same bound if the Go precheck is bypassed.
-	_, err = callRust("lifecycle.reduce", big)
+	_, err = callRust(method, big)
 	wantCode(t, err, "input_too_large")
 	// Exactly at the limit reaches the parser.
-	_, err = Call("lifecycle.reduce", big[:MaxInputBytes])
+	_, err = Call(method, big[:MaxInputBytes])
 	wantCode(t, err, "invalid_json")
 }
 
@@ -107,8 +92,22 @@ func TestUnknownMethod(t *testing.T) {
 	wantCode(t, err, "unknown_method")
 }
 
+// Go must not reach files, programs or saved settings through the core. The
+// Rust hosts own them and link the core directly.
+func TestHostMethodsAreNotExported(t *testing.T) {
+	for _, m := range []string{
+		"storage.read", "storage.write", "storage.unseal", "storage.identity_load",
+		"config.agent_load", "config.agent_mutate", "config.client_open", "config.keys_load",
+		"launch.program", "launch.uri", "desktop.launch_plan",
+		"supervisor.reduce", "client_lifecycle.reduce", "lifecycle.reduce",
+	} {
+		_, err := callRust(m, []byte("{}"))
+		wantCode(t, err, "unknown_method")
+	}
+}
+
 func TestInvalidUTF8(t *testing.T) {
-	_, err := Call("lifecycle.reduce", []byte("{\"a\":\"\xff\"}"))
+	_, err := Call(method, []byte("{\"a\":\"\xff\"}"))
 	wantCode(t, err, "invalid_utf8")
 }
 
@@ -118,11 +117,10 @@ func TestErrorsDoNotEchoInput(t *testing.T) {
 		method string
 		input  []byte
 	}{
-		{"lifecycle.reduce", []byte(`{"` + secret + `":`)},
-		{"lifecycle.reduce", []byte(`{"state":"` + secret + `"}`)},
-		{"lifecycle.reduce", []byte(secret + "\xff")},
+		{method, []byte(`{"` + secret + `":`)},
+		{method, []byte(secret + "\xff")},
 		{secret, []byte(secret)},
-		{"lifecycle.reduce", []byte(strings.Repeat(secret, 2000))},
+		{method, []byte(strings.Repeat(secret, 2000))},
 	}
 	for i, tc := range cases {
 		_, err := callRust(tc.method, tc.input)
@@ -145,11 +143,11 @@ func TestConcurrentCalls(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := range 50 {
-				method, input := "lifecycle.reduce", []byte(startInput)
+				m, in := method, []byte(input)
 				if (i+j)%3 == 0 {
-					method, input = "version", nil
+					m, in = "version", nil
 				}
-				out, err := Call(method, input)
+				out, err := Call(m, in)
 				if err != nil {
 					errs <- fmt.Errorf("worker %d call %d: %w", i, j, err)
 					return

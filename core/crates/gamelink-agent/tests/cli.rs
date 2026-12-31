@@ -22,8 +22,12 @@ fn ok(dir: &Path, args: &[&str]) -> Output {
 }
 fn legacy_help(text: &str) -> String {
     // Keep the frozen Go oracle for existing text; only the explicitly added
-    // host, request, invitation and update features are outside that contract.
+    // host, request, invitation, activity, rename and update features are outside that contract.
     text.replace(
+        "revoke a device (a running agent ends its session; others stay connected)",
+        "revoke a device (a running agent restarts that game and ends the session)",
+    )
+    .replace(
         "  host refresh                  discover/register Pterodactyl games once (no background scan)\n",
         "",
     )
@@ -45,9 +49,12 @@ fn legacy_help(text: &str) -> String {
     )
     .replace("  update install-apt            install the staged Debian package (root helper)\n", "")
     .replace(
-        "\nMachine-readable output: status, games list, devices list, requests list and host refresh accept --json.\n  host detect --panel-url URL --token-file PATH [--node-id N] [--out PATH] [--json]\n  host check --config PATH [--listen 127.0.0.1:8467] [--json]\nDetect exits 3 when a node decision is needed; check exits 1 if any check fails.\n",
+        "\nMachine-readable output: status, activity, games list, devices list, requests list and host refresh accept --json.\n  host detect --panel-url URL --token-file PATH [--node-id N] [--out PATH] [--json]\n  host check --config PATH [--listen 127.0.0.1:8467] [--json]\nDetect exits 3 when a node decision is needed; check exits 1 if any check fails.\n",
         "",
     )
+    .replace("  devices rename                change the name you remember a device by\n", "")
+    .replace("  activity [--game ID]          show who asked to join, was approved or removed, and played\n", "")
+    .replace("approve|revoke|rename|list", "approve|revoke|list")
     .replace("  requests list [--game ID]     list pending join requests\n", "")
     .replace("  requests approve <id|key>    approve a pending device for its game (optional --label)\n", "")
     .replace("  requests dismiss <id|key>    remove a pending request from the list\n", "")
@@ -254,6 +261,58 @@ fn migrated_admin_flow_and_private_storage() {
     assert!(!dir.join("keys/survival-world.json").exists());
 }
 #[test]
+fn devices_are_renamed_and_activity_is_readable_without_a_running_agent() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("agent");
+    ok(&dir, &["init"]);
+    let host = "derp.example.com";
+    ok(
+        &dir,
+        &["games", "add", "--type", "factorio", "--relay-host", host],
+    );
+    let key = format!("nodekey:{}", "a".repeat(64));
+    let device = ["--game", "factorio", "--key", &key];
+    let rename = |label: &[&str]| run(&dir, &[&["devices", "rename"], &device[..], label].concat());
+    assert!(!rename(&["--label", "Sam"]).status.success());
+    ok(&dir, &[&["devices", "approve"], &device[..]].concat());
+    assert!(!rename(&[]).status.success(), "a name must be given");
+    assert!(rename(&["--label", "Sam's PC"]).status.success());
+    let listed = ok(&dir, &["devices", "list", "--json"]).stdout;
+    let listed: Value = serde_json::from_slice(&listed).unwrap();
+    assert_eq!(listed["devices"][0]["label"], "Sam's PC");
+    assert!(rename(&["--label", ""]).status.success());
+    let cleared = ok(&dir, &["devices", "list", "--json"]).stdout;
+    let cleared: Value = serde_json::from_slice(&cleared).unwrap();
+    assert_eq!(cleared["devices"][0]["label"], "");
+
+    let empty = ok(&dir, &["activity"]).stdout;
+    assert!(String::from_utf8_lossy(&empty).starts_with("No activity recorded."));
+    let entry = |game: &str, kind: &str, time: &str| json!({"time":time,"kind":kind,"game":game,"gameName":"Factory","publicKey":key,"label":"Sam"});
+    let history = json!({"games":{},"entries":[
+        entry("factorio", "approved", "2026-12-01T10:00:00Z"),
+        entry("factorio", "connected", "2026-12-02T10:00:00Z"),
+        entry("other", "revoked", "2026-12-03T10:00:00Z")
+    ]});
+    std::fs::write(dir.join("activity.json"), history.to_string()).unwrap();
+    let text = ok(&dir, &["activity", "--game", "factorio"]).stdout;
+    let text = String::from_utf8(text).unwrap();
+    let lines: Vec<_> = text.lines().map(str::trim_end).collect();
+    assert_eq!(
+        lines,
+        [
+            "TIME                  ACTIVITY",
+            "2026-12-02T10:00:00Z  Sam started playing Factory",
+            "2026-12-01T10:00:00Z  Approved Sam for Factory"
+        ]
+    );
+    let newest = ok(&dir, &["activity", "--limit", "1", "--json"]).stdout;
+    let newest: Value = serde_json::from_slice(&newest).unwrap();
+    assert_eq!(newest["activity"].as_array().unwrap().len(), 1);
+    assert_eq!(newest["activity"][0]["kind"], "revoked");
+    assert!(!run(&dir, &["activity", "--limit", "-1"]).status.success());
+}
+
+#[test]
 fn migrated_bad_inputs_and_go_flag_quirks() {
     let dir = tempfile::tempdir().unwrap();
     ok(dir.path(), &["init", "ignored", "--unknown"]);
@@ -411,6 +470,10 @@ fn frozen_go_admin_output() {
                     "Nobody can reach it yet: no devices are approved. Share a private invitation with:\n  gamelink-agent invite --game survival-world",
                     "Nobody can reach it yet: no devices are approved. Next:\n  gamelink-agent devices approve --game survival-world --key nodekey:<friend's key> --label <name>\n  gamelink-agent invite --game survival-world",
                 )
+                .replace(
+                    "Revoked. A running agent ends that device's open sessions in \"survival-world\" within a few seconds and blocks new ones.\nOther approved devices stay connected.",
+                    "Revoked. A running agent restarts \"survival-world\" within a few seconds, which ends that device's open sessions and blocks new ones.\nOther approved devices reconnect automatically after the brief restart.",
+                )
         };
         assert_eq!(
             out.status.code(),
@@ -430,6 +493,77 @@ fn frozen_go_admin_output() {
     }
 }
 
+struct Child(std::process::Child);
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn games_are_served_without_a_usable_host_administration_api() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    ok(dir.path(), &["init"]);
+    let host = dir.path().join("host.json");
+    let private = |name: &str, data: &str| {
+        gamelink_core::storage::write_atomic(&dir.path().join(name), data.as_bytes()).unwrap()
+    };
+    private("admin.token", &"x".repeat(40));
+    private("app.token", "test-panel-token");
+    let settings = |client: &str| {
+        json!({"adminTokenFile":"admin.token","applicationTokenFile":"app.token","clientTokenFile":client})
+            .to_string()
+    };
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    for (client, reason) in [("missing.token", "clientTokenFile"), ("", "--host-listen")] {
+        private("host.json", &settings(client));
+        let log = dir.path().join("log");
+        let mut child = Child(
+            Command::new(env!("CARGO_BIN_EXE_gamelink-agent"))
+                .arg("--dir")
+                .arg(dir.path())
+                .args(["serve", "--host-listen", &address, "--host-config"])
+                .arg(&host)
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dir.path().join("runtime.json").is_file() {
+            assert!(Instant::now() < deadline, "serve did not initialize");
+            assert!(child.0.try_wait().unwrap().is_none(), "serve exited early");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log.contains("host administration is off") && log.contains(reason),
+            "{log}"
+        );
+        drop(child);
+        std::fs::remove_file(dir.path().join("runtime.json")).unwrap();
+    }
+    // An address that is not loopback is a mistake in the command itself.
+    let out = run(
+        dir.path(),
+        &[
+            "serve",
+            "--host-config",
+            host.to_str().unwrap(),
+            "--host-listen",
+            "0.0.0.0:8467",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(!dir.path().join("runtime.json").exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn serve_shutdown_when_signal_lands_on_a_runtime_thread() {
@@ -439,13 +573,6 @@ fn serve_shutdown_when_signal_lands_on_a_runtime_thread() {
     };
     let dir = tempfile::tempdir().unwrap();
     ok(dir.path(), &["init"]);
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let mut child = Child(
         Command::new(env!("CARGO_BIN_EXE_gamelink-agent"))
             .arg("--dir")

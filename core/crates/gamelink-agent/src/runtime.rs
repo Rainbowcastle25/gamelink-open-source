@@ -1,9 +1,13 @@
 //! Serialized host loop. Rust owns observations, effects and publication; Go
 //! receives one generation's validated network parameters and owns its handles.
 use crate::{
-    bridge, config, invitations, json, log, now, pure, requests, rows, s, storage, Result,
+    bridge, config, invitations, json, log, now, pure, redact, requests, rows, s, storage, Result,
 };
-use gamelink_core::supervisor::{self, Effect, Event, State};
+use gamelink_core::{
+    history::{self, History, Sessions},
+    requests::Store,
+    supervisor::{self, Effect, Event, ObservedGame, State},
+};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -13,23 +17,31 @@ use std::{
 };
 
 pub fn serve(dir: &Path, stopping: &AtomicBool, verbose: bool) -> Result<()> {
-    let mut runtime = Runtime {
-        dir,
-        state: State::default(),
-        origin: Instant::now(),
-        started: now(),
-        games: vec![],
-        request_scopes: BTreeMap::new(),
-        running_identities: BTreeMap::new(),
-        request_store_failed: false,
-        verbose,
-    };
+    let mut runtime = Runtime::new(dir, verbose);
     let result = runtime.run(stopping);
     // Always release resources, including a successful start whose completion
     // could not be reduced. Dropping the outer Host repeats this idempotently.
     let cleanup = bridge::call(json!({"method":"shutdown"}));
     let _ = std::fs::remove_file(dir.join("runtime.json"));
     result.and(cleanup.map(|_| ()))
+}
+fn drain_logs() -> Result<()> {
+    for line in rows(&bridge::call(json!({"method":"logs"}))?) {
+        log(line.as_str().unwrap_or("[redacted]"));
+    }
+    Ok(())
+}
+/// Moves out when each device last started to play. runtime.json holds only
+/// counters.
+fn take_sessions(stats: &mut Value) -> Sessions {
+    let mut sessions = Sessions::new();
+    for (id, stats) in stats.as_object_mut().into_iter().flatten() {
+        let connected = stats.as_object_mut().and_then(|s| s.remove("connected"));
+        if let Some(Ok(connected)) = connected.map(serde_json::from_value) {
+            sessions.insert(id.clone(), connected);
+        }
+    }
+    sessions
 }
 struct Runtime<'a> {
     dir: &'a Path,
@@ -40,9 +52,39 @@ struct Runtime<'a> {
     request_scopes: BTreeMap<String, requests::Scope>,
     running_identities: BTreeMap<String, String>,
     request_store_failed: bool,
+    status_write_failed: bool,
+    config_problem: Option<String>,
+    /// The games of the last configuration, if it was valid.
+    configured: Option<Vec<Value>>,
+    requests: Store,
+    history: Option<History>,
+    history_failed: bool,
+    /// Who played since the history was last updated. Go forgets this when it
+    /// closes a game or removes a device.
+    sessions: Sessions,
     verbose: bool,
 }
-impl Runtime<'_> {
+impl<'a> Runtime<'a> {
+    fn new(dir: &'a Path, verbose: bool) -> Self {
+        Self {
+            dir,
+            state: State::default(),
+            origin: Instant::now(),
+            started: now(),
+            games: vec![],
+            request_scopes: BTreeMap::new(),
+            running_identities: BTreeMap::new(),
+            request_store_failed: false,
+            status_write_failed: false,
+            config_problem: None,
+            configured: None,
+            requests: Store::default(),
+            history: None,
+            history_failed: false,
+            sessions: Sessions::new(),
+            verbose,
+        }
+    }
     fn tick_ns(&self) -> i64 {
         self.origin.elapsed().as_nanos().min(i64::MAX as u128) as i64
     }
@@ -55,7 +97,8 @@ impl Runtime<'_> {
         let mut poll = Instant::now();
         let mut heartbeat = poll;
         while !stopping.load(Ordering::Relaxed) {
-            if Instant::now() >= poll {
+            let polled = Instant::now() >= poll;
+            if polled {
                 self.reconcile()?;
                 poll = Instant::now() + Duration::from_secs(1);
             }
@@ -63,13 +106,21 @@ impl Runtime<'_> {
                 self.publish()?;
                 heartbeat = Instant::now() + Duration::from_secs(5);
             }
-            for line in rows(&bridge::call(json!({"method":"logs"}))?) {
-                log(line.as_str().unwrap_or("[redacted]"));
+            // Go keeps only the last 128 lines, which verbose output can fill
+            // within a second. Otherwise avoid waking Go for nothing.
+            if polled || self.verbose {
+                drain_logs()?;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        let _ = drain_logs();
         self.publish_requests();
+        self.note_sessions();
+        self.record_history(true);
         let out = self.reduce(Event::Shutdown)?;
+        // Ending a busy game's sessions takes seconds, so end them all at once.
+        // The stops below then find nothing left to wait for.
+        bridge::call(json!({"method":"stop_all"}))?;
         self.finish_effects(&out.effects).map(|_| ())
     }
     fn observe_config(&mut self) -> Result<(Event, BTreeMap<String, Value>)> {
@@ -77,65 +128,95 @@ impl Runtime<'_> {
             "config.agent_load",
             json!({"path":self.dir.join("agent.json")}),
         );
-        let mut games = BTreeMap::new();
         self.request_scopes.clear();
-        let event = match cfg {
+        self.configured = None;
+        let observed = cfg.and_then(|cfg| {
+            let observed = self.observe_games(&cfg)?;
+            self.configured = Some(rows(&cfg["games"]).to_vec());
+            Ok(observed)
+        });
+        let (event, games) = match observed {
             Err(cause) => {
-                log("configuration problem; stopping affected game resources");
-                Event::InvalidConfig { cause }
-            }
-            Ok(cfg) => {
-                let mut observed = vec![];
-                for game in rows(&cfg["games"]) {
-                    let id = s(game, "id");
-                    let keys = invitations::load_keys(self.dir, id);
-                    let mt = std::fs::metadata(self.dir.join("keys").join(format!("{id}.json")))
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|t| t.as_nanos().min(i64::MAX as u128) as i64)
-                        .unwrap_or(0);
-                    let mut approved_error = None;
-                    for device in rows(&game["devices"]) {
-                        if let Err(error) = pure::dispatch(
-                            "identity.public_key",
-                            json!({"text":device["publicKey"]}),
-                        ) {
-                            approved_error =
-                                Some(format!("device {:?}: {error}", s(device, "label")));
-                            break;
-                        }
-                    }
-                    let mut observation =
-                        json!({"game":game,"keyMtimeNs":mt,"approvedError":approved_error});
-                    if let Ok(keys) = keys {
-                        let expired = pure::check_invite_expiry(&keys["expiresAt"]).is_err();
-                        let knock_enabled = game["knockEnabled"] == true;
-                        let scope = requests::Scope::new(game, keys);
-                        observation["keyIdentity"] = json!(format!(
-                            "{}|{}",
-                            scope.identity,
-                            s(&scope.keys, "expiresAt")
-                        ));
-                        observation["knockEnabled"] = json!(knock_enabled);
-                        observation["expired"] = json!(expired);
-                        if !expired
-                            && game["disabled"] != true
-                            && observation["approvedError"].is_null()
-                        {
-                            self.request_scopes.insert(id.to_owned(), scope);
-                        }
-                    }
-                    observed.push(observation);
-                    games.insert(id.to_owned(), game.clone());
+                // A partly read file must not grant anything.
+                self.request_scopes.clear();
+                if self.config_problem.as_ref() != Some(&cause) {
+                    log(&format!(
+                        "configuration problem; stopping all games until it is fixed: {}",
+                        redact(&cause, &[])
+                    ));
+                    self.config_problem = Some(cause.clone());
                 }
-                serde_json::from_value(
-                    json!({"type":"observe","games":observed,"nowNs":self.tick_ns()}),
+                (Event::InvalidConfig { cause }, BTreeMap::new())
+            }
+            Ok((observed, games)) => {
+                if self.config_problem.take().is_some() {
+                    log("configuration is valid again");
+                }
+                let now_ns = self.tick_ns();
+                (
+                    Event::Observe {
+                        games: observed,
+                        now_ns,
+                    },
+                    games,
                 )
-                .map_err(|_| "invalid host observation")?
             }
         };
         Ok((event, games))
+    }
+    /// Any error here means the whole file is unusable, so it names the game.
+    fn observe_games(
+        &mut self,
+        cfg: &Value,
+    ) -> Result<(Vec<ObservedGame>, BTreeMap<String, Value>)> {
+        let mut games = BTreeMap::new();
+        let mut observed = vec![];
+        for (index, game) in rows(&cfg["games"]).iter().enumerate() {
+            let id = s(game, "id");
+            if id.is_empty() {
+                return Err(format!("game number {} has no id", index + 1));
+            }
+            if games.insert(id.to_owned(), game.clone()).is_some() {
+                return Err(format!("more than one game has the id {id:?}"));
+            }
+            let keys = invitations::load_keys(self.dir, id);
+            let mt = std::fs::metadata(self.dir.join("keys").join(format!("{id}.json")))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|t| t.as_nanos().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            let mut approved_error = None;
+            for device in rows(&game["devices"]) {
+                if let Err(error) =
+                    pure::dispatch("identity.public_key", json!({"text":device["publicKey"]}))
+                {
+                    approved_error = Some(format!("device {:?}: {error}", s(device, "label")));
+                    break;
+                }
+            }
+            let mut observation =
+                json!({"game":game,"keyMtimeNs":mt,"approvedError":approved_error});
+            if let Ok(keys) = keys {
+                let expired = pure::check_invite_expiry(&keys["expiresAt"]).is_err();
+                let knock_enabled = game["knockEnabled"] == true;
+                let scope = requests::Scope::new(game, keys);
+                observation["keyIdentity"] = json!(format!(
+                    "{}|{}",
+                    scope.identity,
+                    s(&scope.keys, "expiresAt")
+                ));
+                observation["knockEnabled"] = json!(knock_enabled);
+                observation["expired"] = json!(expired);
+                if !expired && game["disabled"] != true && observation["approvedError"].is_null() {
+                    self.request_scopes.insert(id.to_owned(), scope);
+                }
+            }
+            observed.push(
+                serde_json::from_value(observation).map_err(|e| format!("game {id:?}: {e}"))?,
+            );
+        }
+        Ok((observed, games))
     }
 
     fn reconcile(&mut self) -> Result<()> {
@@ -146,7 +227,7 @@ impl Runtime<'_> {
         loop {
             if !change.has_grants() {
                 self.finish_effects(&change.effects)?;
-                self.state = change.state;
+                self.state.adopt(change.state, &change.effects);
                 break;
             }
             let Some(lock) = config::try_lock_mutations(self.dir)? else {
@@ -189,28 +270,61 @@ impl Runtime<'_> {
         Ok(())
     }
     fn publish_requests(&mut self) {
-        let failed =
-            requests::publish(self.dir, &self.request_scopes, &self.running_identities).is_err();
+        let published = requests::publish(self.dir, &self.request_scopes, &self.running_identities);
+        let failed = published.is_err();
+        if let Ok(store) = published {
+            self.requests = store;
+        }
         if failed && !self.request_store_failed {
             log("could not publish join requests");
         }
         self.request_store_failed = failed;
     }
+    /// Closing games and removing access must not depend on this.
+    fn note_sessions(&mut self) {
+        if let Ok(mut stats) = bridge::call(json!({"method":"stats"})) {
+            self.add_sessions(&mut stats);
+        }
+    }
+    /// Keeps what a game reported before it was restarted.
+    fn add_sessions(&mut self, stats: &mut Value) {
+        for (id, times) in take_sessions(stats) {
+            self.sessions.entry(id).or_default().extend(times);
+        }
+    }
     fn finish_effects(&mut self, effects: &[Effect]) -> Result<bool> {
         let mut stopped = false;
+        let ends_sessions = |e: &Effect| matches!(e, Effect::Stop { .. } | Effect::Revoke { .. });
+        if effects.iter().any(ends_sessions) {
+            self.note_sessions();
+        }
         for effect in effects {
             match effect {
                 Effect::Log { message } => {
                     // Policy logs may contain a network failure. Apply the same
                     // fail-closed redactor used by all other public diagnostics.
-                    let redacted =
-                        pure::dispatch("security.redact", json!({"text":message,"secrets":[]}))?;
-                    log(redacted.as_str().unwrap_or("[redacted]"));
+                    log(&redact(message, &[]));
                 }
                 Effect::Stop { id, generation } => {
                     bridge::call(json!({"method":"stop","id":id,"generation":generation}))?;
                     self.running_identities.remove(id);
                     self.state.record_stop(id, *generation);
+                    stopped = true;
+                }
+                Effect::Revoke {
+                    id,
+                    generation,
+                    revoked,
+                } => {
+                    let request = json!({"method":"revoke","id":id,"generation":generation,"approved":revoked});
+                    if bridge::call(request).is_ok() {
+                        self.state.record_revoke(id, *generation, revoked);
+                    } else {
+                        log("could not end one device's access alone; restarting the game");
+                        bridge::call(json!({"method":"stop","id":id,"generation":generation}))?;
+                        self.running_identities.remove(id);
+                        self.state.record_stop(id, *generation);
+                    }
                     stopped = true;
                 }
                 Effect::Start { .. } | Effect::Allow { .. } => {}
@@ -284,8 +398,51 @@ impl Runtime<'_> {
             .insert(id.to_owned(), requests::identity(&keys));
         Ok(())
     }
-    fn publish(&self) -> Result<()> {
-        let stats = bridge::call(json!({"method":"stats"}))?;
+    /// The history only informs the owner, so a problem with it is logged and
+    /// never affects a game.
+    fn record_history(&mut self, stopping: bool) {
+        let path = self.dir.join(history::FILE);
+        let saved = match &mut self.history {
+            Some(history) => Ok(history),
+            none => History::open(&path).map(|opened| none.insert(opened)),
+        }
+        .and_then(|history| {
+            let now = chrono::Utc::now();
+            if let Some(games) = &self.configured {
+                history.observe(
+                    games,
+                    &self.request_scopes,
+                    &self.requests,
+                    &self.sessions,
+                    now,
+                );
+                self.sessions.clear();
+            } else {
+                // An unusable configuration does not remove anyone. Keep the
+                // sessions, because a device may be too new to be known here.
+                history.observe_sessions(&self.sessions, now);
+            }
+            if stopping {
+                history.flush(&path)
+            } else {
+                history.save(&path)
+            }
+        });
+        match &saved {
+            Err(error) if !self.history_failed => log(&format!(
+                "could not save the activity history; games are not affected: {error}"
+            )),
+            Ok(()) if self.history_failed => log("the activity history is being saved again"),
+            _ => {}
+        }
+        self.history_failed = saved.is_err();
+    }
+    /// Only `status` reads the file, so failing to write it, for example on a
+    /// full disk, must not end anyone's session.
+    fn publish(&mut self) -> Result<()> {
+        let mut stats = bridge::call(json!({"method":"stats"}))?;
+        self.add_sessions(&mut stats);
+        self.record_history(false);
         let mut games = self.games.clone();
         for game in &mut games {
             game["stats"] = if stats[s(game, "id")].is_null() {
@@ -296,10 +453,19 @@ impl Runtime<'_> {
         }
         let runtime =
             json!({"pid":std::process::id(),"started":self.started,"updated":now(),"games":games});
-        storage::write_atomic(
+        let written = storage::write_volatile(
             &self.dir.join("runtime.json"),
             &serde_json::to_vec_pretty(&runtime).map_err(|_| "cannot encode runtime")?,
-        )
+        );
+        match &written {
+            Err(error) if !self.status_write_failed => log(&format!(
+                "could not save runtime.json, so `gamelink-agent status` will report that the agent is not running; games are not affected: {error}"
+            )),
+            Ok(()) if self.status_write_failed => log("runtime.json is being saved again"),
+            _ => {}
+        }
+        self.status_write_failed = written.is_err();
+        Ok(())
     }
 }
 
@@ -308,6 +474,7 @@ impl Runtime<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LOGGED;
     use std::{cell::RefCell, fs, path::PathBuf, rc::Rc, sync::Arc};
 
     const KEY_A: &str = "nodekey:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -319,6 +486,8 @@ mod tests {
         calls: Vec<Value>,
         errors: BTreeMap<String, String>,
         stats: Value,
+        /// Reported instead once the agent was told to stop.
+        last_stats: Option<(Arc<AtomicBool>, Value)>,
         logs: Vec<Value>,
         on_logs: Option<LogHook>,
         on_requests: Option<Box<dyn FnOnce()>>,
@@ -331,6 +500,7 @@ mod tests {
             calls: vec![],
             errors: BTreeMap::new(),
             stats: json!({}),
+            last_stats: None,
             logs: vec![],
             on_logs: None,
             on_requests: None,
@@ -349,14 +519,17 @@ mod tests {
                 return Err(error.clone());
             }
             match method.as_str() {
-                "start" | "allow" | "shutdown" | "init" => Ok(Value::Null),
+                "start" | "allow" | "revoke" | "stop_all" | "shutdown" | "init" => Ok(Value::Null),
                 "stop" => {
                     if let Some(f) = s.on_stop.take() {
                         f();
                     }
                     Ok(Value::Null)
                 }
-                "stats" => Ok(s.stats.clone()),
+                "stats" => Ok(match &s.last_stats {
+                    Some((stopping, last)) if stopping.load(Ordering::Relaxed) => last.clone(),
+                    _ => s.stats.clone(),
+                }),
                 "requests" => {
                     if let Some(f) = s.on_requests.take() {
                         f();
@@ -382,7 +555,7 @@ mod tests {
             .filter_map(|c| {
                 let method = c["method"].as_str().unwrap();
                 match method {
-                    "start" | "stop" | "allow" => {
+                    "start" | "stop" | "allow" | "revoke" => {
                         Some(format!("{method}:{}:{}", c["id"], c["generation"]))
                     }
                     "shutdown" => Some("shutdown".into()),
@@ -448,17 +621,7 @@ mod tests {
         dir
     }
     fn runtime(dir: &Path) -> Runtime<'_> {
-        Runtime {
-            dir,
-            state: State::default(),
-            origin: Instant::now(),
-            started: now(),
-            games: vec![],
-            request_scopes: BTreeMap::new(),
-            running_identities: BTreeMap::new(),
-            request_store_failed: false,
-            verbose: false,
-        }
+        Runtime::new(dir, false)
     }
     fn runtime_json(dir: &Path) -> Value {
         serde_json::from_slice(&fs::read(dir.join("runtime.json")).unwrap()).unwrap()
@@ -544,6 +707,225 @@ mod tests {
             .errors
             .insert("stats".into(), "bridge down".into());
         assert_eq!(rt.publish().unwrap_err(), "bridge down");
+    }
+
+    fn recorded(dir: &Path) -> Vec<String> {
+        let history = History::load(&dir.join(history::FILE)).unwrap();
+        let mut lines: Vec<_> = history
+            .newest(99, |_| true)
+            .iter()
+            .map(|entry| entry.message())
+            .collect();
+        lines.reverse();
+        lines
+    }
+
+    #[test]
+    fn access_changes_and_play_are_recorded_and_stay_out_of_runtime_json() {
+        let dir = dir_with_game(&[KEY_A]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        assert!(recorded(dir.path()).is_empty(), "nothing happened yet");
+
+        script.borrow_mut().stats =
+            json!({"x":{"active":1,"accepted":1,"connected":{KEY_A:now()}}});
+        rt.publish().unwrap();
+        let published = runtime_json(dir.path());
+        assert_eq!(published["games"][0]["stats"]["active"], 1);
+        assert!(!published.to_string().contains(KEY_A), "{published}");
+
+        // An unusable file says nothing about who has access.
+        fs::write(dir.path().join("agent.json"), "{").unwrap();
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        write_agent(dir.path(), &[KEY_A, KEY_B]);
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        write_agent(dir.path(), &[KEY_B]);
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        assert_eq!(
+            recorded(dir.path()),
+            [
+                "a started playing Game",
+                "Approved a for Game",
+                "Removed a from Game"
+            ]
+        );
+
+        // A new process continues from the file.
+        write_agent(dir.path(), &[]);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        assert_eq!(recorded(dir.path()).len(), 4);
+    }
+
+    /// Go drops the time together with the device, so it has to be read first.
+    #[test]
+    fn a_visit_just_before_a_revocation_is_recorded() {
+        let dir = dir_with_game(&[KEY_A, KEY_B]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        script.borrow_mut().stats = json!({"x":{"connected":{KEY_A:now()}}});
+        write_agent(dir.path(), &[KEY_B]);
+        script.borrow_mut().calls.clear();
+        rt.reconcile().unwrap();
+        let order: Vec<_> = script
+            .borrow()
+            .calls
+            .iter()
+            .map(|call| s(call, "method").to_owned())
+            .filter(|method| method == "stats" || method == "revoke")
+            .collect();
+        assert_eq!(order[..2], ["stats", "revoke"]);
+        script.borrow_mut().stats = json!({});
+        rt.publish().unwrap();
+        assert_eq!(
+            recorded(dir.path()),
+            ["a started playing Game", "Removed a from Game"]
+        );
+    }
+
+    #[test]
+    fn a_visit_is_recorded_while_the_configuration_is_broken_or_the_game_restarts() {
+        let dir = dir_with_game(&[KEY_A, KEY_B]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        script.borrow_mut().stats = json!({"x":{"connected":{KEY_A:now()}}});
+        fs::write(dir.path().join("agent.json"), "{").unwrap();
+        rt.reconcile().unwrap();
+        // The game that replaces it knows only its own sessions.
+        script.borrow_mut().stats = json!({"x":{"connected":{KEY_B:now()}}});
+        write_agent(dir.path(), &[KEY_A, KEY_B]);
+        rt.note_sessions();
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        let played = "a started playing Game"; // both devices have this name
+        assert_eq!(recorded(dir.path()), [played, played]);
+
+        let last = |dir: &Path| {
+            let history = History::load(&dir.join(history::FILE)).unwrap();
+            history.last_connected("x", KEY_A, chrono::Utc::now())
+        };
+        assert!(last(dir.path()).is_some());
+    }
+
+    #[test]
+    fn the_first_visit_of_a_new_device_survives_a_broken_configuration() {
+        let dir = dir_with_game(&[KEY_A]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        // As many devices as before, so nothing is recorded until a heartbeat.
+        write_agent(dir.path(), &[KEY_B]);
+        rt.reconcile().unwrap();
+        script.borrow_mut().stats = json!({"x":{"connected":{KEY_B:now()}}});
+        fs::write(dir.path().join("agent.json"), "{").unwrap();
+        rt.reconcile().unwrap();
+        script.borrow_mut().stats = json!({});
+        rt.publish().unwrap();
+        write_agent(dir.path(), &[KEY_B]);
+        rt.reconcile().unwrap();
+        rt.publish().unwrap();
+        let mut log = recorded(dir.path());
+        log.sort();
+        let expected = [
+            "Approved a for Game",
+            "Removed a from Game",
+            "a started playing Game",
+        ];
+        assert_eq!(log, expected);
+    }
+
+    #[test]
+    fn sessions_are_kept_until_they_are_recorded() {
+        let dir = dir_with_game(&[KEY_A, KEY_B]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        for key in [KEY_A, KEY_B] {
+            script.borrow_mut().stats = json!({"x":{"connected":{key:now()}}});
+            rt.note_sessions();
+        }
+        script.borrow_mut().stats = json!({});
+        rt.publish().unwrap();
+        assert_eq!(recorded(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn stopping_saves_a_session_that_only_continues_a_visit() {
+        let dir = dir_with_game(&[KEY_A]);
+        let script = script();
+        let ago = |seconds| chrono::Utc::now() - chrono::TimeDelta::seconds(seconds);
+        let (first, last) = (ago(100), ago(1));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stats = |time| json!({"x":{"connected":{KEY_A:time}}});
+        script.borrow_mut().stats = stats(first);
+        script.borrow_mut().last_stats = Some((stopping.clone(), stats(last)));
+        let stop = stopping.clone();
+        let path = dir.path().join(history::FILE);
+        script.borrow_mut().on_logs = Some(Box::new(move |_| {
+            // Saved a moment ago, so the next time alone would have to wait.
+            stop.store(path.is_file(), Ordering::Relaxed);
+        }));
+        let _bridge = fake(&script);
+        serve(dir.path(), &stopping, false).unwrap();
+        let history = History::load(&dir.path().join(history::FILE)).unwrap();
+        let saved = history.last_connected("x", KEY_A, chrono::Utc::now());
+        assert_eq!(saved, Some(last));
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_read_or_saved_never_affects_games() {
+        // Replacing a directory fails like a full disk does. Before the first
+        // pass it cannot be read either.
+        for readable in [false, true] {
+            let dir = dir_with_game(&[KEY_A]);
+            let path = dir.path().join(history::FILE);
+            let script = script();
+            let _bridge = fake(&script);
+            let mut rt = runtime(dir.path());
+            if readable {
+                rt.reconcile().unwrap();
+                fs::remove_file(&path).unwrap();
+            }
+            fs::create_dir(&path).unwrap();
+            LOGGED.take();
+            write_agent(dir.path(), &[KEY_A, KEY_B]);
+            rt.reconcile().unwrap();
+            rt.publish().unwrap();
+            rt.publish().unwrap();
+            assert_eq!(runtime_json(dir.path())["games"][0]["state"], "serving");
+            assert_eq!(runtime_json(dir.path())["games"][0]["approved"], 2);
+            assert!(!lifecycle(&script).iter().any(|e| e.starts_with("stop")));
+            fs::remove_dir(&path).unwrap();
+            rt.publish().unwrap();
+            assert!(path.is_file());
+            if readable {
+                assert_eq!(
+                    recorded(dir.path()),
+                    ["Approved a for Game"],
+                    "nothing is lost"
+                );
+            }
+            let logged = LOGGED.take();
+            let about = |text: &str| logged.iter().filter(|line| line.contains(text)).count();
+            assert_eq!(
+                about("could not save the activity history"),
+                1,
+                "{logged:?}"
+            );
+            assert_eq!(about("history is being saved again"), 1, "{logged:?}");
+        }
     }
 
     #[test]
@@ -699,6 +1081,74 @@ mod tests {
     }
 
     #[test]
+    fn revoking_one_device_keeps_the_server_and_falls_back_to_a_restart() {
+        for fails in [false, true] {
+            let dir = dir_with_game(&[KEY_A, KEY_B]);
+            let script = script();
+            let _bridge = fake(&script);
+            let mut rt = runtime(dir.path());
+            rt.reconcile().unwrap();
+            if fails {
+                script
+                    .borrow_mut()
+                    .errors
+                    .insert("revoke".into(), "sessions did not end".into());
+            }
+            write_agent(dir.path(), &[KEY_B]);
+            rt.reconcile().unwrap();
+            rt.reconcile().unwrap();
+            let expected: &[&str] = if fails {
+                &[
+                    "start:\"x\":1",
+                    "revoke:\"x\":1",
+                    "stop:\"x\":1",
+                    "start:\"x\":2",
+                ]
+            } else {
+                &["start:\"x\":1", "revoke:\"x\":1"]
+            };
+            assert_eq!(lifecycle(&script), expected);
+            let calls = script.borrow().calls.clone();
+            let revoke = calls.iter().find(|c| c["method"] == "revoke").unwrap();
+            assert_eq!(revoke["approved"], json!([KEY_A]));
+            if fails {
+                let start = calls.iter().rfind(|c| c["method"] == "start").unwrap();
+                assert_eq!(start["approved"], json!([KEY_B]));
+            }
+        }
+    }
+
+    #[test]
+    fn revocations_apply_while_a_command_holds_the_request_lock() {
+        let dir = dir_with_game(&[KEY_A, KEY_B]);
+        let script = script();
+        let _bridge = fake(&script);
+        let mut rt = runtime(dir.path());
+        rt.reconcile().unwrap();
+        rt.reconcile().unwrap();
+        let published = count(&script, "requests");
+
+        let lock = requests::lock(dir.path()).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let command = std::thread::spawn(move || {
+            let gave_up = released.recv_timeout(Duration::from_secs(5)).is_err();
+            drop(lock);
+            gave_up
+        });
+        LOGGED.take();
+        write_agent(dir.path(), &[KEY_B]);
+        rt.reconcile().unwrap();
+        let _ = release.send(());
+        assert!(!command.join().unwrap(), "waited for the request lock");
+        assert_eq!(lifecycle(&script), ["start:\"x\":1", "revoke:\"x\":1"]);
+        // Requests stay in Go until they can be saved. That is not a failure.
+        assert_eq!(count(&script, "requests"), published);
+        assert!(!LOGGED.take().iter().any(|l| l.contains("join requests")));
+        rt.reconcile().unwrap();
+        assert_eq!(count(&script, "requests"), published + 1);
+    }
+
+    #[test]
     fn no_approved_devices_stops_the_game_and_reports_inactive() {
         let dir = dir_with_game(&[KEY_A]);
         let script = script();
@@ -774,19 +1224,125 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_game_ids_abort_the_reconcile() {
-        let dir = tempfile::tempdir().unwrap();
-        let game = json!({"id":"x","name":"G","type":"custom","protocol":"tcp","tunnelPort":1,"dest":"127.0.0.1:1","devices":[{"publicKey":KEY_A}]});
-        write_games(dir.path(), json!([game.clone(), game]));
-        write_keys(dir.path());
+    fn an_unusable_game_entry_stops_all_games_names_it_and_recovers() {
+        let dir = dir_with_game(&[KEY_A]);
+        let good: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("agent.json")).unwrap()).unwrap();
+        let good = &good["games"][0];
+        let mut nameless = good.clone();
+        nameless["id"] = json!("nameless");
+        nameless.as_object_mut().unwrap().remove("name");
+        let mut without_id = good.clone();
+        without_id.as_object_mut().unwrap().remove("id");
+        for (bad, cause) in [
+            (good.clone(), "more than one game has the id \"x\""),
+            (nameless, "game \"nameless\": missing field `name`"),
+            (without_id, "game number 2 has no id"),
+        ] {
+            write_games(dir.path(), json!([good]));
+            let script = script();
+            let _bridge = fake(&script);
+            let mut rt = runtime(dir.path());
+            rt.reconcile().unwrap();
+            write_games(dir.path(), json!([good, bad]));
+            rt.reconcile().unwrap();
+            assert_eq!(lifecycle(&script), ["start:\"x\":1", "stop:\"x\":1"]);
+            assert!(rt.request_scopes.is_empty());
+            assert_eq!(rt.config_problem.as_deref(), Some(cause));
+            assert_eq!(
+                runtime_json(dir.path())["games"][0]["detail"],
+                format!("configuration is invalid: {cause}")
+            );
+            write_games(dir.path(), json!([good]));
+            rt.reconcile().unwrap();
+            assert_eq!(lifecycle(&script)[2], "start:\"x\":2");
+            assert!(rt.config_problem.is_none());
+        }
+        // The same entries at startup: nothing may start.
+        write_games(dir.path(), json!([good, good]));
+        let script = script();
+        let _bridge = fake(&script);
+        runtime(dir.path()).reconcile().unwrap();
+        assert!(lifecycle(&script).is_empty(), "nothing may start");
+    }
+
+    #[test]
+    fn a_lasting_config_problem_is_logged_once_with_its_cause() {
+        let dir = dir_with_game(&[KEY_A]);
         let script = script();
         let _bridge = fake(&script);
         let mut rt = runtime(dir.path());
-        assert_eq!(
-            rt.reconcile().unwrap_err(),
-            "duplicate game ID in configuration"
+        LOGGED.take();
+        fs::write(dir.path().join("agent.json"), "{").unwrap();
+        for _ in 0..3 {
+            rt.reconcile().unwrap();
+        }
+        let logged = LOGGED.take();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(
+            logged[0].contains("agent.json is corrupt: invalid JSON"),
+            "{logged:?}"
         );
-        assert!(lifecycle(&script).is_empty(), "nothing may start");
+        write_agent(dir.path(), &[KEY_A]);
+        rt.reconcile().unwrap();
+        assert_eq!(LOGGED.take()[0], "configuration is valid again");
+    }
+
+    #[test]
+    fn serve_survives_an_unwritable_status_file_and_publishes_again() {
+        let dir = dir_with_game(&[KEY_A]);
+        // Replacing a directory fails like a full disk does.
+        let status = dir.path().join("runtime.json");
+        fs::create_dir(&status).unwrap();
+        let script = script();
+        let stopping = Arc::new(AtomicBool::new(false));
+        {
+            let stopping = stopping.clone();
+            script.borrow_mut().on_logs = Some(Box::new(move |calls| {
+                assert!(calls.iter().all(|call| call["method"] != "stop"));
+                if status.is_dir() {
+                    // Two failed writes: the state change and a heartbeat.
+                    if calls.iter().filter(|c| c["method"] == "stats").count() >= 2 {
+                        fs::remove_dir(&status).unwrap();
+                    }
+                } else if status.is_file() {
+                    stopping.store(true, Ordering::Relaxed);
+                }
+            }));
+        }
+        let _bridge = fake(&script);
+        LOGGED.take();
+        serve(dir.path(), &stopping, false).unwrap();
+        let logged = LOGGED.take();
+        let about = |text: &str| logged.iter().filter(|line| line.contains(text)).count();
+        assert_eq!(about("could not save runtime.json"), 1, "{logged:?}");
+        assert_eq!(about("runtime.json is being saved again"), 1, "{logged:?}");
+    }
+
+    // Counts instead of timing: every poll after the first asks Go for requests.
+    #[test]
+    fn idle_passes_do_not_drain_logs_unless_verbose() {
+        for verbose in [false, true] {
+            let dir = dir_with_game(&[KEY_A]);
+            let script = script();
+            let stopping = Arc::new(AtomicBool::new(false));
+            let signal = stopping.clone();
+            let extra = Rc::new(RefCell::new(0));
+            let seen = extra.clone();
+            script.borrow_mut().on_logs = Some(Box::new(move |calls| {
+                if signal.load(Ordering::Relaxed) {
+                    return; // The final drain at shutdown.
+                }
+                let calls_to =
+                    |method: &str| calls.iter().filter(|c| c["method"] == method).count();
+                let (drains, polls) = (calls_to("logs"), calls_to("requests") + 1);
+                *seen.borrow_mut() = drains - polls;
+                signal.store(drains > polls || polls == 3, Ordering::Relaxed);
+            }));
+            let _bridge = fake(&script);
+            serve(dir.path(), &stopping, verbose).unwrap();
+            assert_eq!(*extra.borrow() > 0, verbose);
+        }
     }
 
     // StartCompleted error path.

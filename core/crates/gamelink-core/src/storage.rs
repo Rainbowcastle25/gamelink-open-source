@@ -3,6 +3,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::{fs, io::Write, path::Path};
 
+/// Part of the error for an identity protected by another PC or account.
+pub const IDENTITY_LOCKED: &str = "cannot be unlocked";
+
 // File reads are bounded before allocation as well as at the C ABI boundary.
 pub fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -30,7 +33,26 @@ pub fn ensure_dir(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("create directory {}: {e}", path.display()))
 }
 
+/// Replaces a file that must survive a power cut, such as a revocation.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    replace(path, data, true)
+}
+/// Replaces a file that means nothing after a restart, without waiting for the
+/// disk. Readers still never see a partial file.
+pub fn write_volatile(path: &Path, data: &[u8]) -> Result<(), String> {
+    replace(path, data, false)
+}
+
+// The new content is already in place, and callers treat an error as "nothing
+// was saved", so a filesystem that cannot sync a directory is not an error.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    #[cfg(test)]
+    tests::SYNCED_DIRS.with_borrow_mut(|dirs| dirs.push(dir.to_owned()));
+    let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
+}
+
+fn replace(path: &Path, data: &[u8], durable: bool) -> Result<(), String> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -49,11 +71,18 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     tmp.write_all(data)
         .map_err(|e| format!("write temp file: {e}"))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("sync temp file: {e}"))?;
+    if durable {
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("sync temp file: {e}"))?;
+    }
     tmp.persist(path)
         .map_err(|e| format!("replace {}: {}", path.display(), e.error))?;
+    // Without this a power cut can bring the previous file back.
+    #[cfg(unix)]
+    if durable {
+        sync_dir(dir);
+    }
     Ok(())
 }
 
@@ -137,31 +166,13 @@ mod windows_dpapi {
 pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
     let path = Path::new(input["path"].as_str().unwrap_or(""));
     match method {
-        "storage.ensure_dir" => {
-            ensure_dir(path)?;
-            Ok(Value::Null)
-        }
-        "storage.write" => {
-            let data = STANDARD
-                .decode(input["data"].as_str().unwrap_or(""))
-                .map_err(|_| "invalid file data")?;
-            write_atomic(path, &data)?;
-            Ok(Value::Null)
-        }
-        "storage.read" => match read_bounded(path) {
-            Ok(data) => Ok(json!({"data": STANDARD.encode(data), "missing":false})),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({"missing":true})),
-            Err(e) => Err(e.to_string()),
-        },
-        "storage.seal" => Ok(json!(seal(input["value"].as_str().unwrap_or(""))?)),
-        "storage.unseal" => Ok(json!(unseal(input["value"].as_str().unwrap_or(""))?)),
         "storage.identity_load" => {
             let data = match read_bounded(path) {
                 Ok(data) => data,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(json!({"missing":true}))
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(format!("could not read {}: {e}", path.display())),
             };
             let f: Value = serde_json::from_slice(&data).map_err(|_| {
                 format!("identity file {} is corrupt: invalid JSON", path.display())
@@ -185,7 +196,7 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
                     f["version"].as_i64().unwrap_or(0)
                 ));
             }
-            let raw = unseal(f["private_key"].as_str().unwrap_or("")).map_err(|e| format!("identity file {} cannot be unlocked (was it created by another Windows user?): {e}", path.display()))?;
+            let raw = unseal(f["private_key"].as_str().unwrap_or("")).map_err(|e| format!("identity file {} {IDENTITY_LOCKED} (was it created by another Windows user?): {e}", path.display()))?;
             Ok(json!({"privateKey":raw,"created":f["created"],"missing":false}))
         }
         "storage.identity_save" => {
@@ -204,6 +215,26 @@ pub fn dispatch(method: &str, input: Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[cfg(unix)]
+    thread_local! {
+        pub(super) static SYNCED_DIRS: std::cell::RefCell<Vec<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_durable_writes_sync_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        write_volatile(&path, b"status").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"status");
+        assert!(SYNCED_DIRS.take().is_empty());
+        write_atomic(&path, b"config").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"config");
+        assert_eq!(SYNCED_DIRS.take(), [dir.path()]);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     fn call(method: &str, input: Value) -> Result<Value, String> {
         dispatch(method, input)
@@ -343,60 +374,6 @@ mod tests {
         assert_eq!(
             unseal(&format!("gls1:{}", b64(&[0xff, 0xfe]))).unwrap_err(),
             "protected data is corrupt"
-        );
-    }
-
-    #[test]
-    fn dispatch_ensure_dir_write_and_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("x").join("y");
-        assert_eq!(
-            call("storage.ensure_dir", json!({"path": sub})).unwrap(),
-            Value::Null
-        );
-        assert!(sub.is_dir());
-
-        let file = sub.join("data.bin");
-        assert_eq!(
-            call("storage.read", json!({"path": file})).unwrap(),
-            json!({"missing": true})
-        );
-        call(
-            "storage.write",
-            json!({"path": file, "data": b64(b"\x00\x01hello")}),
-        )
-        .unwrap();
-        assert_eq!(
-            call("storage.read", json!({"path": file})).unwrap(),
-            json!({"data": b64(b"\x00\x01hello"), "missing": false})
-        );
-        assert_eq!(
-            call("storage.write", json!({"path": file, "data": "!!!"})).unwrap_err(),
-            "invalid file data"
-        );
-        // Missing data decodes as empty and truncates, as Go's nil slice did.
-        call("storage.write", json!({"path": file})).unwrap();
-        assert_eq!(fs::read(&file).unwrap(), b"");
-        // A directory cannot be read as a file: not NotFound, so it is an error.
-        assert!(call("storage.read", json!({"path": sub})).is_err());
-        assert_eq!(
-            call("storage.nope", json!({})).unwrap_err(),
-            "unknown storage method"
-        );
-    }
-
-    #[test]
-    fn dispatch_seal_and_unseal() {
-        let sealed = call("storage.seal", json!({"value": "tcSECRET"})).unwrap();
-        let sealed = sealed.as_str().unwrap();
-        assert!(sealed.starts_with("gls1:"));
-        assert_eq!(
-            call("storage.unseal", json!({"value": sealed})).unwrap(),
-            json!("tcSECRET")
-        );
-        assert_eq!(
-            call("storage.unseal", json!({"value": "plain"})).unwrap_err(),
-            "unrecognised secret format"
         );
     }
 

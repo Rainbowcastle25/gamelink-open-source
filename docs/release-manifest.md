@@ -28,17 +28,17 @@ schema. The version, date and digest below are examples.
 ```json
 {
   "schemaVersion": 1,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "releaseDate": "2026-11-17",
   "severity": "security",
-  "releaseNotesUrl": "https://github.com/Rainbowcastle25/gamelink-open-source/releases/tag/v0.3.0",
+  "releaseNotesUrl": "https://github.com/Rainbowcastle25/gamelink-open-source/releases/tag/v0.3.1",
   "artifacts": [
     {
       "name": "gamelink-agent-linux-amd64",
       "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     },
     {
-      "name": "gamelink-agent_0.3.0_amd64.deb",
+      "name": "gamelink-agent_0.3.1_amd64.deb",
       "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
     }
   ]
@@ -70,7 +70,7 @@ signer's Minisign public file:
 ```sh
 minisign -Vm release-manifest.json -P "$release_public_key"
 minisign -Vm gamelink-agent-linux-amd64 -P "$release_public_key"
-minisign -Vm gamelink-agent_0.3.0_amd64.deb -P "$release_public_key"
+minisign -Vm gamelink-agent_0.3.1_amd64.deb -P "$release_public_key"
 ```
 
 Tauri signs the Windows x64 NSIS installer and Linux x86_64 AppImage, producing
@@ -78,7 +78,7 @@ detached `.sig` files. The pipeline copies those signatures into `latest.json`
 with tag-specific download URLs. The [Tauri feed][tauri-feed] and [GameLink
 manifest feed][manifest] both use GitHub's latest stable release alias.
 `SHA256SUMS` covers all other uploaded files, including the two feeds,
-signatures and the license archive.
+signatures, the license archive and the software bill of materials.
 
 Once published, keep the artifacts and signed metadata immutable. Assign a
 newer version for any change. GitHub's latest alias excludes prereleases.
@@ -92,6 +92,40 @@ the signature.
 
 [manifest]: https://github.com/Rainbowcastle25/gamelink-open-source/releases/latest/download/release-manifest.json
 [tauri-feed]: https://github.com/Rainbowcastle25/gamelink-open-source/releases/latest/download/latest.json
+
+## Software bill of materials
+
+Releases after 0.2.0 include `GameLink-sbom.spdx.json`, an SPDX 2.3 document. It
+lists the packages in each release file, with versions, package URLs, checksums
+and licenses where they are known. The signed manifest and `SHA256SUMS` cover it.
+
+- Each agent and installer has a `CONTAINS` entry for every Rust crate and Go
+  module compiled into it for that platform. The desktop files add the npm
+  packages in the front end. The Windows installer adds `WebView2Loader.dll`.
+- Build tools, tests and packages for other platforms are left out.
+- Go licenses come from
+  [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). `NOASSERTION` means the
+  license is not recorded.
+- **The AppImage also bundles Ubuntu system libraries, such as WebKitGTK and
+  GTK, that the document does not list.** Their versions come from the build
+  machine, not from this repository. The AppImage's entry says so too.
+- C runtime code that the compilers add (musl, MinGW-w64, Zig) and the NSIS
+  installer program are not listed.
+
+For example, to list what the amd64 agent contains:
+
+```sh
+jq -r '(.packages | map({(.SPDXID): "\(.name) \(.versionInfo)"}) | add) as $names
+  | .relationships[]
+  | select(.spdxElementId == "SPDXRef-release-gamelink-agent-linux-amd64")
+  | $names[.relatedSpdxElement]' GameLink-sbom.spdx.json
+```
+
+[`scripts/release_sbom.py`](../scripts/release_sbom.py) writes the document from
+the lockfiles with `cargo tree`, `go list` and `package-lock.json`. The same
+commit and toolchain give the same bytes. The release build stops if the
+document does not describe exactly the staged files. Run
+`python3 scripts/release_sbom.py` to print it for a checkout.
 
 ## Set up the signing keys
 
@@ -137,8 +171,9 @@ environment secrets. Keep the tag ruleset that blocks updating and deleting
 The pipeline passes the checked-in Minisign public key lines as
 `GAMELINK_UPDATE_PUBLIC_KEYS` to both the agent and desktop builds. It injects
 the checked-in Tauri key as `plugins.updater.pubkey` at build and bundle time.
-Both workflows pin Actions to full commit SHAs. The build runner checks
-SHA-256 digests for the fixed-release packaging downloads. The preflight
+Both workflows pin Actions to full commit SHAs. The build restores no caches,
+because other CI jobs can write them. The build runner checks SHA-256 digests
+for the Zig compiler and the fixed-release packaging downloads. The preflight
 rechecks the two signer executables and inspects the AppImage, installer
 payload and the raw and Debian-packaged agent binaries for the selected
 pins. The signing runner rechecks the signer hashes and verifies each
@@ -188,12 +223,14 @@ deploy from `master`.
 
 [**Publish apt repository**](../.github/workflows/apt-repo.yml) dispatches
 a build from `master` when the owner publishes a stable release. The build
-downloads the two highest published stable versions and verifies the
+downloads the five highest published stable versions and verifies the
 Minisign signatures, signed manifest digests and package metadata before
 indexing the packages. The first apt publication can contain one version
-if the preceding signed release shipped no Debian packages. Keep the
-Minisign verifier pins for both versions while their packages remain in
-the repository.
+if the preceding signed release shipped no Debian packages. The newest
+release must verify against the current pins. An older release that no
+current pin verifies is left out with a warning. An apt-installed server can
+use **Update all** only while its installed version is in the repository,
+because a rollback needs that package.
 
 The same workflow runs weekly from `master` to rebuild and re-sign metadata
 from the published releases and republish the apt repository on Pages.
@@ -217,7 +254,9 @@ For a planned Minisign rotation, add the next public key on a new line in
 `release/keys/manifest.pub` and ship a transition release signed by the
 existing key. Give users time to install it before changing the signing secret
 and dropping the old public key from future builds. Clients with only the old
-pin need a manual upgrade after the switch.
+pin need a manual upgrade after the switch. Dropping the old key also removes
+the releases it signed from the apt repository, so apt-installed servers on
+those versions need `sudo apt update && sudo apt install gamelink-agent` once.
 
 Tauri's updater config has one public key. The pipeline requires signatures
 that verify against the key embedded in the new bundle. Once the updater is

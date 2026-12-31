@@ -26,7 +26,7 @@ export function ReleaseNotifications() {
 function EnabledNotifications() {
   const store = useStore();
   const { backend } = store;
-  const { hostConnection } = useAppState();
+  const { hostConnection, overview } = useAppState();
   const [notice, setNotice] = useState<ReleaseNotice | null>(null);
   const [retry, setRetry] = useState(0);
   const [checkError, setCheckError] = useState<string | null>(null);
@@ -172,6 +172,9 @@ function EnabledNotifications() {
               </p>}
             </>
           )}
+          {(notice?.canInstall || installed) && overview?.closingWarning && <p className="mt-1 text-muted">
+            Updating restarts GameLink. {overview.closingWarning}
+          </p>}
           {progress && <InstallProgress progress={progress} />}
           {(serverError || installError || checkError) && <p role="alert" className="mt-1 break-words text-warn">
             {serverError || installError || checkError}

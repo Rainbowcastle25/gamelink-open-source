@@ -24,6 +24,7 @@ type Listener struct {
 	id   uint64
 	peer netip.AddrPort
 	lan  *lanSocket
+	buf  []byte // for Receive
 }
 
 func Listen(bind netip.AddrPort, peer netip.AddrPort) (*Listener, error) {
@@ -46,17 +47,17 @@ func Listen(bind netip.AddrPort, peer netip.AddrPort) (*Listener, error) {
 	if id == 0 {
 		id = 1
 	}
-	return &Listener{conn: c, id: id, peer: peer}, nil
+	return &Listener{conn: c, id: id, peer: peer, buf: make([]byte, 65535)}, nil
 }
 func (l *Listener) NetworkID() uint64         { return l.id }
 func (l *Listener) LocalAddr() netip.AddrPort { return l.conn.LocalAddr().(*net.UDPAddr).AddrPort() }
 func (l *Listener) Close() error              { return l.conn.Close() }
 
 // Receive skips invalid packets and packets from unconfigured upstreams.
+// Only one goroutine may call it.
 func (l *Listener) Receive() (Datagram, error) {
-	b := make([]byte, 65535)
 	for {
-		n, src, err := l.readPacket(b)
+		n, src, err := l.readPacket(l.buf)
 		if err != nil {
 			return Datagram{}, err
 		}
@@ -64,7 +65,7 @@ func (l *Listener) Receive() (Datagram, error) {
 		if l.peer.IsValid() && src != l.peer {
 			continue
 		}
-		p, id, err := Unmarshal(b[:n])
+		p, id, err := Unmarshal(l.buf[:n])
 		if err != nil || id == 0 || id == l.id {
 			continue
 		}

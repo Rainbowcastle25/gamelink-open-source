@@ -11,8 +11,8 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use gamelink_core::ReduceError;
 use serde::Serialize;
+use serde_json::Value;
 use zeroize::Zeroize;
 
 #[cfg(feature = "jni")]
@@ -80,152 +80,58 @@ const ERR_INVALID_UTF8: CallError =
 const ERR_UNKNOWN_METHOD: CallError = CallError::new("unknown_method", "The method is not known.");
 const ERR_INVALID_JSON: CallError =
     CallError::new("invalid_json", "The input is not valid for this method.");
-const ERR_GENERATION_EXHAUSTED: CallError = CallError::new(
-    "generation_exhausted",
-    "The lifecycle generation counter is exhausted.",
-);
 /// The `internal` error, hand-written so the fallback can never fail to
 /// serialize. Returned when a call panics.
 const INTERNAL_ENVELOPE: &str =
     r#"{"error":{"code":"internal","message":"An internal error occurred."}}"#;
 
-impl From<ReduceError> for CallError {
-    fn from(error: ReduceError) -> Self {
-        match error {
-            ReduceError::InputTooLarge => ERR_INPUT_TOO_LARGE,
-            ReduceError::InvalidJson => ERR_INVALID_JSON,
-            ReduceError::GenerationExhausted => ERR_GENERATION_EXHAUSTED,
-        }
-    }
-}
-
 /// Successful result: a complete serialized JSON value.
 type CallResult = Result<String, CallError>;
 
-fn domain_result(result: Result<serde_json::Value, String>) -> String {
+fn domain_result(result: Result<Value, String>) -> String {
     match result {
         Ok(value) => serde_json::json!({"value":value,"error":""}).to_string(),
         Err(error) => serde_json::json!({"value":null,"error":error}).to_string(),
     }
 }
+/// The methods Go calls. Rust hosts link `gamelink-core` directly, so a method
+/// belongs here only while something in `shim/` or `mobile/` uses it.
 fn dispatch(method: &str, input: &str) -> CallResult {
-    match method {
-        "version" => Ok(serde_json::json!({
-            "abi": GAMELINK_ABI_VERSION,
-            "crate": env!("CARGO_PKG_VERSION"),
-        })
-        .to_string()),
-        "supervisor.reduce" => Ok(domain_result(
-            gamelink_core::supervisor::reduce_json(input).and_then(|result| {
-                serde_json::from_str(&result).map_err(|_| "cannot encode supervisor result".into())
-            }),
-        )),
-        "launch.program" | "launch.uri" => {
-            let value = serde_json::from_str(input).map_err(|_| ERR_INVALID_JSON)?;
-            Ok(domain_result(gamelink_core::launch::dispatch(
-                method, value,
-            )))
+    let domain: fn(&str, Value) -> Result<Value, String> = match method {
+        "version" => {
+            return Ok(serde_json::json!({
+                "abi": GAMELINK_ABI_VERSION,
+                "crate": env!("CARGO_PKG_VERSION"),
+            })
+            .to_string())
         }
-        "desktop.executable"
-        | "desktop.settings_view"
-        | "desktop.settings_prepare"
-        | "desktop.preview"
-        | "desktop.server_input"
-        | "desktop.launch_plan"
-        | "desktop.overview"
-        | "desktop.join_parameters" => {
-            let value = serde_json::from_str(input).map_err(|_| ERR_INVALID_JSON)?;
-            Ok(domain_result(gamelink_core::desktop::dispatch(
-                method, value,
-            )))
-        }
-        "lifecycle.reduce" => Ok(gamelink_core::reduce_json(input)?),
-        "client_lifecycle.reduce" => {
-            let value = serde_json::from_str(input).map_err(|_| ERR_INVALID_JSON)?;
-            Ok(domain_result(gamelink_core::client_lifecycle::reduce(
-                value,
-            )))
-        }
-        "security.port"
-        | "security.slug"
-        | "security.hostname"
-        | "security.display"
-        | "security.destination"
+        "security.hostname"
         | "security.public_ip"
         | "security.redact"
         | "security.redact_add"
-        | "identity.public_key"
-        | "games.all"
         | "games.valid_protocol"
-        | "games.check"
-        | "games.expand"
-        | "games.placeholder"
         | "invite.decode"
         | "invite.encode"
         | "invite.fields"
         | "invite.address_format"
-        | "invite.relay" => {
-            let value = serde_json::from_str(input).map_err(|_| ERR_INVALID_JSON)?;
-            Ok(domain_result(gamelink_core::pure::dispatch(method, value)))
-        }
-        "storage.ensure_dir"
-        | "storage.write"
-        | "storage.read"
-        | "storage.seal"
-        | "storage.unseal"
-        | "storage.identity_load"
-        | "storage.identity_save" => {
-            let value = serde_json::from_str(input).map_err(|_| ERR_INVALID_JSON)?;
-            Ok(domain_result(gamelink_core::storage::dispatch(
-                method, value,
-            )))
-        }
-        "config.bridge"
-        | "config.default_settings"
-        | "config.client_open"
-        | "config.agent_load"
-        | "config.agent_decode"
-        | "config.save"
-        | "config.client_mutate"
-        | "config.game_prepare"
-        | "config.new_id"
-        | "config.keys_load"
-        | "config.agent_mutate" => {
-            let value = serde_json::from_str(input).map_err(|_| ERR_INVALID_JSON)?;
-            Ok(domain_result(gamelink_core::config::dispatch(
-                method, value,
-            )))
-        }
-        "console.candidates_rewrite"
-        | "console.candidates_map"
+        | "invite.relay" => gamelink_core::pure::dispatch,
+        "console.candidates_map"
         | "console.signal_parse"
         | "console.signal_format"
         | "console.control_encode"
         | "console.control_decode"
         | "console.host_ip"
-        | "console.host_config" => {
-            let value = serde_json::from_str(input).map_err(|_| ERR_INVALID_JSON)?;
-            Ok(domain_result(gamelink_core::console::dispatch(
-                method, value,
-            )))
-        }
+        | "console.host_config" => gamelink_core::console::dispatch,
         "discovery.packet_encode"
         | "discovery.packet_decode"
-        | "discovery.body_encode"
-        | "discovery.body_decode"
-        | "discovery.header_encode"
-        | "discovery.header_decode"
         | "discovery.ad_encode"
-        | "discovery.ad_decode" => {
-            let value = serde_json::from_str(input).map_err(|_| ERR_INVALID_JSON)?;
-            Ok(domain_result(gamelink_core::discovery::dispatch(
-                method, value,
-            )))
-        }
+        | "discovery.ad_decode" => gamelink_core::discovery::dispatch,
         #[cfg(feature = "panic-probe")]
         "test.panic" => panic!("panic-probe"),
-        _ => Err(ERR_UNKNOWN_METHOD),
-    }
+        _ => return Err(ERR_UNKNOWN_METHOD),
+    };
+    let value = serde_json::from_str(input).map_err(|_| ERR_INVALID_JSON)?;
+    Ok(domain_result(domain(method, value)))
 }
 
 fn envelope(result: CallResult) -> Vec<u8> {
@@ -269,8 +175,7 @@ fn input_limit(method: &str) -> usize {
     match method {
         // Control JSON can expand sixfold; wire bytes use base64. Domain
         // codecs separately enforce their exact decoded protocol limits.
-        "console.candidates_rewrite"
-        | "console.candidates_map"
+        "console.candidates_map"
         | "console.signal_parse"
         | "console.signal_format"
         | "console.control_encode"
@@ -279,32 +184,9 @@ fn input_limit(method: &str) -> usize {
         | "console.host_config"
         | "discovery.packet_encode"
         | "discovery.packet_decode"
-        | "discovery.body_encode"
-        | "discovery.body_decode"
-        | "discovery.header_encode"
-        | "discovery.header_decode"
         | "discovery.ad_encode"
         | "discovery.ad_decode" => 1024 * 1024,
         "security.redact" => 256 * 1024,
-        "storage.ensure_dir"
-        | "storage.write"
-        | "storage.read"
-        | "storage.seal"
-        | "storage.unseal"
-        | "storage.identity_load"
-        | "storage.identity_save"
-        | "config.bridge"
-        | "config.default_settings"
-        | "config.client_open"
-        | "config.agent_load"
-        | "config.agent_decode"
-        | "config.save"
-        | "config.client_mutate"
-        | "config.game_prepare"
-        | "config.new_id"
-        | "config.keys_load"
-        | "config.agent_mutate"
-        | "supervisor.reduce" => 8 * 1024 * 1024,
         _ => MAX_INPUT_BYTES,
     }
 }
@@ -353,8 +235,8 @@ unsafe fn call_with(
 /// Call a GameLink core method.
 ///
 /// `method` is a UTF-8 method name (at most 64 bytes) and `input` is UTF-8
-/// JSON (normally at most 32 KiB; redaction accepts 256 KiB and explicit
-/// config/storage operations accept 8 MiB). A null pointer with length 0 means empty. Always
+/// JSON (normally at most 32 KiB; redaction accepts 256 KiB and console and
+/// discovery methods accept 1 MiB). A null pointer with length 0 means empty. Always
 /// returns an owned buffer holding a JSON envelope, `{"ok": <value>}` or
 /// `{"error": {"code": "...", "message": "..."}}`, which must be released
 /// with [`gamelink_buffer_free`]. Never unwinds.
@@ -395,7 +277,6 @@ pub unsafe extern "C" fn gamelink_buffer_free(buf: GamelinkBuffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
 
     fn call_raw(method: *const u8, method_len: usize, input: *const u8, input_len: usize) -> Value {
         // SAFETY: tests pass valid (or null with zero/checked length) pointers.
@@ -416,7 +297,8 @@ mod tests {
         envelope["error"]["code"].as_str().expect("error envelope")
     }
 
-    const START: &str = r#"{"state":{"phase":"idle","generation":0,"message":null,"name":null,"serverId":null},"event":{"type":"start","server":{"id":"world-1","name":"World","game":"minecraft-bedrock","bridgeVersion":1},"localIpv4":"192.168.1.25"}}"#;
+    const METHOD: &[u8] = b"games.valid_protocol";
+    const INPUT: &[u8] = br#"{"proto":"tcp"}"#;
 
     #[test]
     fn version_reports_abi_and_crate() {
@@ -428,30 +310,24 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_reduce_round_trips() {
-        let got = call(b"lifecycle.reduce", START.as_bytes());
-        assert_eq!(got["ok"]["state"]["phase"], "connecting");
-        assert_eq!(got["ok"]["state"]["generation"], 1);
-        assert_eq!(got["ok"]["effects"][0]["type"], "start_transport");
-        assert_eq!(got["ok"]["effects"][0]["server_id"], "world-1");
-        let direct: Value =
-            serde_json::from_str(&gamelink_core::reduce_json(START).unwrap()).unwrap();
-        assert_eq!(got["ok"], direct);
+    fn domain_call_round_trips() {
+        let got = call(METHOD, INPUT);
+        assert_eq!(got, serde_json::json!({"ok":{"value":true,"error":""}}));
+        let got = call(b"invite.decode", br#"{"text":""}"#);
+        assert_eq!(got["ok"]["value"], Value::Null);
+        assert_eq!(got["ok"]["error"], "paste an invitation first");
     }
 
     #[test]
-    fn invalid_reducer_input_is_invalid_json() {
-        assert_eq!(error_code(&call(b"lifecycle.reduce", b"{")), "invalid_json");
-        assert_eq!(error_code(&call(b"lifecycle.reduce", b"")), "invalid_json");
+    fn malformed_input_is_invalid_json() {
+        assert_eq!(error_code(&call(METHOD, b"{")), "invalid_json");
+        assert_eq!(error_code(&call(METHOD, b"")), "invalid_json");
     }
 
     #[test]
     fn oversized_input_is_rejected_before_reading() {
         let big = vec![b' '; MAX_INPUT_BYTES + 1];
-        assert_eq!(
-            error_code(&call(b"lifecycle.reduce", &big)),
-            "input_too_large"
-        );
+        assert_eq!(error_code(&call(METHOD, &big)), "input_too_large");
         // Length is checked before the pointer is read: a bogus pointer with
         // an oversized length must not be dereferenced.
         let bogus = std::ptr::NonNull::<u8>::dangling().as_ptr();
@@ -459,10 +335,7 @@ mod tests {
         assert_eq!(error_code(&got), "input_too_large");
         // Exactly at the limit is accepted and parsed.
         let at_limit = vec![b' '; MAX_INPUT_BYTES];
-        assert_eq!(
-            error_code(&call(b"lifecycle.reduce", &at_limit)),
-            "invalid_json"
-        );
+        assert_eq!(error_code(&call(METHOD, &at_limit)), "invalid_json");
     }
 
     #[test]
@@ -470,12 +343,6 @@ mod tests {
         for (method, limit) in [
             ("version", 32 * 1024),
             ("security.redact", 256 * 1024),
-            ("config.save", 8 * 1024 * 1024),
-            ("supervisor.reduce", 8 * 1024 * 1024),
-            ("supervisor.unknown", 32 * 1024),
-            ("storage.write", 8 * 1024 * 1024),
-            ("config.unknown", 32 * 1024),
-            ("storage.unknown", 32 * 1024),
             ("console.control_encode", 1024 * 1024),
             ("discovery.packet_decode", 1024 * 1024),
             ("console.unknown", 32 * 1024),
@@ -497,13 +364,13 @@ mod tests {
             error_code(&call(b"invite.decode", &redaction)),
             "input_too_large"
         );
-        let storage = vec![b' '; 8 * 1024 * 1024];
+        let control = vec![b' '; 1024 * 1024];
         assert_eq!(
-            error_code(&call(b"storage.write", &storage)),
+            error_code(&call(b"console.control_encode", &control)),
             "invalid_json"
         );
         assert_eq!(
-            error_code(&call(b"security.redact", &storage)),
+            error_code(&call(b"security.redact", &control)),
             "input_too_large"
         );
     }
@@ -530,7 +397,7 @@ mod tests {
     fn non_utf8_is_rejected() {
         assert_eq!(error_code(&call(b"vers\xffion", b"")), "invalid_utf8");
         assert_eq!(
-            error_code(&call(b"lifecycle.reduce", b"{\"a\":\"\xc3\x28\"}")),
+            error_code(&call(METHOD, b"{\"a\":\"\xc3\x28\"}")),
             "invalid_utf8"
         );
     }
@@ -545,23 +412,10 @@ mod tests {
     fn error_messages_never_echo_input() {
         let secret = "tskey-SECRET-do-not-echo";
         let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
-            (
-                b"lifecycle.reduce".to_vec(),
-                format!(r#"{{"{secret}":1"#).into_bytes(),
-            ),
-            (
-                b"lifecycle.reduce".to_vec(),
-                format!(r#"{{"state":"{secret}"}}"#).into_bytes(),
-            ),
+            (METHOD.to_vec(), format!(r#"{{"{secret}":1"#).into_bytes()),
             (secret.as_bytes().to_vec(), secret.as_bytes().to_vec()),
-            (
-                b"lifecycle.reduce".to_vec(),
-                [secret.as_bytes(), b"\xff"].concat(),
-            ),
-            (
-                b"lifecycle.reduce".to_vec(),
-                secret.repeat(2000).into_bytes(),
-            ),
+            (METHOD.to_vec(), [secret.as_bytes(), b"\xff"].concat()),
+            (METHOD.to_vec(), secret.repeat(2000).into_bytes()),
         ];
         for (method, input) in cases {
             let got = call(&method, &input);
@@ -597,11 +451,7 @@ mod tests {
 
     #[test]
     fn every_envelope_is_ok_xor_error() {
-        for (method, input) in [
-            (&b"version"[..], &b""[..]),
-            (b"lifecycle.reduce", START.as_bytes()),
-            (b"nope", b""),
-        ] {
+        for (method, input) in [(&b"version"[..], &b""[..]), (METHOD, INPUT), (b"nope", b"")] {
             let got = call(method, input);
             let object = got.as_object().unwrap();
             assert_eq!(object.len(), 1);

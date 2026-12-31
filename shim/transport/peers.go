@@ -32,8 +32,23 @@ func (p *PeerActivity) recordSession(allowed map[netip.Addr]key.NodePublic, remo
 	}
 }
 
+// forget drops devices that are no longer approved.
+func (p *PeerActivity) forget(keys []key.NodePublic) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, k := range keys {
+		delete(p.connected, k.String())
+	}
+}
+
 // Snapshot returns the last gameplay session observed for each approved device.
 func (p *PeerActivity) Snapshot() map[string]time.Time {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return maps.Clone(p.connected)

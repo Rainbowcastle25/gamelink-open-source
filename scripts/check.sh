@@ -107,8 +107,10 @@ for section in "${sections[@]}"; do
             run env GAMELINK_FFI_FEATURES=panic-probe bash scripts/build-rust-ffi.sh x86_64-pc-windows-gnu
             mkdir -p dist
             # windows-run requires desktop.test.exe for the multicast and unicast assertions.
+            # Leave out system proxy support, as release builds do: it asks Windows for its
+            # version, which panics in a program whose manifest does not declare Windows 10.
             for package in rustcore invite desktop; do
-                run env GOOS=windows GOARCH=amd64 CC="$PWD/scripts/zig-cc-windows-amd64.sh" go test -c -o "dist/$package.test.exe" "./shim/$package"
+                run env GOOS=windows GOARCH=amd64 CC="$PWD/scripts/zig-cc-windows-amd64.sh" go test -c -tags ts_omit_useproxy -o "dist/$package.test.exe" "./shim/$package"
                 run file "dist/$package.test.exe"
             done
             ;;

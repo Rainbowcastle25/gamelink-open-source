@@ -240,9 +240,35 @@ fn parse(data: &[u8]) -> Result<List<'_>> {
 pub struct Entry {
     pub name: String,
     pub port: u16,
+    /// Pairs GameLink wrote for this entry before the current one, newest
+    /// first. Minecraft can still save a list that it read back then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<(String, u16)>,
 }
+const EARLIER: usize = 4;
 
 impl Entry {
+    pub fn new(name: impl Into<String>, port: u16) -> Self {
+        Self {
+            name: name.into(),
+            port,
+            earlier: Vec::new(),
+        }
+    }
+
+    /// The record to keep once `self` replaces what `previous` wrote.
+    fn following(&self, previous: Option<&Entry>) -> Self {
+        let mut next = Self::new(&self.name, self.port);
+        if let Some(old) = previous {
+            next.earlier = std::iter::once((old.name.clone(), old.port))
+                .chain(old.earlier.iter().cloned())
+                .filter(|(name, port)| (name, port) != (&self.name, &self.port))
+                .take(EARLIER)
+                .collect();
+        }
+        next
+    }
+
     fn display(&self) -> Vec<u8> {
         mutf8(&format!("{} (GameLink)", self.name))
     }
@@ -270,7 +296,9 @@ fn update_entry(raw: &[u8], id: &str, entry: &Entry) -> Result<Vec<u8>> {
 }
 
 // Minecraft preserves the name and address but drops extension tags when it
-// saves the list. Recognize previously written entries by that pair as well.
+// saves the list. Recognize previously written entries by that pair as well,
+// and by an earlier pair if the latest is gone: Minecraft may have saved a list
+// it read before GameLink's last change. Only a single match counts.
 // A matching entry the player already had is left intact and stays unowned.
 fn reconcile(
     data: &[u8],
@@ -289,9 +317,22 @@ fn reconcile(
     };
     let previous_keys = keys(previous);
     let desired_keys = keys(desired);
+    // An earlier pair counts only if a single server used it, and none does now.
+    let mut earlier_keys = BTreeMap::new();
+    for (id, entry) in previous {
+        for (name, port) in &entry.earlier {
+            let old = Entry::new(name, *port);
+            earlier_keys
+                .entry((old.display(), old.address().into_bytes()))
+                .and_modify(|owner: &mut Option<&str>| *owner = owner.filter(|o| *o == id))
+                .or_insert(Some(id));
+        }
+    }
+    earlier_keys.retain(|pair, id| id.is_some() && !previous_keys.contains_key(pair));
     let mut entries = Vec::new();
     let mut marked = BTreeSet::new();
     let mut unmarked_counts = BTreeMap::new();
+    let mut earlier_counts = BTreeMap::new();
     for raw in list.entries {
         let (mut name, mut addr, mut owner) = (None, None, None);
         for tag in tags(raw) {
@@ -312,6 +353,8 @@ fn reconcile(
             marked.insert(id);
         } else if let Some(id) = previous_keys.get(&pair) {
             *unmarked_counts.entry(id.as_str()).or_insert(0) += 1;
+        } else if let Some(&Some(id)) = earlier_keys.get(&pair) {
+            *earlier_counts.entry(id).or_insert(0) += 1;
         }
         entries.push((raw, pair, owner));
     }
@@ -322,6 +365,13 @@ fn reconcile(
                 .get(&pair)
                 .map(String::as_str)
                 .filter(|id| !marked.contains(id) && unmarked_counts.get(id) == Some(&1))
+                .or_else(|| {
+                    earlier_keys.get(&pair).copied().flatten().filter(|id| {
+                        !marked.contains(id)
+                            && !unmarked_counts.contains_key(id)
+                            && earlier_counts.get(id) == Some(&1)
+                    })
+                })
         });
         if let Some(id) = id {
             if let Some(entry) = desired.get(id).filter(|_| !owned.contains_key(id)) {
@@ -331,7 +381,7 @@ fn reconcile(
                     output.push(Cow::Owned(update_entry(raw, id, entry)?));
                     changed = true;
                 }
-                owned.insert(id.to_owned(), entry.clone());
+                owned.insert(id.to_owned(), entry.following(previous.get(id)));
             } else {
                 changed = true;
             }
@@ -437,13 +487,7 @@ mod tests {
     const OTHER: &str = "abcdef012345";
 
     fn desired(id: &str, name: &str, port: u16) -> Entries {
-        BTreeMap::from([(
-            id.into(),
-            Entry {
-                name: name.into(),
-                port,
-            },
-        )])
+        BTreeMap::from([(id.into(), Entry::new(name, port))])
     }
 
     fn tag(out: &mut Vec<u8>, kind: u8, name: &[u8], payload: &[u8]) {
@@ -519,7 +563,7 @@ mod tests {
         let renamed = desired(ID, "Renamed", 20000);
         let (updated, owned) = reconcile(&updated, &owned, &renamed).unwrap();
         let updated = updated.unwrap();
-        assert_eq!(owned, renamed);
+        assert_eq!(owned[ID].earlier, [("World 🌎".to_owned(), 25565)]);
         let list = parse(&updated).unwrap();
         assert_eq!(list.entries.len(), 2);
         assert_eq!(list.entries[0], entry);
@@ -563,6 +607,128 @@ mod tests {
         let (removed, owned) = reconcile(&updated, &owned, &second).unwrap();
         assert_eq!(parse(&removed.unwrap()).unwrap().entries.len(), 1);
         assert_eq!(owned, second);
+    }
+
+    /// The list as Minecraft saves it: known fields only, no GameLink marker.
+    fn saved_by_minecraft(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut list = vec![COMPOUND];
+        list.extend((entries.len() as i32).to_be_bytes());
+        for (name, ip) in entries {
+            write_tag(&mut list, b"name", &mutf8(name)).unwrap();
+            write_tag(&mut list, b"ip", ip.as_bytes()).unwrap();
+            list.push(END);
+        }
+        let mut data = vec![COMPOUND, 0, 0];
+        tag(&mut data, LIST, b"servers", &list);
+        data.push(END);
+        data
+    }
+
+    fn pairs(data: &[u8]) -> Vec<(String, String)> {
+        let text = |s: &[u8]| String::from_utf8(s.to_vec()).unwrap();
+        parse(data)
+            .unwrap()
+            .entries
+            .iter()
+            .map(|raw| {
+                let find = |name: &[u8]| {
+                    tags(raw)
+                        .map(|t| t.unwrap())
+                        .find(|t| t.name == name)
+                        .map(|t| text(t.string.unwrap()))
+                        .unwrap()
+                };
+                (find(b"name"), find(b"ip"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_older_list_saved_by_minecraft_is_updated_instead_of_duplicated() {
+        let empty = Entries::new();
+        let old = desired(ID, "World", 25565);
+        let new = desired(ID, "World", 20000);
+        let (first, owned) = reconcile(EMPTY, &empty, &old).unwrap();
+        let (_, owned) = reconcile(&first.unwrap(), &owned, &new).unwrap();
+        // The record survives being saved, and an old one still loads.
+        let owned: Entries = serde_json::from_slice(&serde_json::to_vec(&owned).unwrap()).unwrap();
+        let v020: Entries =
+            serde_json::from_str(r#"{"012345abcdef":{"name":"World","port":25565}}"#).unwrap();
+        assert_eq!(v020, old);
+
+        // Minecraft writes back the list it read before the port changed.
+        let stale = saved_by_minecraft(&[
+            ("Mine", "example.invalid"),
+            ("World (GameLink)", "127.0.0.1:25565"),
+        ]);
+        let (updated, again) = reconcile(&stale, &owned, &new).unwrap();
+        let updated = updated.unwrap();
+        assert_eq!(
+            pairs(&updated),
+            [
+                ("Mine".into(), "example.invalid".into()),
+                ("World (GameLink)".into(), "127.0.0.1:20000".into())
+            ]
+        );
+        assert_eq!(again, owned);
+        for list in [&stale, &updated] {
+            let (removed, owned) = reconcile(list, &again, &empty).unwrap();
+            assert_eq!(pairs(&removed.unwrap()), pairs(&stale)[..1]);
+            assert_eq!(owned, empty);
+        }
+    }
+
+    #[test]
+    fn earlier_pairs_never_claim_an_entry_that_could_be_the_players() {
+        let empty = Entries::new();
+        let mut owned = desired(ID, "World", 20000);
+        owned.get_mut(ID).unwrap().earlier = vec![("World".into(), 25565)];
+        let old = ("World (GameLink)", "127.0.0.1:25565");
+        for (list, kept) in [
+            // GameLink's own entry is still there, so the other is the player's.
+            (
+                vec![old, ("World (GameLink)", "127.0.0.1:20000")],
+                vec![old],
+            ),
+            // Two copies: no way to tell which one GameLink wrote.
+            (vec![old, old], vec![old, old]),
+            // Same address or same name only.
+            (
+                vec![("My server", old.1), (old.0, "127.0.0.1:1234")],
+                vec![("My server", old.1), (old.0, "127.0.0.1:1234")],
+            ),
+        ] {
+            let data = saved_by_minecraft(&list);
+            let (removed, _) = reconcile(&data, &owned, &empty).unwrap();
+            let left = removed.as_deref().unwrap_or(&data);
+            let expected: Vec<_> = kept
+                .iter()
+                .map(|(n, a)| (n.to_string(), a.to_string()))
+                .collect();
+            assert_eq!(pairs(left), expected);
+        }
+        // Another server uses the pair now, or used it as well.
+        let mut two = owned.clone();
+        two.extend(desired(OTHER, "World", 25565));
+        let data = saved_by_minecraft(&[old]);
+        let (_, after) = reconcile(&data, &two, &two).unwrap();
+        assert_eq!(after[OTHER], two[OTHER]);
+        two.get_mut(OTHER).unwrap().port = 1;
+        two.get_mut(OTHER).unwrap().earlier = vec![("World".into(), 25565)];
+        assert_eq!(reconcile(&data, &two, &empty).unwrap(), (None, empty));
+    }
+
+    #[test]
+    fn only_the_last_four_pairs_are_kept_and_never_the_current_one() {
+        let mut owned = desired(ID, "World", 1);
+        for port in [2, 3, 4, 5, 6, 5] {
+            owned = desired(ID, "World", port)
+                .into_iter()
+                .map(|(id, e)| (id.clone(), e.following(owned.get(&id))))
+                .collect();
+        }
+        let ports: Vec<_> = owned[ID].earlier.iter().map(|(_, port)| *port).collect();
+        assert_eq!(ports, [6, 4, 3, 2]);
     }
 
     #[test]

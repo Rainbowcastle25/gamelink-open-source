@@ -13,7 +13,7 @@ Keep it aligned with `go.mod`, CI and the existing build scripts when updating.
 
 | Tool | Version / source | Scope |
 | --- | --- | --- |
-| Go | 1.27.4; `go.mod` | Shim builds, vet, tests and race detector |
+| Go | 1.27.5; `go.mod` | Shim builds, vet, tests and race detector |
 | Node / npm | 22.22.2 / bundled npm 10.9.7 | Frontend; CI uses the same Node patch |
 | Rust / Cargo | 1.100.0 | Core, FFI, agent and desktop; rustfmt, clippy, llvm-tools |
 | Zig | 0.15.1 | Static Linux agents and Windows cross-compilation |
@@ -102,6 +102,10 @@ bash scripts/check.sh playtest
 | `android` | Native libraries/AAR/APKs/lint plus existing production dependency exclusions |
 | `playtest` | Existing `harness check --project <repo> --json`; no new adapter |
 
+`scripts/check-reproducible.sh` is not a section: it builds the committed agent
+twice from nothing and takes much longer. Run it after changing how the agent is
+built. See [verifying an agent](building.md#verify-a-published-agent-from-source).
+
 Setup is separate from check execution. Refresh frontend dependencies with
 `npm ci` after lock changes; do not update lockfiles to make verification pass.
 The existing desktop build also runs its own `npm ci`. The Android build retains
@@ -120,8 +124,12 @@ profile to fill a local verification gap.
 
 ## CI contract and evidence
 
-All nine required job names and IDs remain unchanged: `go`, `race`, `frontend`,
-`desktop`, `rust`, `windows-rust`, `windows-cross`, `windows-run`, `android`.
+`master` requires ten jobs. GitHub matches them by their `name:`, so changing
+that text blocks merging until the branch protection is updated too. Nine are
+in `ci.yml`, with the IDs `go`, `race`,
+`frontend`, `desktop`, `rust`, `windows-rust`, `windows-cross`, `windows-run`
+and `android`. The tenth is `build` in `release.yml`, the only one that tests
+the signed updater's rollback.
 Linux runs on GitHub-hosted `ubuntu-24.04` and Windows on `windows-2025`.
 Linux cross-builds do not replace native
 Windows Rust/DPAPI execution or the downloaded Go-test execution job. Full local
@@ -162,7 +170,7 @@ still require the configured harness and one short changed/main-flow playthrough
 ## Delivery boundary
 
 Implementation agents commit locally and hand off the branch/SHA, versions,
-commands/results/logs and blockers. The parent owns sol-loop review, PR delivery,
+commands/results/logs and blockers. The parent owns independent review, PR delivery,
 required checks/protection enforcement, runner registration/isolation and any
 deployment. Never alter labels, bypass checks, push master, or edit secrets,
 `.env`, Compose or deployment configuration from this workflow. Deployment and

@@ -111,12 +111,39 @@ gamelink-agent --dir /var/lib/gamelink-agent/config serve \
 For an existing systemd unit, add `--host-config` to its `ExecStart` when you
 deploy. This does not require another daemon. The API binds only to
 `127.0.0.1:8467`; `--host-listen` can select another literal loopback address.
+If the settings, a token file or the port cannot be used, the agent logs the
+reason and keeps serving games without this interface. Fix the problem and
+restart the agent to turn it on.
 It never discovers on startup. A CLI refresh is also available:
 
 ```sh
 gamelink-agent --dir /var/lib/gamelink-agent/config host refresh \
   --config /var/lib/gamelink-agent/host.json
 ```
+
+### Moving the Panel to a new address
+
+Games belong to the Panel address and node ID they were registered from. If you
+change `panelUrl` or `nodeId` for the same Panel, Refresh stops and asks you to
+confirm the move. Run this once on the server:
+
+```sh
+gamelink-agent --dir /var/lib/gamelink-agent/config host refresh \
+  --config /var/lib/gamelink-agent/host.json --adopt-origin
+```
+
+It moves the games that the new address lists, along with disabled games from
+the old address, and keeps their identities, invitations and approvals. The
+desktop cannot confirm a move.
+
+Refresh never changes enabled games from another Panel address or node that the
+current one does not list, because one agent may serve two Panels. If the new
+address has no server in common with the old one, for example after a rebuild
+that gave every server a new ID, Refresh does not ask about a move either. Those
+games stay shared at their old destination, which may by now belong to another
+server. Every successful Refresh reports them: the command prints their IDs, `--json` lists
+them in `leftBehind`, and the agent's log and the **Host** screen show them.
+Remove each one that is gone with `games remove <id>`.
 
 Run diagnostics before or after starting the agent:
 
@@ -158,9 +185,13 @@ card. Copying and reviewing join requests require the updated desktop and
 Linux agent. Your friend imports the invitation and clicks **Join** to request access.
 In **People**, review the request for that game, confirm the device's public
 key, and approve it, or dismiss it. Dismissal on the node needs the updated
-agent. The desktop manages one connected node at a time. Use **Active saved
+agent. **People** also lists the devices approved for each game on the node,
+where you can rename or revoke one, and **Replace invitation** gives a game a
+new invitation with an optional end date. An agent older than 0.3.0 reports
+only how many devices are approved. The desktop manages one connected node at a time. Use **Active saved
 host** in **Host admin** to switch between saved connections. Add a new
-endpoint with its own administrator token.
+endpoint with its own administrator token. **Remove host** forgets the shown
+connection and its token on this PC; it does not contact the server.
 
 If you set up Panel inventory in the 0.1.0-alpha desktop, **Host admin** also
 shows **Pterodactyl inventory** with the saved Panel URL and nodes. Select
@@ -169,24 +200,47 @@ read-only. It keeps its saved Panel settings when you connect a GameLink
 agent to manage games or access.
 
 Suspended, missing, and newly unmapped servers are disabled on the next
-successful Refresh, retaining their keys for later recovery. Failures preserve
-the previous configuration and last good status timestamp. Changes made in
+successful Refresh, retaining their keys for later recovery. A server that
+comes back keeps its invitations and approvals. Up to 32 games can be enabled
+at once; disabled ones do not count. For servers that are no longer in the
+Panel or no longer mapped, the agent keeps the 64 most recently disabled
+identities for each Panel address and node, with no time limit. A Refresh that
+goes past 64 permanently deletes the longest-disabled ones, with their keys
+and approvals, and logs their IDs. It never deletes a game that is enabled,
+suspended in the Panel, added by hand, or registered from another Panel or
+node.
+
+Failures preserve the previous configuration and last good status timestamp.
+The agent logs the reason, and `POST /v1/host/refresh` returns it with HTTP 502
+as `{"error":"Refresh failed: <reason>. Previous registrations were kept."}`.
+Changes made in
 Pterodactyl between refreshes are intentionally not synchronized. To revoke
-access immediately between refreshes, use the existing local device-revocation
-commands or stop the agent. Rotating the host admin token requires restarting
+access between refreshes, use **Revoke** in **People** or `gamelink-agent devices
+revoke` on the node. Rotating the host admin token requires restarting
 the agent and updating the desktop connection.
 
 The authenticated interface serves cached status and pending join requests at
 `GET /v1/host/status` and explicit Refresh at `POST /v1/host/refresh`. Status
-identifies each game's server key by a one-way fingerprint. The following POST
-routes apply to enabled managed games and require the fingerprint of the game's
-current identity.
+identifies each game's server key by a one-way fingerprint. It names the
+approved devices of managed games, unless the node has more than 1,024 of them.
+`GET /v2/host/activity` returns the newest 100 entries of the
+[activity history](security.md#activity-history) for managed games. The following
+POST routes apply to managed games and require the fingerprint of the game's
+current identity. Except for removing and renaming devices, the game must be
+enabled.
 
 - `/v2/host/invitation` copies an invitation and enables join requests without
   granting access.
 - `/v2/host/requests/approve` approves a pending device.
 - `/v2/host/requests/dismiss` dismisses a pending request.
 - `/v2/host/import` approves the importing device and returns its invitation.
+- `/v2/host/invitation/replace` gives the game a new identity, keeps its
+  approvals and enables join requests. `expiresInHours` limits it to that time, from one hour to 366 days.
+  The answer does not contain the invitation.
+- `/v2/host/devices/revoke` removes an approved device. The agent ends its
+  sessions within a few seconds.
+- `/v2/host/devices/rename` changes the name of an approved device to `label`.
+  An empty one removes the name.
 
 These actions require an updated desktop and agent. The agent rejects the
 previous `/v1` routes for these actions. The admin token also authorizes

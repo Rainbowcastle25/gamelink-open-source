@@ -40,6 +40,7 @@ export const realBackend: Backend = {
 
   join: async (id) => call("join", { id }),
   disconnect: async (id) => call("disconnect", { id }),
+  keepTrying: async (id) => call("keepTrying", { id }),
   removeServer: async (id) => call("removeServer", { id }),
   launchGame: async (id) => call("launchGame", { id }),
   check: async (id) => call("check", { id }),
@@ -47,7 +48,7 @@ export const realBackend: Backend = {
   diagnostics: async (id) => call("diagnostics", { id }),
 
   previewInvite: async (text) => call("previewInvite", { text }),
-  importInvite: async (text, localPort) => call("importInvite", { text, localPort }),
+  importInvite: async (text, localPort, replace) => call("importInvite", { text, localPort, replace: replace ?? "" }),
   addServer: async (form) => call("addServer", { form }),
   updateServer: async (id, name, description, localPort) => call("updateServer", { id, name, description, localPort }),
   updateSettings: async (v) => call("updateSettings", { settings: v }),
@@ -56,14 +57,21 @@ export const realBackend: Backend = {
   refreshPanelInventory: async () => call("refreshPanelInventory"),
   hostConnection: async () => call("hostConnection"),
   configureHost: async (endpoint, token) => call("configureHost", { endpoint, token }),
+  removeHost: async (endpoint) => call("removeHost", { endpoint }),
   hostStatus: async () => call("hostStatus"),
   refreshHost: async () => call("refreshHost"),
-  importHostGame: async (gameID, serverFingerprint) => call("importHostGame", { gameID, serverFingerprint }),
+  importHostGame: async (gameID, serverFingerprint, replace) => call("importHostGame", { gameID, serverFingerprint, replace: replace ?? "" }),
   copyLinkedInvitation: async (id, serverFingerprint) => call("copyLinkedInvitation", { id, serverFingerprint }),
   approveLinkedRequest: async (id, serverFingerprint, request, label) =>
     call("approveLinkedRequest", { id, serverFingerprint, requestId: request.id, publicKey: request.publicKey, label }),
   dismissLinkedRequest: async (id, serverFingerprint, request) =>
     call("dismissLinkedRequest", { id, serverFingerprint, requestId: request.id, publicKey: request.publicKey }),
+  revokeLinkedDevice: async (id, serverFingerprint, publicKey) => call("revokeLinkedDevice", { id, serverFingerprint, publicKey }),
+  renameLinkedDevice: async (id, serverFingerprint, publicKey, label) =>
+    call("renameLinkedDevice", { id, serverFingerprint, publicKey, label }),
+  replaceLinkedInvitation: async (id, serverFingerprint, expiresInHours) =>
+    call("replaceLinkedInvitation", { id, serverFingerprint, expiresInHours }),
+  linkedActivity: async () => call("linkedActivity"),
 
   hostedGames: async () => call("hostedGames"),
   createHostedGame: async (form) => call("createHostedGame", { ...form }),
@@ -74,6 +82,9 @@ export const realBackend: Backend = {
   dismissHostedRequest: async (id, requestId) => call("dismissHostedRequest", { id, requestId }),
   approveHostedDevice: async (id, publicKey, label) => call("approveHostedDevice", { id, publicKey, label }),
   revokeHostedDevice: async (id, publicKey) => call("revokeHostedDevice", { id, publicKey }),
+  renameHostedDevice: async (id, publicKey, label) => call("renameHostedDevice", { id, publicKey, label }),
+  replaceHostedInvitation: async (id, expiresInHours) => call("replaceHostedInvitation", { id, expiresInHours }),
+  hostedActivity: async () => call("hostedActivity"),
   setHostingEnabled: async (id, enabled) => call("setHostingEnabled", { id, enabled }),
   removeHostedGame: async (id) => call("removeHostedGame", { id }),
   copyHostedInvitation: async (id) => call("copyHostedInvitation", { id }),

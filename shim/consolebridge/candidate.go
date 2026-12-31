@@ -8,17 +8,14 @@ import (
 
 var ErrCandidate = errors.New("unsafe or unsupported ICE candidate")
 
-// RewriteCandidates replaces only the candidate address and port. allowedIP
-// must be the verified discovery peer or configured server; callers fail closed.
-func RewriteCandidates(input string, allowedIP netip.Addr, firstPort, lastPort uint16, relay netip.AddrPort) (string, []netip.AddrPort, error) {
-	return candidates("console.candidates_rewrite", input, allowedIP, firstPort, lastPort, relay)
-}
-func candidates(method, input string, allowedIP netip.Addr, first, last uint16, relay netip.AddrPort) (string, []netip.AddrPort, error) {
+// MapCandidates filters and rewrites candidates using Rust's pinned endpoint
+// policy. Other SDP bytes stay untouched; empty initial SDP supports trickle ICE.
+func MapCandidates(input string, allowedIP netip.Addr, first, last uint16, relay netip.AddrPort) (string, []netip.AddrPort, error) {
 	var out struct {
 		Data    []byte   `json:"data"`
 		Targets []string `json:"targets"`
 	}
-	if err := rustcore.Invoke(method, struct {
+	if err := rustcore.Invoke("console.candidates_map", struct {
 		Data    []byte `json:"data"`
 		Allowed string `json:"allowed"`
 		First   uint16 `json:"first"`

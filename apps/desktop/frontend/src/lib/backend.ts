@@ -2,11 +2,13 @@ import type {
   ActivityEvent,
   AgentUpdateProgress,
   CheckView,
+  CreatedGame,
   HostConnection,
   HostSnapshot,
   PanelConnection,
   PanelInventorySnapshot,
   HostedGame,
+  HostActivity,
   HostedGameForm,
   LanWorld,
   IdentityView,
@@ -48,16 +50,21 @@ export interface Backend {
 
   /** Returns as soon as the attempt has begun; progress arrives via onUpdate / servers(). */
   join(id: string): Promise<void>;
+  /** Also cancels an attempt, and "Keep trying". */
   disconnect(id: string): Promise<void>;
+  /** Repeats an attempt that got no answer, for a few minutes or until any other action. */
+  keepTrying(id: string): Promise<void>;
   removeServer(id: string): Promise<void>;
   /** Starts a connected server's game; says whether it was told to join by itself. */
   launchGame(id: string): Promise<LaunchResult>;
   check(id: string): Promise<CheckView>;
-  checkAll(): Promise<void>;
+  /** Resolves to a sentence about servers that were left out, if any. */
+  checkAll(): Promise<string | null>;
   diagnostics(id: string): Promise<string>;
 
   previewInvite(text: string): Promise<InvitePreview>;
-  importInvite(text: string, localPort: number): Promise<ServerView>;
+  /** Updates the server if it is saved. `replace` gives a saved server with the same name this new address. */
+  importInvite(text: string, localPort: number, replace?: string): Promise<ServerView>;
   addServer(form: NewServerForm): Promise<ServerView>;
   updateServer(id: string, name: string, description: string, localPort: number): Promise<ServerView>;
   updateSettings(v: SettingsView): Promise<SettingsView>;
@@ -66,22 +73,34 @@ export interface Backend {
   refreshPanelInventory(): Promise<PanelInventorySnapshot | null>;
   hostConnection(): Promise<HostConnection>;
   configureHost(endpoint: string, token: string): Promise<HostConnection>;
+  /** Forgets a saved host and its token on this device. */
+  removeHost(endpoint: string): Promise<HostConnection>;
   hostStatus(): Promise<HostSnapshot>;
   refreshHost(): Promise<HostSnapshot>;
-  importHostGame(gameID: string, serverFingerprint: string): Promise<ServerView>;
+  importHostGame(gameID: string, serverFingerprint: string, replace?: string): Promise<ServerView>;
   copyLinkedInvitation(id: string, serverFingerprint: string): Promise<void>;
   approveLinkedRequest(id: string, serverFingerprint: string, request: PendingDevice, label: string): Promise<void>;
   dismissLinkedRequest(id: string, serverFingerprint: string, request: PendingDevice): Promise<void>;
+  revokeLinkedDevice(id: string, serverFingerprint: string, publicKey: string): Promise<void>;
+  renameLinkedDevice(id: string, serverFingerprint: string, publicKey: string, label: string): Promise<void>;
+  /** Null hours: works until it is replaced again. */
+  replaceLinkedInvitation(id: string, serverFingerprint: string, expiresInHours: number | null): Promise<void>;
+  /** Null if the linked node has no record to show. */
+  linkedActivity(): Promise<HostActivity[] | null>;
 
   hostedGames(): Promise<HostedGame[]>;
-  createHostedGame(form: HostedGameForm): Promise<{ id: string }>;
-  shareLanWorld(world: LanWorld): Promise<{ id: string }>;
+  createHostedGame(form: HostedGameForm): Promise<CreatedGame>;
+  shareLanWorld(world: LanWorld): Promise<CreatedGame>;
   scanLanWorlds(): Promise<LanWorld[]>;
   stopLanScan(): Promise<void>;
   approveHostedRequest(id: string, requestId: number, label: string): Promise<void>;
   dismissHostedRequest(id: string, requestId: number): Promise<void>;
   approveHostedDevice(id: string, publicKey: string, label: string): Promise<void>;
   revokeHostedDevice(id: string, publicKey: string): Promise<void>;
+  renameHostedDevice(id: string, publicKey: string, label: string): Promise<void>;
+  /** Null hours: works until it is replaced again. */
+  replaceHostedInvitation(id: string, expiresInHours: number | null): Promise<void>;
+  hostedActivity(): Promise<HostActivity[]>;
   setHostingEnabled(id: string, enabled: boolean): Promise<void>;
   removeHostedGame(id: string): Promise<void>;
   copyHostedInvitation(id: string): Promise<void>;
@@ -145,6 +164,7 @@ export const backend: Backend = {
   clearActivity: lazy((b) => b.clearActivity.bind(b)),
   join: lazy((b) => b.join.bind(b)),
   disconnect: lazy((b) => b.disconnect.bind(b)),
+  keepTrying: lazy((b) => b.keepTrying.bind(b)),
   removeServer: lazy((b) => b.removeServer.bind(b)),
   launchGame: lazy((b) => b.launchGame.bind(b)),
   check: lazy((b) => b.check.bind(b)),
@@ -159,12 +179,17 @@ export const backend: Backend = {
   refreshPanelInventory: lazy((b) => b.refreshPanelInventory.bind(b)),
   hostConnection: lazy((b) => b.hostConnection.bind(b)),
   configureHost: lazy((b) => b.configureHost.bind(b)),
+  removeHost: lazy((b) => b.removeHost.bind(b)),
   hostStatus: lazy((b) => b.hostStatus.bind(b)),
   refreshHost: lazy((b) => b.refreshHost.bind(b)),
   importHostGame: lazy((b) => b.importHostGame.bind(b)),
   copyLinkedInvitation: lazy((b) => b.copyLinkedInvitation.bind(b)),
   approveLinkedRequest: lazy((b) => b.approveLinkedRequest.bind(b)),
   dismissLinkedRequest: lazy((b) => b.dismissLinkedRequest.bind(b)),
+  revokeLinkedDevice: lazy((b) => b.revokeLinkedDevice.bind(b)),
+  renameLinkedDevice: lazy((b) => b.renameLinkedDevice.bind(b)),
+  replaceLinkedInvitation: lazy((b) => b.replaceLinkedInvitation.bind(b)),
+  linkedActivity: lazy((b) => b.linkedActivity.bind(b)),
   hostedGames: lazy((b) => b.hostedGames.bind(b)),
   createHostedGame: lazy((b) => b.createHostedGame.bind(b)),
   shareLanWorld: lazy((b) => b.shareLanWorld.bind(b)),
@@ -174,6 +199,9 @@ export const backend: Backend = {
   dismissHostedRequest: lazy((b) => b.dismissHostedRequest.bind(b)),
   approveHostedDevice: lazy((b) => b.approveHostedDevice.bind(b)),
   revokeHostedDevice: lazy((b) => b.revokeHostedDevice.bind(b)),
+  renameHostedDevice: lazy((b) => b.renameHostedDevice.bind(b)),
+  replaceHostedInvitation: lazy((b) => b.replaceHostedInvitation.bind(b)),
+  hostedActivity: lazy((b) => b.hostedActivity.bind(b)),
   setHostingEnabled: lazy((b) => b.setHostingEnabled.bind(b)),
   removeHostedGame: lazy((b) => b.removeHostedGame.bind(b)),
   copyHostedInvitation: lazy((b) => b.copyHostedInvitation.bind(b)),

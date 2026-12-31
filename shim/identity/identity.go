@@ -7,7 +7,6 @@
 package identity
 
 import (
-	"fmt"
 	"time"
 
 	"tailscale.com/types/key"
@@ -22,25 +21,4 @@ type Identity struct {
 // New generates a fresh identity in memory.
 func New() *Identity {
 	return &Identity{Private: key.NewNode(), Created: time.Now().UTC().Truncate(time.Second)}
-}
-
-// PublicKey returns the node public key.
-func (i *Identity) PublicKey() key.NodePublic { return i.Private.Public() }
-
-// PublicKeyString returns the shareable form "nodekey:<64 hex chars>".
-func (i *Identity) PublicKeyString() string { return i.Private.Public().String() }
-
-// ParsePublicKey strictly parses a node public key as printed by GameLink:
-// "nodekey:" followed by exactly 64 hex digits. Anything else (including the
-// all-zero key and keys with surrounding noise) is rejected.
-func ParsePublicKey(s string) (key.NodePublic, error) {
-	canonical, err := validatePublicKeyFormat(s)
-	if err != nil {
-		return key.NodePublic{}, err
-	}
-	var k key.NodePublic
-	if err := k.UnmarshalText([]byte(canonical)); err != nil {
-		return key.NodePublic{}, fmt.Errorf("invalid public key: %w", err)
-	}
-	return k, nil
 }

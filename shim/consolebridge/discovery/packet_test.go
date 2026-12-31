@@ -31,7 +31,7 @@ func TestPacketIDsStayStable(t *testing.T) {
 }
 
 func TestUnmarshalRejectsOversizedNestedLengths(t *testing.T) {
-	const oversizedLength = uint32(maxPacketPayloadLength)
+	const oversizedLength = uint32(65535)
 
 	tests := []struct {
 		name     string
@@ -143,7 +143,9 @@ func TestUnmarshalMessageDataPastDeclaredLength(t *testing.T) {
 
 func rawPacket(packetID uint16, write func(*bytes.Buffer)) []byte {
 	body := &bytes.Buffer{}
-	(&Header{PacketID: packetID, SenderID: 1}).Write(body)
+	_ = binary.Write(body, binary.LittleEndian, packetID)
+	_ = binary.Write(body, binary.LittleEndian, uint64(1)) // sender
+	body.Write(make([]byte, 8))
 	write(body)
 	return sealPayload(append(
 		binary.LittleEndian.AppendUint16(nil, uint16(body.Len())),

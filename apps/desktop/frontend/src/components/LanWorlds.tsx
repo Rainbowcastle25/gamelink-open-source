@@ -1,8 +1,10 @@
 import { useEffect, useId, useState } from "react";
 import { Button } from "./Button";
+import { sameData } from "../lib/format";
 import { useStore } from "../lib/store";
 import type { HostedGame, LanWorld } from "../lib/types";
 import { hostingError } from "../lib/useHostedGames";
+import { useVisible } from "../lib/useVisible";
 
 export function LanWorlds({ games, busy, showScanStatus = false, onShare }: {
   games: HostedGame[] | undefined;
@@ -15,14 +17,19 @@ export function LanWorlds({ games, busy, showScanStatus = false, onShare }: {
   const [worlds, setWorlds] = useState<LanWorld[]>();
   const [scanError, setScanError] = useState("");
 
+  const visible = useVisible();
+
+  // Finding new worlds rests while the window is hidden. A world that is
+  // already shared stays shared: the native host watches it by itself.
   useEffect(() => {
+    if (!visible) return;
     let active = true;
     let timer: number;
     async function scan() {
       try {
         const found = await backend.scanLanWorlds();
         if (active) {
-          setWorlds(found);
+          setWorlds((previous) => sameData(previous, found) ? previous : found);
           setScanError("");
         }
       } catch (e) {
@@ -40,7 +47,7 @@ export function LanWorlds({ games, busy, showScanStatus = false, onShare }: {
       window.clearTimeout(timer);
       void backend.stopLanScan().catch(() => {});
     };
-  }, [backend]);
+  }, [backend, visible]);
 
   const detected = (worlds ?? []).flatMap((world) => {
     const previous = games?.find((entry) => entry.lan && entry.name === world.name);

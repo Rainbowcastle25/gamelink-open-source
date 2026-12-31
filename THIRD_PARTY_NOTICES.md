@@ -38,17 +38,18 @@ linked into the binaries. Regenerate it whenever dependencies change:
 
 ```sh
 export GOFLAGS="-tags=$(cat build-tags.txt)"
-GOOS=linux   go-licenses report ./apps/server-agent
+GOOS=linux   go-licenses report ./shim/agent
 GOOS=windows go-licenses report ./shim/desktop
 # license texts: `go-licenses save <pkg> --save_path=<dir>` for each, merged into third_party/licenses/
 ```
 
 ## Server agent (`gamelink-agent`, Linux)
 
-28 Go packages: 6 x Apache-2.0, 1 x BSD-2-Clause, 15 x BSD-3-Clause, 10 x MIT.
+29 Go packages: 6 x Apache-2.0, 1 x BSD-2-Clause, 15 x BSD-3-Clause, 1 x ISC, 10 x MIT.
 
 | Package | License |
 |---|---|
+| `github.com/coder/websocket` | ISC |
 | `github.com/fxamacker/cbor/v2` | MIT |
 | `github.com/gaissmai/bart` | MIT |
 | `github.com/go-json-experiment/json` | BSD-3-Clause |
@@ -85,8 +86,8 @@ list above.
 
 | Package | License |
 |---|---|
+| `github.com/alexbrainman/sspi` | BSD-3-Clause |
 | `github.com/dblohm7/wingoes` | BSD-3-Clause |
-| `github.com/go-ole/go-ole` | MIT |
 | `github.com/tailscale/certstore` | MIT |
 | `github.com/tailscale/go-winio` | MIT |
 | `golang.zx2c4.com/wintun` | MIT |
@@ -123,7 +124,7 @@ The Compose BOM pins the Compose artifact versions resolved by Gradle.
 | `golang.org/x/mobile` gomobile/bind toolchain | `v0.0.0-20261011034528-197770444867` | BSD-3-Clause; text in `third_party/licenses/golang.org/x/mobile/LICENSE` |
 | Rust `jni` | 0.21.1 | MIT OR Apache-2.0 |
 | Rust `serde`, `serde_core`, `serde_derive` | 1.0.228 | MIT OR Apache-2.0 |
-| Rust `serde_json` | 1.0.149 | MIT OR Apache-2.0 |
+| Rust `serde_json` | 1.0.157 | MIT OR Apache-2.0 |
 | Rust `jni-sys` | 0.3.1 and 0.4.1 | MIT OR Apache-2.0 |
 | Rust transitive crates in `core/Cargo.lock` | pinned by lockfile; see package/version directories in `third_party/licenses/rust/` | MIT, Apache-2.0, BSD-3-Clause, or Unicode-3.0 as declared by each crate |
 | AndroidX Activity Compose | 1.13.0 | Apache-2.0 |
@@ -216,9 +217,15 @@ Windows GNU artifacts include `WebView2Loader.dll` supplied by
 Its Microsoft redistributable SDK terms are copied unchanged under
 `third_party/licenses/microsoft/WebView2-SDK-1.0.3800.47/`, with the source
 package URL and DLL hash. The Rust bindings have their own MIT license. The
-Microsoft WebView2 system runtime remains separately installed. Linux GTK,
-WebKitGTK, JavaScriptCore and system libraries are dynamically linked platform
-prerequisites, not copied into the application artifact.
+Microsoft WebView2 system runtime remains separately installed.
+
+The Linux desktop program links dynamically to GTK, WebKitGTK, JavaScriptCore
+and other system libraries. The AppImage also contains copies of them, taken
+unchanged from the Ubuntu 24.04 packages of the build machine. They keep their
+own licenses, including the LGPL. The copyright files under `usr/share/doc`
+inside the AppImage name each package and its license, and Ubuntu publishes the
+source packages at https://packages.ubuntu.com/noble/. This file does not list
+them.
 
 Desktop presence notifications on Linux use `tauri-plugin-notification`
 and `notify-rust`, under their MIT or Apache-2.0 terms. The Windows

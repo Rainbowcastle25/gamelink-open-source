@@ -1,10 +1,13 @@
 import { useEffect, useState } from "react";
 import { Clock3, Database, RefreshCw, Server, ShieldCheck } from "lucide-react";
 import { Button } from "../components/Button";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Field, inputCls } from "../components/Field";
 import { Header } from "../components/Header";
-import { useStore } from "../lib/store";
-import type { HostConnection, HostSnapshot } from "../lib/types";
+import { Modal } from "../components/Modal";
+import { SimilarServers } from "../components/SimilarServers";
+import { useAppState, useStore } from "../lib/store";
+import type { HostConnection, HostGame, HostSnapshot, SavedServer } from "../lib/types";
 import { LEGACY_AGENT_UPDATE } from "../lib/useHostedGames";
 import { PanelInventory } from "./PanelInventory";
 
@@ -20,6 +23,7 @@ function stateLabel(state: string) {
 
 export function HostScreen() {
   const store = useStore();
+  const { servers } = useAppState();
   const backend = store.backend;
   const [connection, setConnection] = useState<HostConnection | null>(null);
   const [endpoint, setEndpoint] = useState("");
@@ -27,11 +31,13 @@ export function HostScreen() {
   const [snapshot, setSnapshot] = useState<HostSnapshot | null>(null);
   const [loadingConnection, setLoadingConnection] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [removing, setRemoving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [importing, setImporting] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [connectionError, setConnectionError] = useState("");
   const [notice, setNotice] = useState("");
+  const [similar, setSimilar] = useState<{ game: HostGame; servers: SavedServer[] }>();
   const actionBusy = saving || refreshing || importing !== null;
 
   // Opening this screen reads local connection metadata only. Network requests
@@ -69,6 +75,24 @@ export function HostScreen() {
     }
   }
 
+  async function remove(removed: string) {
+    setError("");
+    setConnectionError("");
+    setNotice("");
+    try {
+      const c = await store.removeHost(removed);
+      setConnection(c);
+      setEndpoint(c.endpoint);
+      setToken("");
+      setSnapshot(null);
+      setNotice("Host and its token removed from this device.");
+    } catch (e) {
+      setConnectionError(errorText(e));
+    } finally {
+      setRemoving(false);
+    }
+  }
+
   async function refresh() {
     setRefreshing(true);
     setError("");
@@ -82,14 +106,23 @@ export function HostScreen() {
     }
   }
 
-  async function addGame(id: string, serverFingerprint: string) {
+  /** Asks first if this could be the new address of a server that is saved already. */
+  function chooseGame(game: HostGame) {
+    const saved = servers.filter((s) => !s.demo);
+    const sameName = saved.filter((s) => s.game === game.type && s.name.trim().toLowerCase() === game.name.trim().toLowerCase());
+    if (sameName.length && !saved.some((s) => s.serverFingerprint === game.serverFingerprint)) setSimilar({ game, servers: sameName });
+    else void addGame(game);
+  }
+
+  async function addGame({ id, serverFingerprint }: HostGame, replace?: string) {
+    setSimilar(undefined);
     setImporting(id);
     setError("");
     setNotice("");
     try {
-      const server = await backend.importHostGame(id, serverFingerprint);
+      const server = await backend.importHostGame(id, serverFingerprint ?? "", replace);
       await store.refreshServers();
-      setNotice(`${server.name} was added to your servers.`);
+      setNotice(server.updated ? `${server.name} is in your servers, and its address is up to date.` : `${server.name} was added to your servers.`);
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -130,8 +163,38 @@ export function HostScreen() {
           </Field>
           <Button variant="primary" loading={saving || loadingConnection} onClick={() => void save(endpoint, token)} disabled={!connection || actionBusy || !endpoint.trim()}>Save connection</Button>
         </div>
-        {connection?.configured && <p className="mt-3 text-xs text-muted">Connected host: <span className="font-mono text-fg">{connection.endpoint}</span></p>}
+        {connection?.configured && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-muted">Saved host: <span className="font-mono text-fg">{connection.endpoint}</span></p>
+            <Button variant="ghost" size="sm" disabled={actionBusy} onClick={() => setRemoving(true)}>Remove host</Button>
+          </div>
+        )}
       </section>
+
+      {removing && connection && (
+        <ConfirmDialog
+          title="Remove this host?"
+          message={`GameLink forgets ${connection.endpoint} and its administrator token on this device. The server and its games are not changed, and servers you added stay in your list.`}
+          confirmLabel="Remove host"
+          onConfirm={() => remove(connection.endpoint)}
+          onClose={() => setRemoving(false)}
+        />
+      )}
+
+      {similar && (
+        <Modal
+          title={`Add ${similar.game.name}`}
+          onClose={() => setSimilar(undefined)}
+          footer={
+            <>
+              <Button variant="ghost" onClick={() => setSimilar(undefined)}>Cancel</Button>
+              <Button variant="primary" onClick={() => void addGame(similar.game)}>Add as new</Button>
+            </>
+          }
+        >
+          <SimilarServers similar={similar.servers} busy={actionBusy} onReplace={(id) => void addGame(similar.game, id)} />
+        </Modal>
+      )}
 
       <PanelInventory backend={backend} />
 
@@ -146,7 +209,7 @@ export function HostScreen() {
           </Button>
         </div>
 
-        {error && <div role="alert" className="mb-4 rounded-lg border border-danger/30 bg-danger/8 px-4 py-3 text-sm text-danger">{error}</div>}
+        {error && <div role="alert" className="mb-4 rounded-lg border border-danger/30 bg-danger/8 px-4 py-3 text-sm text-danger [overflow-wrap:anywhere]">{error}</div>}
         {notice && <div role="status" className="mb-4 rounded-lg border border-teal/25 bg-teal/8 px-4 py-3 text-sm text-accent">{notice}</div>}
 
         {!connection?.configured ? (
@@ -171,7 +234,7 @@ export function HostScreen() {
                     {game.legacyAgent && <p className="mt-1 text-sm text-muted">{LEGACY_AGENT_UPDATE}</p>}
                   </div>
                 </div>
-                <Button variant="primary" size="sm" loading={importing === game.id} disabled={actionBusy || game.disabled || game.legacyAgent || !game.serverFingerprint} onClick={() => void addGame(game.id, game.serverFingerprint ?? "")}>Add to GameLink</Button>
+                <Button variant="primary" size="sm" loading={importing === game.id} disabled={actionBusy || game.disabled || game.legacyAgent || !game.serverFingerprint} onClick={() => chooseGame(game)}>Add to GameLink</Button>
               </article>
             ))}
           </div>

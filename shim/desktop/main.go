@@ -12,7 +12,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 	"unsafe"
@@ -20,7 +19,6 @@ import (
 	"github.com/gamelink-project/gamelink/shim/gamehost"
 	"github.com/gamelink-project/gamelink/shim/hosthttp"
 	"github.com/gamelink-project/gamelink/shim/invite"
-	"github.com/gamelink-project/gamelink/shim/security"
 	"github.com/gamelink-project/gamelink/shim/transport"
 	"github.com/tailscale/tailcat"
 	"tailscale.com/types/key"
@@ -28,6 +26,8 @@ import (
 
 const maxInput = 32 * 1024
 const maxOutput = 4 * 1024 * 1024
+
+var errNotInitialized = errors.New("desktop is not initialized")
 
 type resourceID struct {
 	ID         string
@@ -37,6 +37,33 @@ type resource struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	tun    *transport.Tunnel
+	stopping
+}
+
+// close joins the producer, then ends its tunnel.
+func (r *resource) close() {
+	r.cancel()
+	<-r.done
+	if r.tun != nil {
+		r.tun.Stop()
+	}
+}
+
+// stopping lets a resource close without holding the owner lock. Its map entry
+// stays until then, so nothing can replace it early.
+type stopping struct {
+	closed chan struct{} // nil until a stop begins; guarded by the owner lock
+}
+
+// begin marks the resource as closing. It returns the function that finishes
+// the stop: the first caller closes the resource, later ones wait for that.
+func (s *stopping) begin(shut func()) (finish func()) {
+	if closed := s.closed; closed != nil {
+		return func() { <-closed }
+	}
+	closed := make(chan struct{})
+	s.closed = closed
+	return func() { defer close(closed); shut() }
 }
 
 var owner struct {
@@ -44,16 +71,18 @@ var owner struct {
 	initialized bool
 	private     key.NodePrivate
 	resources   map[resourceID]*resource
-	hosts       map[resourceID]hostedResource
+	hosts       map[resourceID]*hostedResource
 	lan         *lanDiscovery
 }
 var mailbox struct {
 	sync.Mutex
-	events map[resourceID]map[string]any
+	events   map[resourceID]map[string]any
+	logBytes int // held by all log buffers
 }
 
-// At most one latest status and one terminal result per owned generation.
-// Release removes the slot only after the producer is joined.
+// At most one latest status and one terminal result per owned generation, plus
+// a bounded number of log lines (see log.go).
+// Stopping a resource removes its slot, and later events from it are dropped.
 func event(id resourceID, kind string, value any) {
 	mailbox.Lock()
 	defer mailbox.Unlock()
@@ -88,6 +117,23 @@ func dispatch(input []byte) (any, error) {
 	if r.Method == "host_resolve" {
 		return resolveHostRelay() // network I/O must not block stop or revocation
 	}
+	// Closing can take seconds, and must not hold up other commands.
+	if r.Method == "stop" {
+		return nil, stopResource(resourceID{r.ID, r.Generation})
+	}
+	if r.Method == "host_revoke" {
+		return nil, revokeHosted(resourceID{r.ID, r.Generation}, r.Approved)
+	}
+	if r.Method == "host_stop" {
+		return stopHost(resourceID{r.ID, r.Generation})
+	}
+	if r.Method == "host_stop_all" {
+		return stopAllHosts()
+	}
+	if r.Method == "verbose" {
+		verbose.Store(r.Verbose)
+		return nil, nil
+	}
 	owner.Lock()
 	defer owner.Unlock()
 	if r.Method == "init" {
@@ -95,9 +141,12 @@ func dispatch(input []byte) (any, error) {
 			return nil, errors.New("desktop is already initialized")
 		}
 		owner.resources = map[resourceID]*resource{}
-		owner.hosts = map[resourceID]hostedResource{}
+		owner.hosts = map[resourceID]*hostedResource{}
 		owner.lan = newLANDiscovery()
 		mailbox.events = map[resourceID]map[string]any{}
+		mailbox.logBytes = 0
+		verbose.Store(false)
+		transport.EnableKeepalive()
 		owner.initialized = true
 		return nil, nil
 	}
@@ -106,17 +155,18 @@ func dispatch(input []byte) (any, error) {
 			owner.lan.close()
 			owner.lan = nil
 		}
-		for id := range owner.hosts {
-			stopHost(id)
+		// Everything closes at once, including what is already closing. No
+		// command can start anything before all of it has finished.
+		var closing sync.WaitGroup
+		for _, host := range owner.hosts {
+			closing.Go(host.begin(host.server.Close))
 		}
-		for id, res := range owner.resources {
-			res.cancel()
-			<-res.done
-			if res.tun != nil {
-				res.tun.Stop()
-			}
-			delete(owner.resources, id)
+		for _, res := range owner.resources {
+			closing.Go(res.begin(res.close))
 		}
+		closing.Wait()
+		clear(owner.hosts)
+		clear(owner.resources)
 		mailbox.Lock()
 		mailbox.events = nil
 		mailbox.Unlock()
@@ -125,7 +175,7 @@ func dispatch(input []byte) (any, error) {
 		return nil, nil
 	}
 	if !owner.initialized {
-		return nil, errors.New("desktop is not initialized")
+		return nil, errNotInitialized
 	}
 	switch r.Method {
 	case "host_generate":
@@ -138,7 +188,7 @@ func dispatch(input []byte) (any, error) {
 		return nil, startHost(resourceID{r.ID, r.Generation}, r.Game, r.Keys, r.Approved)
 	case "host_allow":
 		host, ok := owner.hosts[resourceID{r.ID, r.Generation}]
-		if !ok {
+		if !ok || host.closed != nil {
 			return nil, errors.New("host resource is unavailable")
 		}
 		approved, err := gamehost.ParseApproved(r.Approved)
@@ -146,12 +196,13 @@ func dispatch(input []byte) (any, error) {
 			return nil, err
 		}
 		return nil, host.server.AddApproved(approved)
-	case "host_stop":
-		return stopHost(resourceID{r.ID, r.Generation})
 	case "host_peers":
 		snapshots := make(map[string]hostSnapshot, len(owner.hosts))
 		for id, host := range owner.hosts {
-			snapshots[id.ID] = hostSnapshot{Connected: host.peers.Snapshot(), Requests: host.server.TakeRequests()}
+			if host.closed != nil {
+				continue
+			}
+			snapshots[id.ID] = host.snapshot()
 		}
 		return snapshots, nil
 	case "lan_scan":
@@ -189,18 +240,25 @@ func dispatch(input []byte) (any, error) {
 		out := []map[string]any{}
 		for id, slot := range mailbox.events {
 			for kind, value := range slot {
+				if lines, ok := value.(*logBuffer); ok {
+					value = *lines
+				}
 				out = append(out, map[string]any{"id": id.ID, "generation": id.Generation, "kind": kind, "value": value})
 				delete(slot, kind)
 			}
 		}
+		mailbox.logBytes = 0
 		return out, nil
 	case "stats":
-		out := map[string]transport.Status{}
+		out := map[string]liveStatus{}
 		for id, res := range owner.resources {
+			if res.closed != nil {
+				continue
+			}
 			select {
 			case <-res.done:
 				if res.tun != nil {
-					out[id.ID] = res.tun.Status()
+					out[id.ID] = liveStatus{res.tun.Status(), id.Generation}
 				}
 			default:
 			}
@@ -223,21 +281,19 @@ func dispatch(input []byte) (any, error) {
 		mailbox.events[id] = map[string]any{}
 		mailbox.Unlock()
 		private := owner.private
+		opts := r.Options
+		opts.Identity = private
+		opts.Addr = tailcat.Addr(r.Address)
+		opts.AllowLocalRelay = r.AllowLocalRelay
+		raw, _ := private.MarshalText()
+		secrets := []string{string(raw), r.Address}
+		if ci, err := tailcat.ParseAddr(opts.Addr); err == nil {
+			psk, _ := ci.PresharedKey.MarshalText()
+			secrets = append(secrets, string(psk))
+		}
+		opts.Logf = verboseLog(id, secrets...)
 		if r.Method == "join" {
-			opts := r.Options
-			opts.Identity = private
-			opts.Addr = tailcat.Addr(r.Address)
-			opts.AllowLocalRelay = r.AllowLocalRelay
 			opts.OnStatus = func(s transport.Status) { event(id, "status", s) }
-			if r.Verbose {
-				raw, _ := private.MarshalText()
-				red := security.NewRedactor(string(raw), r.Address)
-				if ci, err := tailcat.ParseAddr(tailcat.Addr(r.Address)); err == nil {
-					psk, _ := ci.PresharedKey.MarshalText()
-					red.Add(string(psk))
-				}
-				opts.Logf = func(format string, args ...any) { event(id, "log", red.Redact(fmt.Sprintf(format, args...))) }
-			}
 			go func() {
 				defer close(res.done)
 				tun, err := transport.Join(ctx, opts)
@@ -245,6 +301,8 @@ func dispatch(input []byte) (any, error) {
 				result := map[string]any{"hasTunnel": tun != nil, "failed": err != nil, "cancelled": errors.Is(err, context.Canceled), "noResponse": errors.Is(err, transport.ErrNoResponse)}
 				if err != nil {
 					result["error"] = err.Error()
+					// Join gives up on the lookup itself only when it takes too long.
+					result["networkError"] = relayNotFound(err) || err == context.DeadlineExceeded
 				}
 				if tun != nil {
 					result["status"] = tun.Status()
@@ -256,36 +314,99 @@ func dispatch(input []byte) (any, error) {
 				defer close(res.done)
 				timeout, stop := context.WithTimeout(ctx, 20*time.Second)
 				defer stop()
-				opts := r.Options
-				opts.Addr, opts.Identity, opts.AllowLocalRelay = tailcat.Addr(r.Address), private, r.AllowLocalRelay
-				latency, path, reachable, err := transport.CheckEndpoint(timeout, opts)
-				result := map[string]any{"outcome": "online", "latencyMs": float64(latency) / float64(time.Millisecond), "path": string(path), "gameReachable": reachable}
-				if errors.Is(err, context.Canceled) {
-					result["outcome"] = "cancelled"
-				} else if err != nil {
-					result["outcome"] = "error"
+				var latency time.Duration
+				var path transport.Path
+				var reachable string
+				err := lookUpRelay(timeout, opts)
+				if err == nil {
+					latency, path, reachable, err = transport.CheckEndpoint(timeout, opts)
+				}
+				result := map[string]any{"outcome": checkOutcome(err), "latencyMs": float64(latency) / float64(time.Millisecond), "path": string(path), "gameReachable": reachable}
+				if result["outcome"] == "failed" {
+					result["error"] = err.Error()
 				}
 				event(id, "check_end", result)
 			}()
 		}
 		return nil, nil
-	case "stop":
-		id := resourceID{r.ID, r.Generation}
-		if res := owner.resources[id]; res != nil {
-			res.cancel()
-			<-res.done
-			if res.tun != nil {
-				res.tun.Stop()
-			}
-			delete(owner.resources, id)
-		}
-		mailbox.Lock()
-		delete(mailbox.events, id)
-		mailbox.Unlock()
-		return nil, nil
 	default:
 		return nil, errors.New("unknown desktop operation")
 	}
+}
+
+// liveStatus says which connection a status belongs to. One that is closing
+// still has a status, and must not pass for its successor's.
+type liveStatus struct {
+	transport.Status
+	Generation uint64 `json:"generation"`
+}
+
+// relayLookupTimeout leaves a check enough time to ask the server afterwards.
+var relayLookupTimeout = 10 * time.Second
+
+var errRelayLookupTimeout = errors.New("looking up the relay host took too long")
+
+// lookUpRelay finds out whether this PC can look up the relay's name, before a
+// check asks the server. The check's own lookup shares its time limit with the
+// question to the server, so its timeout does not say which of them was silent.
+func lookUpRelay(ctx context.Context, opts transport.TunnelOptions) error {
+	limited, cancel := context.WithTimeout(ctx, relayLookupTimeout)
+	defer cancel()
+	_, err := transport.PinRelayAddress(limited, opts.Addr, opts.AllowLocalRelay)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errRelayLookupTimeout
+	}
+	return err
+}
+
+// relayNotFound reports whether the relay's name could not be looked up. That
+// happens before anything is sent, so it says nothing about the server. Usually
+// this PC has no internet connection.
+func relayNotFound(err error) bool {
+	return err != nil && (errors.Is(err, errRelayLookupTimeout) || err.Error() == "could not resolve relay host")
+}
+
+// checkOutcome keeps "the server did not answer" apart from failures that never
+// got as far as asking it. lookUpRelay reports its own timeout, so a plain one
+// means that the relay was found and the server stayed silent.
+func checkOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "online"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, transport.ErrNoResponse), errors.Is(err, context.DeadlineExceeded):
+		return "error"
+	case relayNotFound(err):
+		return "network_error"
+	default:
+		return "failed"
+	}
+}
+
+// stopResource returns once the join or check has fully closed.
+func stopResource(id resourceID) error {
+	owner.Lock()
+	if !owner.initialized {
+		owner.Unlock()
+		return errNotInitialized
+	}
+	res, finish := owner.resources[id], func() {}
+	if res != nil {
+		finish = res.begin(res.close)
+	}
+	mailbox.Lock()
+	delete(mailbox.events, id)
+	mailbox.Unlock()
+	owner.Unlock()
+
+	finish()
+	owner.Lock()
+	defer owner.Unlock()
+	if res != nil && owner.resources[id] == res {
+		delete(owner.resources, id)
+	}
+	return nil
 }
 func response(input []byte) (out []byte) {
 	defer func() {

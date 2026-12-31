@@ -217,6 +217,8 @@ func TestClientReconnectsAfterServerRestart(t *testing.T) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+	// Traffic can flow again just before the tunnel reports it.
+	waitTunnel(t, tun, transport.StateConnected, 20*time.Second)
 	if tun.Status().Reconnects < 1 {
 		t.Errorf("Reconnects = %d, want >= 1 (states seen: %v)", tun.Status().Reconnects, seen)
 	}
