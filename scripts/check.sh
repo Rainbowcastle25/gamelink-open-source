@@ -116,7 +116,7 @@ for section in "${sections[@]}"; do
             ;;
         android)
             run bash scripts/build-android.sh assembleDebugAndroidTest
-            ndk="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/29.0.14206865}"
+            ndk="$ANDROID_HOME/ndk/29.0.14206865"
             run env GOOS=android GOARCH=arm64 CC="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" go list -tags "$(cat build-tags.txt)" -deps ./mobile
             if rg '^(github.com/pkg/sftp|github.com/tailscale/gliderssh|golang.org/x/crypto/ssh|tailscale.com/ssh/|tailscale.com/net/portmapper$|tailscale.com/feature/portmapper|github.com/huin/goupnp|tailscale.com/feature/relayserver|tailscale.com/wgengine/router/osrouter)' "$out/$section-$index.log"; then
                 echo 'Forbidden Android dependency' >&2
