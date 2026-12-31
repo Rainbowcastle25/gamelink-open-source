@@ -10,7 +10,7 @@ GameLink creates a device key and saves the private key and imported server invi
 
 ## While you play
 
-You give the host your public device key for approval. GameLink also presents that key to the host each time it connects, so an unapproved phone can appear there as a join request. The host can keep a history of requests, approvals and when an approved device plays.
+You give the host your public device key for approval. GameLink also presents that key to the host each time it connects, so an unapproved phone can appear there as a join request. The host can keep a history of requests, approvals and when you start to play on this phone. It does not record play through Console Bridge.
 
 When you play on this phone, GameLink opens a local connection for Minecraft and forwards signaling and game traffic to the chosen host. Other apps on this phone could use the same approval while it runs. Phone play does not advertise the world on Wi-Fi.
 
