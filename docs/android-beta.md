@@ -98,6 +98,9 @@ pending one, even for a tag. Let the queue clear before dispatching.
    `ANDROID_KEYSTORE_BASE64` (base64 of the binary keystore),
    `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`.
    Never expose these in a terminal transcript or artifact.
+   GitHub creates a missing environment without any restriction the first time
+   a job names it, and any `v*` tag starts this job. If **android-beta** already
+   exists, restrict it before you add the secrets.
 4. Leave `PLAY_SERVICE_ACCOUNT_JSON` unset for the first release. After
    merging, dispatch **Android beta bundle** on master. Pushing a
    `v*` tag also triggers this job and other repository release workflows.
