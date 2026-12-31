@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
@@ -79,6 +79,71 @@ describe("Host on this PC", () => {
   });
 });
 
+describe("Someone is waiting for approval", () => {
+  it("shows on the hosted game, on Host and on People, and every one leads there", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    const user = userEvent.setup();
+    render(<App backend={backend} />);
+    const nav = within(screen.getByRole("navigation", { name: "Main" }));
+    expect(await nav.findByRole("button", { name: "People, 1 join request" })).toBeInTheDocument();
+    for (const page of ["Dashboard", "Host"]) {
+      await user.click(nav.getByRole("button", { name: page }));
+      const review = await screen.findByRole("button", { name: "Review join requests for Demo: Factory" });
+      expect(screen.getByText("1 join request")).toBeInTheDocument();
+      await user.click(review);
+      expect(screen.getByRole("heading", { level: 1, name: "People" })).toBeInTheDocument();
+    }
+    await user.click(await screen.findByRole("button", { name: "Dismiss" }));
+    expect(await nav.findByRole("button", { name: "People" })).toBeInTheDocument();
+    await user.click(nav.getByRole("button", { name: "Host" }));
+    await screen.findByRole("heading", { name: "Demo: Factory" });
+    expect(screen.queryByText(/join request/)).not.toBeInTheDocument();
+  });
+});
+
+describe("Hosting problems the host can fix", () => {
+  it("warns about a silent port and still shares the game", async () => {
+    const backend = createMockBackend({ delayMs: 0, seed: false });
+    const { user } = renderApp(<LocalHostScreen />, { backend });
+    await user.type(screen.getByLabelText("Server name"), "Cabin");
+    await user.clear(screen.getByLabelText("Local port"));
+    await user.type(screen.getByLabelText("Local port"), "25599");
+    await user.click(screen.getByRole("button", { name: "Host server" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nothing is answering on port 25599 yet. Start the game server");
+    expect(await screen.findByRole("heading", { name: "Cabin" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Copy invitation" }));
+    expect(await screen.findByText("Invitation copied. Share it privately.")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Nothing is answering on port 25599 yet");
+  });
+
+  it("says when a friend found the game not running, and forgets it later", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    const [game] = await backend.hostedGames();
+    const hosted = vi.spyOn(backend, "hostedGames");
+    hosted.mockResolvedValue([{ ...game, dialFailed: new Date(Date.now() - 60_000).toISOString() }]);
+    const recent = renderApp(<LocalHostScreen />, { backend });
+    expect(await screen.findByText(/a friend’s GameLink reached this PC, but no game answered on port 34197/)).toBeInTheDocument();
+    recent.unmount();
+    hosted.mockResolvedValue([{ ...game, dialFailed: new Date(Date.now() - 3_600_000).toISOString() }]);
+    renderApp(<LocalHostScreen />, { backend });
+    await screen.findByRole("heading", { name: game.name });
+    expect(screen.queryByText(/no game answered/)).not.toBeInTheDocument();
+  });
+
+  it("shows why removing a game failed inside the dialog", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    vi.spyOn(backend, "removeHostedGame").mockRejectedValueOnce(new Error("could not save the change"));
+    const { user } = renderApp(<LocalHostScreen />, { backend });
+    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    const dialog = screen.getByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Remove game" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("could not save the change");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+});
+
 describe("Hosted game access", () => {
   it("shows labels, shortened keys and last connections, then revokes only after confirmation", async () => {
     const backend = createMockBackend({ delayMs: 0 });
@@ -89,7 +154,7 @@ describe("Hosted game access", () => {
     expect(game).toHaveTextContent("Last connected");
     expect(game.querySelector("time")).toHaveAttribute("datetime");
     expect(game).not.toHaveTextContent("a".repeat(64));
-    await user.click(within(game).getByRole("button", { name: "Revoke" }));
+    await user.click(within(game).getByRole("button", { name: "Revoke Demo: Alex" }));
     expect(revoke).not.toHaveBeenCalled();
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke device" }));
     expect(await within(game).findByText("No approved devices.")).toBeInTheDocument();
@@ -104,6 +169,8 @@ describe("Hosted game access", () => {
     const dialog = screen.getByRole("dialog", { name: "Approve a device for Demo: Factory" });
     const key = "nodekey:" + "b".repeat(64);
     expect(within(dialog).getByLabelText("Device public key")).toHaveValue(key);
+    // A single-line field would cut the key off, and the host has to compare all of it.
+    expect(within(dialog).getByLabelText("Device public key").tagName).toBe("TEXTAREA");
     expect(within(dialog).getByLabelText("Device public key")).toHaveAttribute("readonly");
     expect(approve).not.toHaveBeenCalled();
     await user.type(within(dialog).getByLabelText("Label (optional)"), "Demo: Morgan");
@@ -124,7 +191,7 @@ describe("Hosted game access", () => {
     expect(dismiss).toHaveBeenCalledWith("demo-hosted-factory", 1);
     expect(approve).not.toHaveBeenCalled();
     expect(within(game).queryByText("Incoming join requests")).not.toBeInTheDocument();
-    expect(within(game).getAllByRole("button", { name: "Revoke" })).toHaveLength(1);
+    expect(within(game).getAllByRole("button", { name: "Revoke Demo: Alex" })).toHaveLength(1);
   });
 
   it("copies the selected game's invitation via the native command", async () => {
@@ -338,7 +405,7 @@ it("reviews and explicitly approves the selected device for a linked game in Peo
   expect(within(dialog).getByLabelText("Device public key")).toHaveValue(request.publicKey);
   expect(approve).not.toHaveBeenCalled();
   await user.click(within(dialog).getByRole("button", { name: "Approve device" }));
-  expect(await screen.findByText(`Device approved for ${game.name}. Ask your friend to try Join again.`)).toBeInTheDocument();
+  expect(await screen.findByText(`Device approved for ${game.name}. Your friend can join now. If GameLink does not connect them by itself, ask them to press Join again.`)).toBeInTheDocument();
   expect(approve.mock.calls).toEqual([[game.id, game.serverFingerprint, request, ""]]);
   expect(approveLocal).not.toHaveBeenCalled();
 });
@@ -363,4 +430,204 @@ it("dismisses a linked game's join request on the node without approving it", as
   expect(dismiss.mock.calls).toEqual([[game.id, game.serverFingerprint, request]]);
   expect(approve).not.toHaveBeenCalled();
   expect(within(card).queryByText("Incoming join requests")).not.toBeInTheDocument();
+});
+
+it("stops looking for worlds and games while the window is hidden", async () => {
+  vi.useFakeTimers();
+  try {
+    const backend = createMockBackend({ delayMs: 0 });
+    const scan = vi.spyOn(backend, "scanLanWorlds");
+    const hosted = vi.spyOn(backend, "hostedGames");
+    const stop = vi.spyOn(backend, "stopLanScan");
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const change = (value: boolean) => act(async () => {
+      hidden.mockReturnValue(value);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    renderApp(<DashboardScreen />, { backend });
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(scan.mock.calls.length).toBeGreaterThan(3);
+    expect(hosted.mock.calls.length).toBeGreaterThan(1);
+
+    await change(true);
+    expect(stop).toHaveBeenCalledOnce();
+    scan.mockClear();
+    hosted.mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(scan).not.toHaveBeenCalled();
+    expect(hosted).not.toHaveBeenCalled();
+    // The last known games stay on screen meanwhile.
+    expect(screen.getByText("Share “Demo: LAN Cabin”?")).toBeInTheDocument();
+
+    await change(false);
+    expect(scan).toHaveBeenCalledOnce();
+    expect(hosted).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+describe("Managing who can play", () => {
+  /** A linked node with two games, as its agent reports them. */
+  async function linkedBackend() {
+    const backend = createMockBackend({ delayMs: 0, seed: false });
+    await backend.configureHost("https://node.example", "token");
+    await backend.refreshHost();
+    return backend;
+  }
+
+  it("renames a device without touching its access", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    const { user } = renderApp(<PeopleScreen />, { backend });
+    await user.click(await screen.findByRole("button", { name: "Rename Demo: Alex" }));
+    const dialog = screen.getByRole("dialog", { name: "Rename device" });
+    const name = within(dialog).getByLabelText("Name");
+    expect(name).toHaveValue("Demo: Alex");
+    await user.clear(name);
+    await user.type(name, "Alex laptop{Enter}");
+    expect(await screen.findByText("Device renamed to Alex laptop.")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Revoke Alex laptop" })).toBeInTheDocument();
+    expect((await backend.hostedGames())[0].approved).toHaveLength(1);
+  });
+
+  it("keeps the dialog open and explains why a change failed", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    vi.spyOn(backend, "renameHostedDevice").mockRejectedValueOnce("could not save the change");
+    const { user } = renderApp(<PeopleScreen />, { backend });
+    await user.click(await screen.findByRole("button", { name: "Rename Demo: Alex" }));
+    await user.click(screen.getByRole("button", { name: "Save name" }));
+    const dialog = screen.getByRole("dialog");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("could not save the change");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+
+  it("replaces an invitation with one that ends, and says what that means", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    const replace = vi.spyOn(backend, "replaceHostedInvitation");
+    const { user } = renderApp(<PeopleScreen />, { backend });
+    const game = await screen.findByRole("article", { name: "Demo: Factory" });
+    await user.click(within(game).getByRole("button", { name: "Replace invitation" }));
+    const dialog = screen.getByRole("dialog", { name: "Replace the invitation for Demo: Factory" });
+    expect(dialog).toHaveTextContent("anyone who is playing is disconnected");
+    expect(dialog).not.toHaveTextContent("When that time is over");
+    await user.selectOptions(within(dialog).getByLabelText("The new invitation works"), "For 7 days");
+    expect(dialog).toHaveTextContent("When that time is over, nobody can play until you replace the invitation again.");
+    expect(replace).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: "Replace invitation" }));
+    expect(await screen.findByText(/^Invitation replaced for Demo: Factory\. Copy the new one/)).toBeInTheDocument();
+    expect(replace).toHaveBeenCalledExactlyOnceWith("demo-hosted-factory", 168);
+    expect(game).toHaveTextContent(/The invitation works until/);
+  });
+
+  it("points out an invitation that has expired", async () => {
+    const backend = createMockBackend({ delayMs: 0 });
+    const [game] = await backend.hostedGames();
+    vi.spyOn(backend, "hostedGames").mockResolvedValue([{ ...game, expiresAt: new Date(Date.now() - 1000).toISOString() }]);
+    renderApp(<PeopleScreen />, { backend });
+    expect(await screen.findByText(/The invitation expired .* Replace it so that friends can play again\./)).toBeInTheDocument();
+  });
+
+  it("renames and removes devices on the chosen game of a linked node", async () => {
+    const backend = await linkedBackend();
+    const rename = vi.spyOn(backend, "renameLinkedDevice");
+    const revoke = vi.spyOn(backend, "revokeLinkedDevice");
+    const local = vi.spyOn(backend, "revokeHostedDevice");
+    const { user } = renderApp(<PeopleScreen />, { backend });
+    const game = await screen.findByRole("article", { name: "Friends Minecraft" });
+    await user.click(within(game).getByRole("button", { name: "Rename 222222222222…" }));
+    await user.type(screen.getByLabelText("Name"), "Kim");
+    await user.click(screen.getByRole("button", { name: "Save name" }));
+    expect(await within(game).findByRole("button", { name: "Rename Kim" })).toBeInTheDocument();
+    expect(rename).toHaveBeenCalledExactlyOnceWith("mock-host-minecraft", "c".repeat(64), "nodekey:" + "2".repeat(64), "Kim");
+
+    await user.click(within(game).getByRole("button", { name: "Revoke Demo: Sam" }));
+    expect(revoke).not.toHaveBeenCalled();
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke device" }));
+    const node = within(screen.getByRole("region", { name: "Access to games on your linked node" }));
+    expect(await node.findByText("Device revoked from Friends Minecraft. Its sessions end within a few seconds.")).toBeInTheDocument();
+    expect(revoke).toHaveBeenCalledExactlyOnceWith("mock-host-minecraft", "c".repeat(64), "nodekey:" + "1".repeat(64));
+    expect(within(game).queryByText(/Demo: Sam/)).not.toBeInTheDocument();
+    expect(local).not.toHaveBeenCalled();
+  });
+
+  it("uses the new identity after replacing a linked game's invitation", async () => {
+    const backend = await linkedBackend();
+    const replace = vi.spyOn(backend, "replaceLinkedInvitation");
+    const copy = vi.spyOn(backend, "copyLinkedInvitation");
+    const { user } = renderApp(<PeopleScreen />, { backend });
+    const game = await screen.findByRole("article", { name: "Weekend Factorio" });
+    await user.click(within(game).getByRole("button", { name: "Replace invitation" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Replace invitation" }));
+    await screen.findByText(/^Invitation replaced for Weekend Factorio/);
+    expect(replace).toHaveBeenCalledExactlyOnceWith("mock-host-factorio", "d".repeat(64), null);
+    await user.click(within(game).getByRole("button", { name: "Copy invitation" }));
+    const current = (await backend.hostStatus()).games[1].serverFingerprint;
+    expect(current).not.toBe("d".repeat(64));
+    expect(copy).toHaveBeenCalledExactlyOnceWith("mock-host-factorio", current);
+  });
+
+  it("explains a node whose agent only reports the number of devices", async () => {
+    const backend = await linkedBackend();
+    const status = await backend.hostStatus();
+    vi.spyOn(backend, "hostStatus").mockResolvedValue({ ...status, games: [{ ...status.games[0], devices: undefined, manageable: undefined }] });
+    renderApp(<PeopleScreen />, { backend });
+    const game = await screen.findByRole("article", { name: "Friends Minecraft" });
+    expect(game).toHaveTextContent("2 approved devices. To rename or remove devices here, update the GameLink agent on this node.");
+    expect(within(game).queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("still replaces invitations on a node with too many devices to list", async () => {
+    const backend = await linkedBackend();
+    const status = await backend.hostStatus();
+    vi.spyOn(backend, "hostStatus").mockResolvedValue({ ...status, games: [{ ...status.games[0], devices: null, approvedDevices: 1025 }] });
+    renderApp(<PeopleScreen />, { backend });
+    const game = await screen.findByRole("article", { name: "Friends Minecraft" });
+    expect(game).toHaveTextContent("1025 approved devices. This node has too many to list here.");
+    expect(game).not.toHaveTextContent("update the GameLink agent");
+    expect(within(game).getByRole("button", { name: "Replace invitation" })).toBeEnabled();
+  });
+
+  it("lists what happened on both hosts, newest first", async () => {
+    const backend = createMockBackend({ delayMs: 0, seed: false });
+    const entry = (kind: string, message: string, day: number) => ({ kind, message, time: `2026-12-${String(day).padStart(2, "0")}T10:00:00Z` });
+    vi.spyOn(backend, "hostedActivity").mockResolvedValue([entry("connected", "Local", 5), ...Array.from({ length: 9 }, () => entry("approved", "Old", 1))]);
+    vi.spyOn(backend, "linkedActivity").mockResolvedValue([entry("revoked", "Newest", 9), entry("something-new", "Node", 3)]);
+    const { user } = renderApp(<PeopleScreen />, { backend });
+    const history = within(await screen.findByRole("region", { name: "Hosting history" }));
+    await waitFor(() => expect(history.getAllByRole("listitem")).toHaveLength(8));
+    expect(history.getAllByRole("listitem").slice(0, 3).map((item) => item.querySelector("p")?.textContent)).toEqual(["Newest", "Local", "Node"]);
+    await user.click(history.getByRole("button", { name: "Show all 12" }));
+    expect(history.getAllByRole("listitem")).toHaveLength(12);
+  });
+});
+
+it("never lets join requests hide who was approved or played", async () => {
+  const backend = createMockBackend({ delayMs: 0, seed: false });
+  const entry = (kind: string, message: string, minute: number) => ({ kind, message, time: `2026-12-01T10:${String(minute).padStart(2, "0")}:00Z` });
+  const requests = Array.from({ length: 30 }, (_, i) => entry(i % 2 ? "requested" : "dismissed", "Stranger", 59 - i));
+  vi.spyOn(backend, "hostedActivity").mockResolvedValue([...requests, entry("connected", "Played", 3), entry("revoked", "Removed", 2), entry("approved", "Approved", 1), entry("added", "Added", 0)]);
+  const { user } = renderApp(<PeopleScreen />, { backend });
+  const history = within(await screen.findByRole("region", { name: "Hosting history" }));
+  const shown = () => history.getAllByRole("listitem").map((item) => item.querySelector("p")?.textContent);
+  await waitFor(() => expect(shown()).toEqual([...Array(5).fill("Stranger"), "Played", "Removed", "Approved"]));
+  await user.click(history.getByRole("button", { name: "Show all 34" }));
+  expect(shown()).toHaveLength(34);
+});
+
+it("hosts any other game by its port and protocol", async () => {
+  const backend = createMockBackend({ delayMs: 0, seed: false });
+  const create = vi.spyOn(backend, "createHostedGame");
+  const { user } = renderApp(<LocalHostScreen />, { backend });
+  await user.type(await screen.findByLabelText("Server name"), "Terraria");
+  expect(screen.queryByLabelText("Protocol")).not.toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText("Game"), "Other");
+  expect(screen.getByLabelText("Local port")).toHaveValue(null);
+  expect(screen.getByText(/GameLink shares this one port/)).toBeInTheDocument();
+  await user.type(screen.getByLabelText("Local port"), "7777");
+  await user.selectOptions(screen.getByLabelText("Protocol"), "UDP");
+  await user.click(screen.getByRole("button", { name: "Host server" }));
+  expect(await screen.findByRole("heading", { name: "Terraria" })).toBeInTheDocument();
+  expect(create).toHaveBeenCalledExactlyOnceWith({ name: "Terraria", game: "custom", port: 7777, proto: "udp" });
 });

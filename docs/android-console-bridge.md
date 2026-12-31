@@ -81,8 +81,8 @@ gamelink-agent serve
 ```
 
 The invitation advertises Console Bridge v1 capability. It is a secret; share
-it privately. Revoking the phone restarts the host game server and ends bridge
-sessions. Every console using that phone loses the same game access.
+it privately. Revoking the phone ends its bridge
+sessions and leaves other devices connected. Every console using that phone loses the same game access.
 
 Tailcat attempts a direct UDP path and falls back to DERP when direct
 connectivity is unavailable. DERP keeps payloads end-to-end encrypted but adds
@@ -90,7 +90,7 @@ latency. The phone currently has no user-facing direct/relay selector.
 
 ## Build and install the Android app
 
-The supported local build uses Linux x86_64, Go 1.27.4, Rust 1.100, JDK 21,
+The supported local build uses Linux x86_64, Go 1.27.5, Rust 1.100, JDK 21,
 Android SDK platform 37, NDK 29.0.14206865, and the checked-in Gradle 9.9.1
 wrapper (Android Gradle Plugin 9.5.1). The script builds Go and Rust native
 libraries for `arm64-v8a` and `x86_64`, then builds a debug APK and runs lint.
@@ -139,8 +139,8 @@ Android foreground-service behavior cannot be assumed to transfer to iOS.
 - Up to 32 Bedrock sessions per phone and 256 sessions total on the host.
 - Control frames up to 128 KiB; control data/SDP to 64 KiB.
 - At most 32 SDP candidates per message, each at most 2,048 bytes.
-- 64 incomplete datagram assemblies per peer; fragments expire after five
-  seconds.
+- 64 incomplete datagram assemblies per peer; fragments expire after one
+  second, and the oldest makes room for a new one.
 - Maximum IPv4 UDP datagram 65,507 bytes, split into at most 55 Tailcat packets
   with 1,208 bytes of media payload each.
 - Discovery and media sources, selected phone interface/subnet, BDS address,

@@ -26,7 +26,7 @@ describe("App", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Servers" })).toHaveFocus();
     await user.click(screen.getByRole("button", { name: "Host" }));
     expect(screen.getByRole("heading", { level: 1, name: "Host" })).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "People" }));
+    await user.click(screen.getByRole("button", { name: /^People/ }));
     expect(screen.getByRole("heading", { level: 1, name: "People" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Host admin" }));
     expect(screen.getByRole("heading", { level: 1, name: "Host admin" })).toBeInTheDocument();
@@ -37,7 +37,7 @@ describe("App", () => {
   it("People -> Import invitation opens the import dialog on the Servers screen", async () => {
     const user = userEvent.setup();
     render(<App backend={createMockBackend({ delayMs: 0, joinMs: 0 })} mock={false} />);
-    await user.click(screen.getByRole("button", { name: "People" }));
+    await user.click(screen.getByRole("button", { name: /^People/ }));
     await user.click(await screen.findByRole("button", { name: "Import invitation" }));
     expect(screen.getByRole("heading", { level: 1, name: "Servers" })).toBeInTheDocument();
     expect(screen.getByRole("dialog", { name: "Import invitation" })).toBeInTheDocument();

@@ -2,6 +2,10 @@
 
 ## Verified with
 
+The maintainer has set up and tested an earlier build with a Factorio server
+and a Minecraft Java server, without recording the steps below. The table lists
+only runs that follow this procedure.
+
 Each row is a separate test run. Record the observed path from GameLink. A
 passing run requires in-game results for all steps below on that path.
 

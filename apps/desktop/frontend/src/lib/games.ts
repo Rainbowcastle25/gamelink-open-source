@@ -26,7 +26,7 @@ export const EXECUTABLE_GAMES: Array<{ id: GameId; label: string; noProgram?: st
     id: "minecraft-java",
     label: "Minecraft Java",
     argsHint:
-      "With the multiplayer list enabled, choose your GameLink entry in Minecraft. Otherwise Play copies the address. Prism can join directly with -l <instance> -s {address}.",
+      "With the multiplayer list enabled, choose your GameLink entry in Minecraft. Otherwise Play copies the address. Prism can join directly with -l \"<instance>\" -s {address}.",
   },
   {
     id: "minecraft-bedrock",

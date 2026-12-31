@@ -35,6 +35,22 @@ export function formatDate(iso: string): string {
   return new Date(t).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
+export function formatDateTime(iso: string): string {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return iso;
+  return new Date(t).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+export function formatTime(iso: string): string {
+  const t = Date.parse(iso);
+  return Number.isNaN(t) ? iso : new Date(t).toLocaleTimeString(undefined, { timeStyle: "short" });
+}
+
+/** A device key short enough to recognise, not to compare. */
+export function shortKey(publicKey: string): string {
+  return publicKey.replace(/^nodekey:/, "").slice(0, 12) + "…";
+}
+
 /** Shortens a long identifier to head...tail for display only. */
 export function shortMiddle(s: string, head = 14, tail = 6): string {
   if (s.length <= head + tail + 1) return s;
@@ -68,4 +84,9 @@ export function sentence(msg: string): string {
   if (!t) return t;
   const s = t[0].toUpperCase() + t.slice(1);
   return /[.!?]$/.test(s) ? s : `${s}.`;
+}
+
+/** Whether two backend results hold the same data, so an unchanged poll renders nothing. */
+export function sameData(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }

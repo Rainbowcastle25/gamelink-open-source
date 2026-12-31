@@ -65,6 +65,11 @@ type gameSpec struct {
 	ConsoleBridge *bridgeSpec
 	Bedrock       *struct{ MediaPortFirst, MediaPortLast uint16 }
 }
+type gameStats struct {
+	transport.ServerStats
+	// When each approved device last started to play.
+	Connected map[string]time.Time `json:"connected,omitempty"`
+}
 type resourceID struct {
 	ID         string
 	Generation uint64
@@ -99,16 +104,13 @@ func dispatch(data []byte) (any, error) {
 		if owner.initialized {
 			return nil, errors.New("agent is already initialized")
 		}
+		transport.EnableKeepalive()
 		owner.initialized = true
 		owner.running = map[resourceID]*transport.GameServer{}
 		return nil, nil
 	}
 	if r.Method == "shutdown" {
-		for id, server := range owner.running {
-			server.Close()
-			delete(owner.running, id)
-		}
-
+		stopAll()
 		owner.initialized = false
 		return nil, nil
 	}
@@ -148,22 +150,23 @@ func dispatch(data []byte) (any, error) {
 		if err != nil {
 			return nil, errors.New("invalid destination")
 		}
+		red := security.NewRedactor(r.Keys.PrivateKey, r.Keys.PresharedKey)
+		event := func(kind, message string) { record(red, "[%s] %s: %s", r.ID, kind, message) }
 		var host *consolebridge.Host
 		if b := r.Game.ConsoleBridge; b != nil && len(approved) != 0 {
-			host, err = consolebridge.NewHost(consolebridge.HostConfig{ServerIP: netip.MustParseAddr(b.ServerIP), BindIP: netip.MustParseAddr(b.BindIP), DiscoveryPort: b.DiscoveryPort, MediaPortFirst: b.MediaPortFirst, MediaPortLast: b.MediaPortLast})
+			host, err = consolebridge.NewHost(consolebridge.HostConfig{ServerIP: netip.MustParseAddr(b.ServerIP), BindIP: netip.MustParseAddr(b.BindIP), DiscoveryPort: b.DiscoveryPort, MediaPortFirst: b.MediaPortFirst, MediaPortLast: b.MediaPortLast, Event: event})
 			if err != nil {
 				return nil, err
 			}
 		}
-		opts := transport.ServerOptions{ID: r.ID, Game: r.Game.Type, Protocol: r.Game.Protocol, TunnelPort: r.Game.TunnelPort, Dest: dest, Private: private, PSK: psk, Region: r.Keys.Region, Approved: approved, CollectRequests: r.Game.KnockEnabled || len(approved) != 0, ExpiresAt: r.Keys.ExpiresAt}
+		opts := transport.ServerOptions{ID: r.ID, Game: r.Game.Type, Protocol: r.Game.Protocol, TunnelPort: r.Game.TunnelPort, Dest: dest, Private: private, PSK: psk, Region: r.Keys.Region, Approved: approved, Peers: transport.NewPeerActivity(), CollectRequests: r.Game.KnockEnabled || len(approved) != 0, ExpiresAt: r.Keys.ExpiresAt}
 		if b := r.Game.Bedrock; b != nil {
 			opts.BedrockMediaPortFirst, opts.BedrockMediaPortLast = b.MediaPortFirst, b.MediaPortLast
 		}
 		if host != nil {
 			opts.ConsoleBridge = host
 		}
-		red := security.NewRedactor(r.Keys.PrivateKey, r.Keys.PresharedKey)
-		opts.Event = func(kind, message string) { record(red, "[%s] %s: %s", r.ID, kind, message) }
+		opts.Event = event
 		if r.Verbose {
 			opts.Logf = func(format string, args ...any) { record(red, "tailcat: "+format, args...) }
 		}
@@ -186,12 +189,25 @@ func dispatch(data []byte) (any, error) {
 			return nil, err
 		}
 		return nil, server.AddApproved(approved)
+	case "revoke":
+		server := owner.running[resourceID{r.ID, r.Generation}]
+		if server == nil {
+			return nil, errors.New("game resource is unavailable")
+		}
+		revoked, err := gamehost.ParseApproved(r.Approved)
+		if err != nil {
+			return nil, err
+		}
+		return nil, server.Revoke(revoked)
 	case "stop":
 		id := resourceID{r.ID, r.Generation}
 		if server := owner.running[id]; server != nil {
 			server.Close()
 			delete(owner.running, id)
 		}
+		return nil, nil
+	case "stop_all":
+		stopAll()
 		return nil, nil
 	case "logs":
 		logs.Lock()
@@ -200,9 +216,9 @@ func dispatch(data []byte) (any, error) {
 		logs.lines = nil
 		return out, nil
 	case "stats":
-		result := map[string]transport.ServerStats{}
+		result := map[string]gameStats{}
 		for id, server := range owner.running {
-			result[id.ID] = server.Stats()
+			result[id.ID] = gameStats{server.Stats(), server.Connected()}
 		}
 		return result, nil
 	case "requests":
@@ -217,6 +233,17 @@ func dispatch(data []byte) (any, error) {
 	default:
 		return nil, errors.New("unknown agent operation")
 	}
+}
+
+// stopAll waits until every game's sessions have ended. Each busy game needs
+// seconds for that, so they close at once. The caller holds the owner lock.
+func stopAll() {
+	var closing sync.WaitGroup
+	for _, server := range owner.running {
+		closing.Go(server.Close)
+	}
+	closing.Wait()
+	clear(owner.running)
 }
 func response(data []byte) (out []byte) {
 	defer func() {

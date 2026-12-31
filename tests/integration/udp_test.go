@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tailscale/tailcat"
+
 	"github.com/gamelink-project/gamelink/shim/games"
 	"github.com/gamelink-project/gamelink/shim/transport"
 )
@@ -222,5 +224,39 @@ func TestUDPUnauthorizedKeyCannotConnect(t *testing.T) {
 	if tun, err := transport.Join(context.Background(), opts); err == nil {
 		tun.Stop()
 		t.Fatal("unauthorized key joined a UDP game")
+	}
+}
+
+// Being connected needs an answer that only the host can give. An invitation
+// whose keys the host no longer has therefore ends in "no response", also for
+// games that have no TCP check.
+func TestUDPGameNeedsAnAnswerFromTheHost(t *testing.T) {
+	relay := startRelay(t)
+	for _, game := range []games.Type{games.Factorio, games.Custom} {
+		t.Run(string(game), func(t *testing.T) {
+			t.Parallel() // it waits for answers that do not come
+			identity, _ := newKey()
+			host, _ := startGame(t, relay, game, games.UDP, 34197, udpEcho(t), identity.Public())
+			ci, err := tailcat.ParseAddr(host.Addr())
+			if err != nil {
+				t.Fatal("invalid test address")
+			}
+			other := tailcat.NewPrivateKey().Public
+			ci.ServerDiscoPublic, ci.PresharedKey = other.ServerDiscoPublic, other.PresharedKey
+			opts := joinOpts(ci.Addr(), games.UDP, 34197, identity)
+			opts.Game = game
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if _, _, _, err := transport.CheckEndpoint(ctx, opts); !errors.Is(err, transport.ErrNoResponse) {
+				t.Errorf("CheckEndpoint error = %v, want ErrNoResponse", err)
+			}
+			tun, err := transport.Join(context.Background(), opts)
+			if tun != nil {
+				defer tun.Stop()
+			}
+			if !errors.Is(err, transport.ErrNoResponse) {
+				t.Errorf("Join error = %v, want ErrNoResponse", err)
+			}
+		})
 	}
 }

@@ -22,6 +22,13 @@ from release_tools import NFPM, SIGNERS, install_tool, require_digest, sha256
 APT_SECRET = "GAMELINK_APT_SIGNING_KEY"
 MANIFEST = "release-manifest.json"
 STABLE_TAG = re.compile(rf"v{NUMBER}\.{NUMBER}\.{NUMBER}")
+# Servers update only when their owner asks, and the agent refuses an apt update
+# unless its installed version is still here to roll back to.
+KEPT_VERSIONS = 5
+
+
+class UnknownSigner(ValueError):
+    """No current release pin verifies this manifest."""
 
 
 def scratch_directory():
@@ -99,7 +106,10 @@ def signed_package_digests(path, version, minisign, pins, env):
     signature = path.with_name(f"{path.name}.minisig")
     if path.stat().st_size > 64 * 1024 or signature.stat().st_size > 4 * 1024:
         raise ValueError(f"{path}: oversized manifest or signature")
-    verify_minisign(minisign, path, signature, pins, env)
+    try:
+        verify_minisign(minisign, path, signature, pins, env)
+    except ValueError as error:
+        raise UnknownSigner(str(error)) from error
     manifest = json.loads(path.read_bytes())
     if manifest.get("schemaVersion") != 1 or manifest.get("version") != version:
         raise ValueError(f"{path}: signed manifest does not match v{version}")
@@ -138,12 +148,19 @@ def published_packages(repository, work, minisign, pins, env):
     )
     if not versions:
         raise ValueError("no published stable releases")
-    for version in versions[:2]:
+    for version in versions[:KEPT_VERSIONS]:
         target = work / version
         target.mkdir()
         command = ("gh", "release", "download", f"v{version}", "--repo", repository, "--dir", target)
         run(*command, "--pattern", MANIFEST, "--pattern", f"{MANIFEST}.minisig", env=env)
-        digests = signed_package_digests(target / MANIFEST, version, minisign, pins, env)
+        try:
+            digests = signed_package_digests(target / MANIFEST, version, minisign, pins, env)
+        except UnknownSigner:
+            if version == versions[0]:
+                raise
+            # A rotated or revoked key must not hold back newer releases.
+            print(f"::warning::Leaving out v{version}: no current release key verifies it", flush=True)
+            continue
         if not digests:
             if version == versions[0]:
                 raise ValueError(f"current stable release v{version} has no signed Debian assets")

@@ -11,7 +11,7 @@
 | Desktop Windows GNU | MinGW-w64 gcc/binutils (including windres); Zig remains the Go cgo compiler |
 | Desktop Linux | GTK 3 and WebKitGTK 4.1 development packages |
 | Windows | WebView2 runtime (preinstalled on current Windows 11) |
-| Android Go binding | Go 1.27.4; gomobile version pinned in `scripts/build-android.sh` |
+| Android Go binding | Go 1.27.5; gomobile version pinned in `scripts/build-android.sh` |
 | Android Rust | Rust 1.100; `aarch64-linux-android` and `x86_64-linux-android` targets |
 | Android Java/SDK | JDK 21, Android SDK platform 37, NDK 29.0.14206865 |
 | Android Gradle | Checked-in Gradle 9.9.1 wrapper; Android Gradle Plugin 9.5.1 |
@@ -31,7 +31,9 @@ go build -tags "$(cat build-tags.txt)" ...
 
 It is Tailcat's own release list (omits Tailscale features GameLink does not
 use, including port mapping, taildrop, serve, exit-node/route features) plus
-`ts_omit_ssh`, which removes Tailcat's SSH server and SFTP code.
+`ts_omit_ssh`, which removes Tailcat's SSH server and SFTP code, and
+`ts_omit_useproxy`. A system proxy would look up relay names itself, so GameLink
+could not hold a relay to the addresses it checked.
 
 **Tests must be built without those tags.** The hermetic DERP/STUN servers used
 by the integration tests (`tailscale.com/tstest/integration`) need code the tags
@@ -78,6 +80,54 @@ architectures (`qemu-aarch64` for ARM), and runs the actual Rust agent against a
 hermetic local DERP to verify echo, revocation, fail-closed config and SIGTERM.
 See [phase 7 design](history/rust-phase7.md) for the final resource boundary.
 The [migration history](history/README.md) indexes the earlier phases.
+
+### Verify a published agent from source
+
+Releases after 0.2.0 can be rebuilt to the same bytes. The build script replaces
+the checkout and Cargo paths with fixed names, and leaves out Go's build ID and
+VCS stamp. Version 0.2.0 and older hold paths of the build machine and cannot be
+reproduced this way.
+
+Use the exact Go, Rust and Zig versions in [Toolchain](#toolchain), then build
+the release tag with the public keys that release embeds:
+
+```sh
+git clone https://github.com/Rainbowcastle25/gamelink-open-source
+cd gamelink-open-source
+git checkout v0.3.1                            # the release you are checking
+export GAMELINK_UPDATE_PUBLIC_KEYS="$(paste -sd ' ' release/keys/manifest.pub)"
+env -u RUSTFLAGS -u GOFLAGS bash scripts/build-agent.sh amd64       # or arm64
+sha256sum dist/gamelink-agent-linux-amd64
+```
+
+Compare the result with that file's entry in the release's `SHA256SUMS` or
+`release-manifest.json`. Check the manifest's signature first; see
+[signed release manifests](release-manifest.md#release-files). A match shows that
+the published agent was built from that source. It says nothing about whether the
+source or the compilers are safe. The agent inside the `.deb` is the same file.
+
+`scripts/check-reproducible.sh` builds the current commit twice, in different
+directories and without shared caches, and compares the agents, the `.deb`
+packages and `GameLink-licenses.tar.gz`. The [**Reproducible agent
+build**](../.github/workflows/reproducible.yml) workflow runs it every week and on
+pull requests that change the build scripts or the agent's dependencies. It is
+not part of the required **Release build** job, because two builds without caches
+would take too much of that job's 60 minutes.
+
+What was measured, on x86-64 Linux:
+
+| File | Two directories, one machine | Debian 13 container, other user and paths |
+|---|---|---|
+| Agent, amd64 and arm64 | identical | identical |
+| `.deb`, amd64 and arm64 | identical | not compared |
+| `GameLink-licenses.tar.gz` | identical | not compared |
+
+The archives are compressed, so a different Python or zlib version can change
+their bytes without changing their contents. No published release has been
+compared yet.
+
+**The AppImage and the Windows installer are not reproducible.** Nobody has
+worked on that yet. For those, rely on the signatures.
 
 ## Desktop app (Tauri, Windows and Linux)
 
@@ -179,10 +229,12 @@ and battery/thermal effects remain hardware checks, not build checks.
   exports the Android JNI entrypoint (Android loads it as `gamelink_ffi`) and a
   C ABI for Go: `gamelink_call(method, input) -> GamelinkBuffer` (JSON in, a
   `{"ok": ...}` or `{"error": {"code", "message"}}` envelope out) and
-  `gamelink_buffer_free`. Inputs are limited to 32 KiB and method names to 64
-  bytes. Error messages never echo the input.
-- `shim/rustcore`: the Go cgo binding (`rustcore.Call`). The migrated Go
-  invite, identity, config and security packages call it, alongside `mobile.CoreABIVersion` (Android diagnostics).
+  `gamelink_buffer_free`. It holds only the
+  [methods Go calls](core-boundary.md#c-abi-and-bounds). Error messages never
+  echo the input.
+- `shim/rustcore`: the Go cgo binding (`rustcore.Call`). The Go invite, games,
+  security, Bedrock and console bridge packages call it, alongside
+  `mobile.CoreABIVersion` (Android diagnostics).
 
 Build the static library before building or testing anything that links
 `shim/rustcore`:
@@ -373,9 +425,9 @@ compatibility from a successful build or echo test.
    paragraph for a security release.
 
    ```sh
-   git tag -a v0.3.0 <release-commit> -m 'GameLink v0.3.0' \
+   git tag -a v0.3.1 <release-commit> -m 'GameLink v0.3.1' \
      -m 'GameLink-Release-Summary: Improves connection recovery after sleep.'
-   git push origin v0.3.0
+   git push origin v0.3.1
    ```
 
    Release tags matching `v*` are immutable. The GitHub tag ruleset blocks
@@ -394,7 +446,9 @@ agents and matching `.deb` packages for amd64 and arm64, the Linux x86_64
 AppImage, and the Windows x64 NSIS installer. The Debian packages use the
 tag's version and the same static agent binaries as the raw assets. The build
 checks the SHA-256 hashes of the nFPM archive and executable before using the
-packager. The Windows installer uses the same GNU cross-build as desktop CI
+packager. The Debian packages carry the commit's time instead of the build time. The
+build also stages a [software bill of
+materials](release-manifest.md#software-bill-of-materials). The Windows installer uses the same GNU cross-build as desktop CI
 and includes `WebView2Loader.dll`. Packaging downloads use fixed URLs and
 SHA-256 pins.
 

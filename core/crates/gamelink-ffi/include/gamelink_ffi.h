@@ -32,8 +32,8 @@ extern "C" {
 // Call a GameLink core method.
 //
 // `method` is a UTF-8 method name (at most 64 bytes) and `input` is UTF-8
-// JSON (normally at most 32 KiB; redaction accepts 256 KiB and explicit
-// config/storage operations accept 8 MiB). A null pointer with length 0 means empty. Always
+// JSON (normally at most 32 KiB; redaction accepts 256 KiB and console and
+// discovery methods accept 1 MiB). A null pointer with length 0 means empty. Always
 // returns an owned buffer holding a JSON envelope, `{"ok": <value>}` or
 // `{"error": {"code": "...", "message": "..."}}`, which must be released
 // with [`gamelink_buffer_free`]. Never unwinds.

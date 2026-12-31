@@ -134,9 +134,10 @@ func validMobileLAN(ip netip.Addr, allowLoopback bool) bool {
 func (r *Runtime) run(ctx context.Context, inv invite.Invite, priv key.NodePrivate, ip netip.Addr, prefix netip.Prefix, index int, allowLocal bool, clearPlatform func()) {
 	defer close(r.done)
 	defer clearPlatform()
-	backoff := time.Second
+	var delay time.Duration
 	wasReady := false
 	for ctx.Err() == nil {
+		started := time.Now()
 		if wasReady {
 			r.setStatus("reconnecting", "Reconnecting", "unknown")
 		}
@@ -164,21 +165,13 @@ func (r *Runtime) run(ctx context.Context, inv invite.Invite, priv key.NodePriva
 			// indistinguishable. Keep that ambiguity in the user-facing status.
 			r.setStatus("unreachable", "Server is unavailable or this device is not approved", "unknown")
 		}
-		if err == nil {
-			backoff = time.Second
-		}
-		timer := time.NewTimer(backoff)
+		delay = retryDelay(delay, ready, time.Since(started))
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
-		}
-		if backoff < 30*time.Second {
-			backoff *= 2
-			if backoff > 30*time.Second {
-				backoff = 30 * time.Second
-			}
 		}
 	}
 }
@@ -235,16 +228,22 @@ func (r *Runtime) runSession(parent context.Context, inv invite.Invite, priv key
 		_ = cl.Close()
 		return false, context.Canceled
 	}
+	connected := false
 	defer func() {
 		dialCancel()
 		r.clear(clientResources{client: cl})
-		_ = cl.Close()
+		if connected {
+			transport.CloseClient(cl)
+		} else {
+			_ = cl.Close()
+		}
 	}()
 	r.setStage("tailcat_tcp")
 	control, err := cl.DialTCPPort(dialCtx, inv.Port)
 	if err != nil {
 		return false, err
 	}
+	connected = true
 	if !r.install(clientResources{control: control}) {
 		_ = control.Close()
 		return false, context.Canceled
@@ -442,7 +441,9 @@ func (r *Runtime) Stop() {
 		if media != nil {
 			_ = media.Close()
 		}
-		if client != nil {
+		if client != nil && control != nil {
+			transport.CloseClient(client) // tell the host the phone is leaving
+		} else if client != nil {
 			_ = client.Close()
 		}
 	})
@@ -465,4 +466,15 @@ func (r *Runtime) Status() string {
 	}
 	b, _ := json.Marshal(status)
 	return string(b)
+}
+
+// retryDelay is the wait before the next attempt. It doubles from one second
+// to 30 and starts over after a session that worked. One that ended right away
+// did not, even if the server answered once: redialing every second would keep
+// the phone awake.
+func retryDelay(last time.Duration, ready bool, lasted time.Duration) time.Duration {
+	if last == 0 || ready && lasted >= 30*time.Second {
+		return time.Second
+	}
+	return min(2*last, 30*time.Second)
 }

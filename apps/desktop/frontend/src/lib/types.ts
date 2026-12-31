@@ -4,13 +4,18 @@
  */
 export interface CheckView {
     /**
-     * unknown, checking, online, offline, unreachable
+     * unknown, checking, online, offline, unreachable, expired, network_error, failed
      */
     "state": string;
     "message": string;
     "latencyMs": number | null;
     "path": string;
     "checkedAt": string;
+
+    /**
+     * Only in the answer to a check by hand: why nothing was checked
+     */
+    "skipped"?: string;
 }
 
 /**
@@ -49,6 +54,16 @@ export interface ConnectionView {
      * demo mode only
      */
     "simulated": boolean;
+
+    /**
+     * unreachable only: it was connected before, and reconnects by itself
+     */
+    "retrying"?: boolean;
+
+    /**
+     * When "Keep trying" stops, while it is on
+     */
+    "keepTryingUntil"?: string | null;
 }
 
 /**
@@ -59,6 +74,15 @@ export interface IdentityView {
     "created": string;
     "configDir": string;
     "protection": string;
+}
+
+/**
+ * SavedServer names a saved server that an invitation may belong to.
+ */
+export interface SavedServer {
+    "id": string;
+    "name": string;
+    "addedAt": string;
 }
 
 /**
@@ -76,6 +100,17 @@ export interface InvitePreview {
     "defaultRelay": boolean;
     "serverKey": string;
     "warnings": string[] | null;
+    "expiresAt"?: string | null;
+
+    /**
+     * The saved server this invitation leads to, which importing updates
+     */
+    "saved"?: SavedServer | null;
+
+    /**
+     * Saved servers with this name and game, but another key
+     */
+    "similar"?: SavedServer[];
 }
 
 /**
@@ -127,6 +162,16 @@ export interface Overview {
      * idle, connected, connecting, problem
      */
     "status": string;
+
+    /**
+     * Who would be disconnected if GameLink closed or restarted now
+     */
+    "closingWarning"?: string | null;
+
+    /**
+     * Devices waiting for approval on games hosted on this PC
+     */
+    "joinRequests"?: number;
 }
 
 /**
@@ -158,6 +203,7 @@ export interface ServerView {
     "localPort": number;
     "defaultPort": number;
     "addedAt": string;
+    "expiresAt"?: string | null;
     "relayHosts": string[] | null;
     "defaultRelay": boolean;
     "serverKey": string;
@@ -166,6 +212,11 @@ export interface ServerView {
     "demo": boolean;
     "connection": ConnectionView;
     "check": CheckView;
+
+    /**
+     * Only in the answer to adding a server: it was saved already
+     */
+    "updated"?: boolean;
 }
 
 /**
@@ -183,6 +234,7 @@ export interface SettingsView {
     "minecraftServerList": boolean;
     "prismInstancesDir": string;
     "presenceNotifications": boolean;
+    "joinRequestNotifications": boolean;
     "minecraftSyncError": string;
     "gameExecutables": { [_ in string]?: string } | null;
 
@@ -271,6 +323,12 @@ export interface HostGame {
   legacyAgent?: boolean;
   canCopyInvitation?: boolean;
   pending?: PendingDevice[];
+  /** Whether the node's agent can change devices and invitations for this app. */
+  manageable?: boolean;
+  /** Missing or null if the node reports only how many there are. */
+  devices?: HostedDevice[] | null;
+  /** When the current invitation stops working. */
+  expiresAt?: string | null;
   state: string;
   detail: string;
 }
@@ -281,12 +339,12 @@ export interface HostSnapshot {
   refreshing?: boolean;
 }
 
-export type DesktopGameType = Exclude<GameId, "custom">;
-
 export interface HostedGameForm {
   name: string;
-  game: DesktopGameType;
+  game: GameId;
   port: number;
+  /** Only for "custom". Every other game has its own. */
+  proto?: Proto;
 }
 
 export interface LanWorld {
@@ -300,6 +358,14 @@ export interface HostedDevice {
   lastConnected: string | null;
 }
 
+/** One entry of what happened to the games shared from here. */
+export interface HostActivity {
+  time: string;
+  /** added, removed, rotated, requested, dismissed, approved, renamed, revoked, connected */
+  kind: string;
+  message: string;
+}
+
 export interface PendingDevice {
   id: number;
   publicKey: string;
@@ -309,6 +375,8 @@ export interface PendingDevice {
 export interface HostedGame extends HostedGameForm {
   id: string;
   serverFingerprint?: string | null;
+  /** When the current invitation stops working. */
+  expiresAt?: string | null;
   lan: boolean;
   enabled: boolean;
   /** A shared LAN world stopped announcing; the tunnel waits for it on the same port. */
@@ -317,6 +385,14 @@ export interface HostedGame extends HostedGameForm {
   detail: string;
   approved: HostedDevice[];
   pending: PendingDevice[];
+  /** When a check or player from an approved device last found the game not answering (TCP games). */
+  dialFailed?: string | null;
+}
+
+export interface CreatedGame {
+  id: string;
+  /** The game was added, but the host should look at something. */
+  warning?: string;
 }
 
 export type Screen = "dashboard" | "servers" | "people" | "host" | "host-admin" | "settings";

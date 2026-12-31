@@ -325,35 +325,116 @@ fn install_package(app: &AppHandle, _update: &Update, bytes: &[u8]) -> Result<()
     .map_err(|_| INSTALL_FAILED)
 }
 
+/// Finds out before the download whether the AppImage can be replaced.
+fn check_install_location(app: &AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = app.env().appimage {
+        let path = Path::new(&path);
+        let folder = path.parent().unwrap_or(path);
+        let staged = open_appimage_directory(folder, is_private_group)
+            .and_then(|directory| tempfile::tempfile_in(proc_path(&directory)));
+        if staged.is_err() {
+            return Err(format!(
+                "GameLink cannot update itself in {}. Move the AppImage to a folder that only you can change, such as ~/Applications, and open it from there.",
+                folder.display()
+            ));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn proc_path(directory: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+}
+
+/// Opens the folder if nobody else could swap the update while it is staged.
+#[cfg(target_os = "linux")]
+fn open_appimage_directory(
+    path: &Path,
+    private_group: impl FnOnce(u32) -> bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = std::fs::File::open(path)?;
+    let meta = directory.metadata()?;
+    let uid = rustix::process::geteuid().as_raw();
+    let sticky = meta.mode() & 0o1000 != 0;
+    // With an access control list, the group bits also cover other users.
+    let group_is_private = || {
+        use rustix::io::Errno;
+        let acl = rustix::fs::fgetxattr(&directory, "system.posix_acl_access", &mut [0u8; 256]);
+        matches!(acl, Err(Errno::NODATA | Errno::OPNOTSUPP)) && private_group(meta.gid())
+    };
+    let shared =
+        !sticky && (meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && !group_is_private()));
+    if (meta.uid() != uid && meta.uid() != 0) || shared {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "AppImage directory allows file substitution",
+        ));
+    }
+    Ok(directory)
+}
+
+#[cfg(target_os = "linux")]
+fn is_private_group(gid: u32) -> bool {
+    let read = |path| std::fs::read_to_string(path).unwrap_or_default();
+    let uid = rustix::process::geteuid().as_raw();
+    private_group_of(&read("/etc/passwd"), &read("/etc/group"), uid, gid)
+}
+
+/// Ubuntu and others give each user a group of the same name, and let that
+/// group write to new folders. Any other member makes the group shared.
+#[cfg(target_os = "linux")]
+fn private_group_of(passwd: &str, group: &str, uid: u32, gid: u32) -> bool {
+    let gid = gid.to_string();
+    let uid = uid.to_string();
+    let users: Vec<Vec<&str>> = passwd.lines().map(|l| l.split(':').collect()).collect();
+    let mut primary = users
+        .iter()
+        .filter(|user| user.get(3) == Some(&gid.as_str()));
+    let (Some(user), None) = (primary.next(), primary.next()) else {
+        return false;
+    };
+    let name = user[0];
+    let mut groups = group
+        .lines()
+        .map(|line| line.split(':').collect::<Vec<_>>())
+        .filter(|group| group.get(2) == Some(&gid.as_str()));
+    let (Some(entry), None) = (groups.next(), groups.next()) else {
+        return false;
+    };
+    user[2] == uid
+        && entry[0] == name
+        && entry.get(3).is_some_and(|members| {
+            members
+                .split(',')
+                .all(|member| member.is_empty() || member == name)
+        })
+}
+
 #[cfg(target_os = "linux")]
 fn replace_appimage(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use std::{
-        fs::{self, File, Permissions},
-        io::{Error, ErrorKind},
-        os::{
-            fd::AsRawFd,
-            unix::fs::{MetadataExt, PermissionsExt},
-        },
+        fs::{self, Permissions},
+        io::ErrorKind,
+        os::unix::fs::{MetadataExt, PermissionsExt},
     };
 
     let name = path.file_name().ok_or(ErrorKind::InvalidInput)?;
-    let directory = File::open(path.parent().ok_or(ErrorKind::InvalidInput)?)?;
-    let parent = directory.metadata()?;
+    let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let directory = open_appimage_directory(parent, is_private_group)?;
     let uid = rustix::process::geteuid().as_raw();
-    if (parent.uid() != uid && parent.uid() != 0)
-        || (parent.mode() & 0o022 != 0 && parent.mode() & 0o1000 == 0)
-    {
-        return Err(Error::new(
-            ErrorKind::PermissionDenied,
-            "AppImage directory allows file substitution",
-        ));
-    }
 
     // Anchor both names to the opened directory even if an ancestor is renamed.
-    let directory_path = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+    let directory_path = proc_path(&directory);
     let live = directory_path.join(name);
     let original = fs::symlink_metadata(&live)?;
     if !original.is_file() || (original.uid() != uid && original.uid() != 0) {
@@ -426,6 +507,7 @@ pub async fn install_update(
         Ok(())
     };
     verify_current()?;
+    check_install_location(&app)?;
 
     let _ = progress.send(UpdateProgress::Downloading {
         downloaded: 0,
@@ -604,6 +686,73 @@ mod tests {
 
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o1777)).unwrap();
         replace_appimage(&live, |_| Ok(())).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_writable_folder_is_accepted_only_for_a_private_group() {
+        use std::{
+            fs,
+            os::unix::fs::{MetadataExt, PermissionsExt},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let open = |mode, private| {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            open_appimage_directory(dir.path(), |gid| {
+                assert_eq!(gid, fs::metadata(dir.path()).unwrap().gid());
+                private
+            })
+            .is_ok()
+        };
+        assert!(open(0o755, false));
+        assert!(open(0o775, true));
+        assert!(!open(0o775, false));
+        assert!(!open(0o777, true), "other users can write");
+        assert!(open(0o1777, false));
+        assert!(open(0o755, false));
+
+        // user::rwx, user:12345:rwx, group::r-x, mask::rwx, other::r-x
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, permissions, id) in [
+            (1u16, 7u16, u32::MAX),
+            (2, 7, 12345),
+            (4, 5, u32::MAX),
+            (16, 7, u32::MAX),
+            (32, 5, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(permissions.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let name = "system.posix_acl_access";
+        rustix::fs::setxattr(dir.path(), name, &acl, rustix::fs::XattrFlags::empty()).unwrap();
+        let mode = fs::metadata(dir.path()).unwrap().mode();
+        assert_eq!(mode & 0o7777, 0o775, "the mode alone looks private");
+        assert!(open_appimage_directory(dir.path(), |_| true).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_private_group_has_the_users_name_and_no_other_member() {
+        let passwd = "root:x:0:0::/root:/bin/sh\nsam:x:1000:1000::/home/sam:/bin/sh\nkim:x:1001:1001::/home/kim:/bin/sh\nlee:x:1002:100::/home/lee:/bin/sh\nmax:x:1003:100::/home/max:/bin/sh\n";
+        let private = |group: &str, uid, gid| private_group_of(passwd, group, uid, gid);
+        assert!(private("sam:x:1000:\nkim:x:1001:\n", 1000, 1000));
+        assert!(private("sam:x:1000:sam\n", 1000, 1000));
+        for (group, uid, gid) in [
+            ("sam:x:1000:kim\n", 1000, 1000),
+            ("sam:x:1000:sam,kim\n", 1000, 1000),
+            ("sam:x:1000:\nteam:x:1000:kim\n", 1000, 1000),
+            ("team:x:1000:\n", 1000, 1000),
+            ("kim:x:1001:\n", 1000, 1001),
+            ("users:x:100:\n", 1002, 100),
+            ("wheel:x:998:sam\n", 1000, 998),
+            ("sam:x:1000\n", 1000, 1000),
+            ("", 1000, 1000),
+        ] {
+            assert!(!private(group, uid, gid), "{group}");
+        }
+        assert!(!private_group_of("", "sam:x:1000:\n", 1000, 1000));
     }
 
     #[test]

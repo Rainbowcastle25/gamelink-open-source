@@ -191,6 +191,13 @@ func (c *Client) Close() {
 	c.mu.Unlock()
 	c.wg.Wait()
 }
+
+// Active returns the number of open signaling and media streams.
+func (c *Client) Active() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.streams)
+}
 func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Native Bedrock connects directly to this loopback port. Reject browser
 	// origins and DNS-rebound hostnames before using the device's approval.
@@ -327,7 +334,11 @@ func NewHost(dest netip.AddrPort, first, last uint16) (*Host, error) {
 	return &Host{dest: dest, first: first, last: last, ctx: ctx, cancel: cancel, http: &http.Client{Transport: transport, Timeout: signalingTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 func (h *Host) Close() { h.cancel(); h.http.CloseIdleConnections() }
-func (h *Host) Handle(stream net.Conn) {
+
+// Handle serves one signaling stream. It calls offered when the player asks to
+// join, which a capability check does not. Cancelling ctx ends the stream and
+// any request to the game.
+func (h *Host) Handle(ctx context.Context, stream net.Conn, offered func()) {
 	defer stream.Close()
 	_ = stream.SetDeadline(time.Now().Add(signalingTimeout))
 	var req request
@@ -338,6 +349,7 @@ func (h *Host) Handle(stream net.Conn) {
 	var socket *net.UDPConn
 	var targets []netip.AddrPort
 	if req.Method == http.MethodPost {
+		offered()
 		// The routing socket picks a real server-facing interface, including
 		// loopback for a BDS running alongside the agent.
 		route, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(h.dest))
@@ -358,9 +370,12 @@ func (h *Host) Handle(stream net.Conn) {
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(h.ctx, signalingTimeout)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	up, err := http.NewRequestWithContext(ctx, req.Method, "http://"+h.dest.String()+req.URI, bytes.NewReader(req.Body))
+	defer context.AfterFunc(h.ctx, cancel)()
+	requestCtx, requestDone := context.WithTimeout(ctx, signalingTimeout)
+	defer requestDone()
+	up, err := http.NewRequestWithContext(requestCtx, req.Method, "http://"+h.dest.String()+req.URI, bytes.NewReader(req.Body))
 	if err != nil {
 		return
 	}
@@ -389,7 +404,7 @@ func (h *Host) Handle(stream net.Conn) {
 	}
 	if len(targets) > 0 {
 		_ = stream.SetDeadline(time.Time{})
-		relay(h.ctx, stream, socket, targets)
+		relay(ctx, stream, socket, targets)
 	}
 }
 

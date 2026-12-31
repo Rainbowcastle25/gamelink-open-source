@@ -174,19 +174,26 @@ fn prepare_download_dirs(dir: &Path) -> Result<()> {
     .map_err(|err| err.to_string())
 }
 
-fn package_hash<'a>(packages: &'a str, version: &str, arch: &str) -> Result<&'a str> {
-    let mut digests = packages.split("\n\n").filter_map(|record| {
+/// Every index record for one version, as its SHA256 field.
+fn listed<'a>(
+    packages: &'a str,
+    version: &'a str,
+    arch: &'a str,
+) -> impl Iterator<Item = Option<&'a str>> + 'a {
+    packages.split("\n\n").filter_map(move |record| {
         let field = |prefix| record.lines().find_map(|line| line.strip_prefix(prefix));
-        if field("Package: ") == Some(PACKAGE)
+        (field("Package: ") == Some(PACKAGE)
             && field("Version: ") == Some(version)
-            && field("Architecture: ") == Some(arch)
-        {
-            return field("SHA256: ");
-        }
-        None
-    });
+            && field("Architecture: ") == Some(arch))
+        .then(|| field("SHA256: "))
+    })
+}
+
+fn package_hash<'a>(packages: &'a str, version: &'a str, arch: &'a str) -> Result<&'a str> {
+    let mut digests = listed(packages, version, arch);
     digests
         .next()
+        .flatten()
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .filter(|_| digests.next().is_none())
         .ok_or_else(|| format!("missing or ambiguous GameLink apt digest for {version} on {arch}"))
@@ -276,13 +283,21 @@ where
         if candidate != Some(target) {
             return Err("requested version is not the latest GameLink apt package".into());
         }
+        // Without the installed version there is nothing to roll back to.
+        let previous_hash = match listed(&packages, previous, arch).next() {
+            None => {
+                return Err(format!(
+                    "GameLink {previous} is too old for this update, because the apt repository no longer has it to roll back to. On the server, run: sudo apt update && sudo apt install gamelink-agent"
+                ))
+            }
+            Some(_) => package_hash(&packages, previous, arch)?,
+        };
         let target_hash = package_hash(&packages, target, arch)?;
         if !target_hash.eq_ignore_ascii_case(sha256) {
             return Err("GameLink apt package does not match the signed release digest".into());
         }
         self.download(download_dir, arch, target, "target.deb", target_hash)?;
         // Cache the authenticated previous package before invoking dpkg.
-        let previous_hash = package_hash(&packages, previous, arch)?;
         self.download(download_dir, arch, previous, "previous.deb", previous_hash)
     }
 

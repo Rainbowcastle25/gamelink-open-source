@@ -162,8 +162,7 @@ func TestUnauthorizedKeyCannotConnectEvenWithAddress(t *testing.T) {
 }
 
 // A game with zero approved devices must not be reachable at all, and
-// GameLink must refuse to even start a Tailcat server for it (Tailcat's own
-// empty allowlist means "everyone").
+// GameLink must refuse to even start a Tailcat server for it.
 func TestEmptyAllowlistNeverExposesGame(t *testing.T) {
 	relay := startRelay(t)
 	echo := tcpEcho(t)
@@ -444,10 +443,10 @@ func TestServerIsNotAnExitNodeAndServesOnlyItsPort(t *testing.T) {
 func TestPeerAddrMatchesTailcat(t *testing.T) {
 	relay := startRelay(t)
 	got := make(chan net.Addr, 1)
-	srvKey := key.NewNode()
+	srvKey, clientKey := key.NewNode(), key.NewNode()
 	s := &tailcat.Server{
 		Key: srvKey, Region: relay, Logf: quietLogf(t),
-		AllowedClients: []key.NodePublic{key.NewNode().Public()},
+		AllowClient: func(k key.NodePublic) bool { return k == clientKey.Public() },
 		OnTCP: func(port uint16) func(net.Conn) {
 			return func(c net.Conn) {
 				got <- c.RemoteAddr()
@@ -455,8 +454,6 @@ func TestPeerAddrMatchesTailcat(t *testing.T) {
 			}
 		},
 	}
-	clientKey := key.NewNode()
-	s.AddAllowedClient(clientKey.Public())
 	if err := s.Start(); err != nil {
 		t.Fatal(err)
 	}

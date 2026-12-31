@@ -24,7 +24,7 @@ tests/integration/         End-to-end tests: shipped Rust agent (subprocess) + r
 
 ## Tailcat transport
 
-[Tailcat](https://github.com/tailscale/tailcat) (v0.7.0) supplies encrypted,
+[Tailcat](https://github.com/tailscale/tailcat) (v0.8.0) supplies encrypted,
 authenticated WireGuard tunnels, direct UDP traversal and DERP relay fallback.
 The server's Tailcat address contains its public key, pre-shared key and home
 relay region. Treat the address as a secret capability. A peer must also hold a
@@ -32,13 +32,23 @@ device key in that game's allowlist.
 
 Each hosted game has its own Tailcat identity. A game with zero approvals can
 run in knock-only mode. The Linux agent enables it when it issues an invitation
-and the desktop enables it for each active share. Tailcat gets a disposable
-allowlist key, admits no devices, sends no handshake reply and serves no game
-ports. Revocation closes the game's listeners and live sessions, then starts a
-replacement with the remaining approved keys or returns to knock-only mode.
+and the desktop enables it for each active share. The approved set is empty, so
+the server admits no devices, sends no handshake reply and serves no game
+ports.
 
-The shared Go game server uses one exact Tailcat log call at the DERP allowlist
-decision to collect refused source keys, with a rate limit on new keys. Both
+Revoking a device takes its key out of the approved set first, so it can open
+nothing new. The server then closes that device's sessions, waits until their
+handlers have finished and makes Tailcat forget the device. Other devices keep
+their sessions. New TCP connections from any device wait until this is done,
+about a third of a second, because a handshake does not say who is calling and
+the revoked device must not see one succeed. If any step fails, and when the last device is removed, the
+supervisor closes the whole server and starts a replacement with the remaining
+keys, or in knock-only mode.
+
+Tailcat asks the shared Go game server about each device before it answers
+(`Server.AllowClient`). Tailcat admits everyone when that hook is missing, so
+the server refuses to start without it. The hook also collects the keys it
+refuses, with a rate limit on new keys. Both
 hosts drain the same bounded batches and use the Rust core request store to
 deduplicate by game identity and key, cap pending requests at 32 per game, and
 expire them 24 hours after first sighting. The Linux CLI and desktop People
@@ -78,10 +88,17 @@ created.
 
 Bridge limits are 8 phone peers, 32 sessions per phone, and 256 sessions total
 on the host. Control frames are limited to 128 KiB and control data/SDP to
-64 KiB. Reassembly allows 64 incomplete datagrams per peer for up to five
-seconds. IPv4 UDP datagrams up to 65,507 bytes are split into at most 55
-Tailcat packets of 1,208 payload bytes each. These bridge limits do not change
-the legacy UDP 1232-byte drop behavior.
+64 KiB. Reassembly allows 64 incomplete datagrams per peer for up to one
+second, and the oldest makes room for a new one. IPv4 UDP datagrams up to
+65,507 bytes are split into at most 55 Tailcat packets of 1,208 payload bytes
+each. These bridge limits do not change the legacy UDP 1232-byte drop behavior.
+
+The host asks the server for its advertisement every 30 seconds. After about
+two minutes without an answer or any game media it closes the phone's
+connection. The phone reconnects and stops offering the world to consoles until
+the server answers again. If the server answers in a format this version cannot
+read, the host logs one warning per phone connection. A new control connection
+from the same phone replaces its old one.
 
 The Android app requires explicit user action and LAN consent to start a
 `connectedDevice` foreground service with a persistent notification and Stop
@@ -105,12 +122,22 @@ gamelink-agent serve
               └─ optional Console Bridge: TCP control + UDP discovery/media
 ```
 
-There are up to 32 games and 256 approved devices per game. A normal game
+There are up to 32 enabled games and 256 approved devices per game. A normal game
 server permits up to 256 TCP sessions. The bridge has the additional limits
 listed above. `runtime.json` is a five-second heartbeat plus immediate state
-changes and is considered fresh for 20 seconds. The agent collects bounded
+changes and is considered fresh for 20 seconds. It is not synced to disk, and
+failing to write it is logged without affecting games. The agent collects bounded
 request batches from Go during reconciliation and persists them separately
 from status. Rotation or expiry discards requests for the retired identity.
+
+Both hosts keep an [activity history](security.md#activity-history). The
+running host is its only writer. After each pass over a valid configuration it
+compares the games, devices, identities and requests with the ones it saw last
+and records the differences. Changes made by the command line, the admin API or
+a text editor, or while the host was stopped, are therefore recorded the same
+way. While the configuration is unusable, only play is recorded. The Linux agent
+compares with each heartbeat and state change, the desktop once a second. A
+problem with the file never affects a game.
 
 ## Optional Pterodactyl host administration
 
@@ -134,26 +161,53 @@ The Rust desktop host opens private storage, imports invitations, validates
 settings and executable paths, runs launch effects and projects server views,
 activity and diagnostics. It owns reducer state, check scheduling, demo timers,
 update notifications and shutdown. An application mutex serializes reducer
-transitions and effect registration. A synchronous public check releases that
-mutex while waiting, so disconnect and shutdown can cancel it.
+transitions and effect registration. Slow work happens without it: waiting for
+a check, closing a connection, starting a game and trying the port of a new
+hosted game. Minecraft server lists are synced on a separate thread, always
+from the latest settings, and quitting waits up to ten seconds for that.
+
+Every connection and check uses the one device key, and a relay sends replies
+for a key to whichever connection wrote last. Checks that GameLink starts by
+itself therefore skip servers that share the relay of a relayed game in
+progress. **Keep trying** repeats an unanswered attempt every 20 seconds for up
+to five minutes and ends with any other action.
 
 Go owns generation-indexed tunnels, bounded probes and their cancellation/
 closure barriers. Callback producers write into a coalesced mailbox, never call
 back into Rust, and retain a terminal result separately from latest status.
-Rust drains statuses before completions every 100 ms, rejects stale generations,
-and explicitly releases each completed probe. A stop cancels and joins an
-outstanding start, closes its returned tunnel, then removes its mailbox slot;
-a stale stop cannot touch another generation. No application mutex is needed
+Rust drains statuses before completions, every 100 ms while a connection or
+check is pending and otherwise once a second. It rejects stale generations,
+and explicitly releases each completed probe. A stop removes the generation's
+mailbox slot, cancels and joins an outstanding start, then closes its returned
+tunnel. Other commands continue while a connection closes, and a new attempt
+for the same server waits for it. Stopping a hosted game or revoking a device
+does hold up the desktop's other commands, because neither may report success
+before access has ended. Quitting closes everything at once and waits for all
+of it. A stale stop cannot touch another generation. No application mutex is needed
 by Go callbacks. Replacement starts occur only after the old resource closes.
-A 15-second frontend poll remains for counters and missed events. The legacy
+A 15-second frontend poll remains for counters and missed events. Frontend
+polling stops while the window is hidden; hosting and shared LAN worlds do not
+depend on it. The
 five-second tunnel health check and reconnect behavior remain in the Go
-network runtime. Sample servers use only Rust timers and never open sockets.
+network runtime. Every game session lives inside one Tailcat client. After two
+missed checks the runtime gives that client up to 30 seconds to recover while a
+session is open, so a short network drop does not end the game. If it stays
+silent, or nothing is open, the runtime closes it and connects a new one. Two
+clients never run with the same device key for one tunnel. The runtime also asks
+the game itself for an answer: once a minute while all is well, not while a TCP
+session is open, and on every check while the game is down. Disconnecting waits
+up to a second for open connections to end on the host.
+Sample servers use only Rust timers and never open sockets.
+
+With verbose logging on, Go keeps up to 200 redacted lines per connection, check
+or hosted game between two drains and counts what it drops. Rust appends them to
+`gamelink.log`, which moves to `gamelink.log.1` at 2 MiB.
 
 The desktop host stores games in a private `hosting` directory under the app
 data directory. It uses the core agent config mutations and supervisor reducer
 to reconcile per-game servers, using a separate generation map in the desktop
-Go shim. Adding, revoking, pausing and changing a destination close superseded
-generations before new servers start. Hosting and its in-memory request store
+Go shim. Pausing, changing a destination and removing the last device close
+superseded generations before new servers start. Hosting and its in-memory request store
 run until the app exits. The Host view receives bounded Minecraft Java
 multicast announcements from this PC's interface addresses. Updating a LAN destination
 requires confirmation and preserves the game's key, tunnel port and approvals.
@@ -197,6 +251,7 @@ does not approve a phone by itself; the host must approve its public key.
 | Android identity and invitations | app `noBackupFilesDir` | Android Keystore AES-GCM; backup disabled |
 | Host per-game keys | `keys/<id>.json` | 0600 file, 0700 config directory, atomic replacement |
 | Host pending join requests | `requests.json` | 0600 file, 0700 config directory, atomic replacement |
+| Host activity history | `activity.json` (desktop: in `hosting`) | 0600 file, 0700 config directory, atomic replacement |
 | Logs and diagnostics | app data | secrets and bridge signaling redacted |
 
 Non-Windows development builds use owner-only files instead of DPAPI.
@@ -204,8 +259,9 @@ Non-Windows development builds use owner-only files instead of DPAPI.
 ## Production build tags
 
 Production Go binaries use `build-tags.txt`, which removes unused Tailscale
-features including port mapping, and `ts_omit_ssh`, which removes Tailcat SSH
-and SFTP. Tests run without those tags because the hermetic relay depends on
+features including port mapping, and adds `ts_omit_ssh`, which removes Tailcat
+SSH and SFTP, and `ts_omit_useproxy`, which keeps relay connections off system
+proxies. Tests run without those tags because the hermetic relay depends on
 code they remove. Android's build script uses the production tags for its Go
 mobile AAR.
 

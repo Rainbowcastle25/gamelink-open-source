@@ -18,11 +18,11 @@ protect, what it assumes, and what it does not defend against.
 | Rule | How it is enforced |
 |---|---|
 | No router port forwarding, no UPnP/NAT-PMP | Nothing opens an inbound port on the router. The port-mapper code is compiled out of production builds (`ts_omit_portmapper`) and CI fails if it comes back |
-| A game with no approved devices is unreachable | The knock-only mode keeps Tailcat's allowlist restrictive and serves zero TCP or UDP ports (see [architecture](architecture.md)); covered by tests |
+| A game with no approved devices is unreachable | The knock-only mode refuses every device and serves zero TCP or UDP ports. A server cannot start without the check that refuses unapproved devices (see [architecture](architecture.md)); covered by tests |
 | Additional approvals preserve live sessions | A serving game updates both allowlists in place. The first approval starts serving game ports with a fresh server. An unsuccessful update restarts the server from the configured list |
 | Per-game identity | Own key + PSK per game; no key is shared across games or with the desktop identity |
 | Agent invitation rotation and expiry | Rotation replaces the per-game key and PSK. At expiry the host retires the whole identity, including established sessions. Device approvals carry over to the next identity |
-| Revocation works | Closes the game's server and restarts it with the remaining keys; live TCP and UDP sessions end. Tested end to end |
+| Revocation works | The device is refused from the first step, its live TCP and UDP sessions are closed, and Tailcat drops it. Other devices stay connected. If any step fails, the game's server closes and restarts with the remaining keys. Tested end to end. If another program briefly locks the desktop app's unchanged hosting settings, running games continue for up to 10 seconds; revocation, expiry, and changed or invalid settings still stop access at once |
 | Narrow listeners | Desktop client game sockets and desktop host destinations use `127.0.0.1`. Minecraft Java discovery receives only multicast announcements: Windows binds the wildcard address but accepts only group-destined datagrams from this PC. The Linux agent defaults to a loopback destination. The explicit Bedrock Console Bridge uses a Wi-Fi discovery/media path scoped to one configured server IPv4 and media-port range |
 | No SSH, shell, file transfer | No such handler exists in GameLink. Tailcat's SSH/SFTP server is compiled out (`ts_omit_ssh`). Optional host administration is a bearer-authenticated, loopback-only API for explicit Pterodactyl refresh, per-game device approval/import, and signed Linux agent updates. It is off by default and exposes no shell, console, files, or power controls |
 | No general LAN access or exit node | No route forwarding is enabled. The optional Console Bridge only accepts traffic for the selected Bedrock server and configured media range; it does not expose other host or LAN ports |
@@ -69,7 +69,19 @@ opt-in.
 Desktop presence notifications are off by default. With the setting enabled,
 checks go through the same Tailcat probe as **Check** and reveal to the host's
 agent that your device is online. Observations and notification limits are kept
-in memory on the player’s device. The optional Minecraft list stores server
+in memory on the player’s device. A round in which nothing answers is not
+believed until it happens twice, because this PC may have been offline.
+
+Notifications about join requests are a separate setting, on by default. They
+send nothing. Anyone who knows a game's server key can ask to join with any
+number of device keys, so GameLink shows at most one every ten minutes. It
+contains only a count and the host's own name for the game.
+
+A new invitation for a saved server is matched by the server's key. One with
+another key but the same name is never applied without asking, because its sender
+chooses the name.
+
+The optional Minecraft list stores server
 display names with loopback addresses.
 
 ## Trust boundaries
@@ -153,8 +165,27 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
   stays open until that share pauses. Established streams close when sharing
   pauses.
 - **People** displays pending requests from the shared Tailcat refusal
-  mechanism. The app records the time of the last authorized game connection
-  locally for approved devices.
+  mechanism. The app records locally when each approved device last started to
+  play: a login for Minecraft Java, a join offer for Bedrock, the first game
+  packet for Factorio and the first data sent for other games. Server checks
+  and server list refreshes do not count.
+
+## Activity history
+
+Both hosts keep a history of join requests, approvals, renames, removals,
+invitation replacements and when approved devices started to play. It is stored
+in `activity.json`, next to the agent's configuration or in the desktop app's
+`hosting` folder, readable only by its owner. It contains game names, the names
+you gave to devices and their public keys. It never contains invitations,
+Tailcat addresses, private keys or IP addresses, and GameLink sends it nowhere:
+only the linked-node admin API returns the part about its managed games to
+someone with the admin token. Three groups are limited to the newest 200 entries
+each: join requests with their dismissals, play, and everything else. Every
+shortened list also keeps places for each group. A stranger who sends many
+requests therefore cannot push out or hide who was approved or removed. Play
+through the Console Bridge is not recorded. A damaged file is set aside as
+`activity.damaged.json`. Delete both files while GameLink is stopped to clear
+the history.
 
 ## Known limitations and risks (read these)
 
@@ -164,16 +195,19 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
    it without losing device approvals. Rotation closes existing sessions on
    reload. Expiry applies to the entire identity and ends all sessions at the
    deadline. All copies of that identity's invitation share the deadline.
-   On desktop, remove and recreate the game in **Host** to replace its
-   identity, then approve devices for the new game.
+   On desktop, use **Replace invitation** in **People**, for games on this PC
+   and on a linked node.
 2. **"Unauthorized" looks like "offline".** The protocol gives no rejection
    message; this is good against probing and bad for support. GameLink words its
    error as "no response from the server: it may be offline, or this device has
    not been approved for this game".
-3. **Relay metadata.** Public relays learn that key A talked to key B. Use
-   `--relay-host` to run your own DERP if that matters to you.
-4. **Public relay availability.** If the public relays are unreachable and a
-   direct path cannot be made, nobody can connect.
+3. **Relay metadata.** Public relays learn that key A talked to key B. If that
+   matters to you, [run your own relay](self-hosted-relay.md) and use
+   `--relay-host`. It is a separate public server, and anyone who finds it can
+   use its bandwidth.
+4. **Relay availability.** A game uses one relay region. If that relay is
+   unreachable, new connections fail, and so do existing ones without a direct
+   path.
 5. **Tailcat is young and the wrapper has not been hardened for hostile
    parties.** We rely on WireGuard/Tailscale's data plane for cryptography; we
    have not audited it. We validated the API behaviour from its source, and
@@ -184,10 +218,13 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
    people you trust.
 6. **DPAPI binds the identity file to the Windows user.** Copying the file to
    another PC or user will not work; you must create a new identity and ask the
-   host to approve it again. That is intentional.
+   host to approve it again. That is intentional. GameLink offers this when it
+   starts, and renames the old file to `identity-old-<date>-<n>.json`.
 7. **Local-machine exposure.** Any program on the friend's PC can connect to the
    loopback listener while it is open (loopback is not a security boundary
    against local software). On a shared computer, remember to disconnect.
+   Web pages cannot use the Bedrock signaling port: it refuses requests that a
+   browser marks as coming from a page, and any host name other than localhost.
 8. **Console Bridge shares phone authorization.** Every console using a phone
    inherits that phone's per-game allowlist entry. Revoke the phone to revoke
    all of its console sessions. Console traffic is scoped to the configured
@@ -196,7 +233,7 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
 9. **UDP limits differ by path.** The legacy UDP tunnel drops datagrams over
    1232 bytes and counts them. The opt-in Console Bridge fragments and
    reassembles IPv4 UDP datagrams up to 65,507 bytes in at most 55 Tailcat
-   packets; it permits 64 incomplete reassemblies per peer for five seconds.
+   packets; it permits 64 incomplete reassemblies per peer for one second.
    Neither path has yet been validated with Xbox or PlayStation hardware.
 10. **Android lifecycle and battery.** The bridge requires explicit foreground
     service start and local-network consent. A network/interface change stops
@@ -218,11 +255,15 @@ Invitation holder (not approved) ──X─►   (handshake gets no reply)
 13. **Dependency risk.** The Windows/Linux builds include Go packages; Android
     also includes pinned Rust/JNI and AndroidX/Kotlin libraries. The desktop
     ships a small React stack. Versions and license notices are in
-    [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). The development tool
-    chain (Vite etc.) has `npm audit` findings that affect only the dev server,
-    not the shipped app; this is tracked, not hidden.
+    [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), and each release
+    after 0.2.0 has a [machine-readable list](release-manifest.md#software-bill-of-materials)
+    of what it contains. `chrono` is marked
+    unmaintained upstream (RUSTSEC-2026-0543). It has no known vulnerability,
+    and `deny.toml` records it as an exception to the weekly audit.
 14. **Agent status heartbeat.** `gamelink-agent status` reports "running" for up
-    to 20 seconds after a hard kill because it reads a heartbeat file.
+    to 20 seconds after a hard kill because it reads a heartbeat file. If that
+    file cannot be written, for example on a full disk, games keep running but
+    `status` reports "not running"; the agent's log gives the reason.
 15. **Pending requests.** Each game keeps at most 32 pending keys for 24 hours
     from their first appearance. New keys are rate-limited, but anyone who
     knows the game's server public key can still fill the list with fresh keys
@@ -254,7 +295,8 @@ See [SECURITY.md](../SECURITY.md).
 - Invitation parsing rejects oversize, malformed, private-IP and unexpected-port
   relays.
 - Redaction removes keys, PSKs, addresses and invitations from logs and
-  diagnostics.
+  diagnostics. The verbose log still contains device public keys and the network
+  addresses of connected devices.
 - Atomic, owner-only writes of key files; crash-safe replacement.
 - Release metadata verification rejects changed bytes, wrong keys, malformed
   manifests and versions older than the last verified release. Automatic

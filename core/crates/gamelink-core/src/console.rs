@@ -84,11 +84,10 @@ fn spans(b: &[u8]) -> Vec<(usize, usize)> {
     }
     out
 }
+// `checked` is the endpoint the policy looked at. It must be the one replaced.
 fn rewrite_line(
     raw: &[u8],
-    allowed: Ipv4Addr,
-    first: u16,
-    last: u16,
+    checked: SocketAddrV4,
     relay: SocketAddrV4,
 ) -> Result<(Vec<u8>, String)> {
     let body = raw.strip_prefix(b"a=").unwrap_or(raw);
@@ -107,7 +106,7 @@ fn rewrite_line(
     }
     let ip = unmapped(std::str::from_utf8(f[4]).unwrap()).ok_or_else(|| err(CANDIDATE_ERROR))?;
     let p = port(std::str::from_utf8(f[5]).unwrap()).ok_or_else(|| err(CANDIDATE_ERROR))?;
-    if ip != allowed || p < first || p > last {
+    if SocketAddrV4::new(ip, p) != checked {
         return Err(err(CANDIDATE_ERROR));
     }
     let mut out = Vec::new();
@@ -121,7 +120,7 @@ fn rewrite_line(
     out.extend_from_slice(&body[s[5].1..]);
     Ok((out, format!("{ip}:{p}")))
 }
-fn candidates(v: Value, map: bool) -> Result<Value> {
+fn candidates(v: Value) -> Result<Value> {
     let input = bytes(&v, "data", MAX_DATA)?;
     // Desktop offers may contain candidates for several local interfaces.
     // The socket owner supplies the interface addresses; SDP never expands it.
@@ -164,51 +163,38 @@ fn candidates(v: Value, map: bool) -> Result<Value> {
         let raw = line.strip_suffix(b"\n").unwrap_or(line);
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         let lower = normalized(raw);
-        if lower.starts_with(if map {
-            "a=remote-candidates"
-        } else {
-            "a=remote-candidates:"
-        }) {
+        if lower.starts_with("a=remote-candidates") {
             return Err(err(CANDIDATE_ERROR));
         }
         if raw.starts_with(b"a=candidate:") || raw.starts_with(b"candidate:") {
             count += 1;
-            if map && (count > 32 || raw.len() > 2048) {
+            if count > 32 || raw.len() > 2048 {
                 return Err(err(CANDIDATE_ERROR));
             }
-            if map {
-                let body = String::from_utf8_lossy(raw);
-                let body = body.strip_prefix("a=").unwrap_or(&body);
-                let f: Vec<_> = body.split_whitespace().collect();
-                if f.len() < 8 || f[0].len() <= 10 || f[6] != "typ" {
-                    return Err(err(CANDIDATE_ERROR));
-                }
-                let ip = parse_ip(f[4]).ok_or_else(|| err(CANDIDATE_ERROR))?;
-                let p = port(f[5])
-                    .filter(|&p| p > 0)
-                    .ok_or_else(|| err(CANDIDATE_ERROR))?;
-                let ip = match ip {
-                    IpAddr::V4(a) => Some(a),
-                    IpAddr::V6(a) => a.to_ipv4_mapped(),
-                };
-                if ip.is_none() || !f[2].eq_ignore_ascii_case("udp") {
-                    continue;
-                }
-                let ip = ip.unwrap();
-                let (mapped, target) = rewrite_line(raw, ip, 1, 65535, relay)?;
-                if !allowed.contains(&ip) || p < first || p > last {
-                    continue;
-                }
-                output.extend(mapped);
-                targets.push(target);
-            } else {
-                if allowed.len() != 1 {
-                    return Err(err(CANDIDATE_ERROR));
-                }
-                let (mapped, target) = rewrite_line(raw, allowed[0], first, last, relay)?;
-                output.extend(mapped);
-                targets.push(target);
+            let body = String::from_utf8_lossy(raw);
+            let body = body.strip_prefix("a=").unwrap_or(&body);
+            let f: Vec<_> = body.split_whitespace().collect();
+            if f.len() < 8 || f[0].len() <= 10 || f[6] != "typ" {
+                return Err(err(CANDIDATE_ERROR));
             }
+            let ip = parse_ip(f[4]).ok_or_else(|| err(CANDIDATE_ERROR))?;
+            let p = port(f[5])
+                .filter(|&p| p > 0)
+                .ok_or_else(|| err(CANDIDATE_ERROR))?;
+            let ip = match ip {
+                IpAddr::V4(a) => Some(a),
+                IpAddr::V6(a) => a.to_ipv4_mapped(),
+            };
+            if ip.is_none() || !f[2].eq_ignore_ascii_case("udp") {
+                continue;
+            }
+            let ip = ip.unwrap();
+            let (mapped, target) = rewrite_line(raw, SocketAddrV4::new(ip, p), relay)?;
+            if !allowed.contains(&ip) || p < first || p > last {
+                continue;
+            }
+            output.extend(mapped);
+            targets.push(target);
             // Preserve exactly the original line terminator, including a final CR.
             output.extend_from_slice(&line[raw.len()..]);
         } else {
@@ -217,9 +203,6 @@ fn candidates(v: Value, map: bool) -> Result<Value> {
             }
             output.extend_from_slice(line);
         }
-    }
-    if !map && targets.is_empty() {
-        return Err(err(CANDIDATE_ERROR));
     }
     Ok(json!({"data": STANDARD.encode(output), "targets": targets}))
 }
@@ -370,72 +353,6 @@ fn go_json(c: &Control) -> Result<Vec<u8>> {
         .replace('\u{2029}', "\\u2029")
         .into_bytes())
 }
-// Go accepts unpaired JSON surrogate escapes as U+FFFD. Repair only these
-// escapes within strings; serde still validates the JSON grammar and types.
-fn go_utf8(mut raw: &[u8]) -> String {
-    let mut out = String::new();
-    while !raw.is_empty() {
-        match std::str::from_utf8(raw) {
-            Ok(s) => {
-                out.push_str(s);
-                break;
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                out.push_str(std::str::from_utf8(&raw[..valid]).expect("valid prefix"));
-                out.push('\u{fffd}');
-                // encoding/json consumes one byte per invalid UTF-8 rune,
-                // including each byte in an incomplete final sequence.
-                raw = &raw[valid + 1..];
-            }
-        }
-    }
-    out
-}
-fn go_json_input(raw: &[u8]) -> String {
-    let raw = go_utf8(raw);
-    let b = raw.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut string = false;
-    while i < b.len() {
-        if b[i] == b'"' {
-            string = !string;
-        }
-        if string && b[i] == b'\\' && i + 1 < b.len() {
-            if b[i + 1] == b'u' && i + 6 <= b.len() {
-                if let Ok(h) =
-                    u16::from_str_radix(std::str::from_utf8(&b[i + 2..i + 6]).unwrap_or(""), 16)
-                {
-                    if (0xd800..=0xdbff).contains(&h)
-                        && i + 12 <= b.len()
-                        && &b[i + 6..i + 8] == b"\\u"
-                        && u16::from_str_radix(
-                            std::str::from_utf8(&b[i + 8..i + 12]).unwrap_or(""),
-                            16,
-                        )
-                        .is_ok_and(|l| (0xdc00..=0xdfff).contains(&l))
-                    {
-                        out.extend_from_slice(&b[i..i + 12]);
-                        i += 12;
-                        continue;
-                    }
-                    if (0xd800..=0xdfff).contains(&h) {
-                        out.extend_from_slice(b"\\ufffd");
-                        i += 6;
-                        continue;
-                    }
-                }
-            }
-            out.extend_from_slice(&b[i..i + 2]);
-            i += 2;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8(out).expect("only ASCII escapes changed")
-}
 fn control(v: Value, encode: bool) -> Result<Value> {
     let c: Control = if encode {
         serde_json::from_value(v).map_err(|_| err("invalid console bridge control message"))?
@@ -444,8 +361,7 @@ fn control(v: Value, encode: bool) -> Result<Value> {
         if raw.is_empty() {
             return Err(err("invalid console bridge frame length"));
         }
-        serde_json::from_str(&go_json_input(&raw))
-            .map_err(|_| err("invalid console bridge control message"))?
+        serde_json::from_slice(&raw).map_err(|_| err("invalid console bridge control message"))?
     };
     c.validate()?;
     if encode {
@@ -463,8 +379,7 @@ pub fn valid_host_ip(s: &str) -> bool {
 }
 pub fn dispatch(method: &str, v: Value) -> Result<Value> {
     match method {
-        "console.candidates_rewrite" => candidates(v, false),
-        "console.candidates_map" => candidates(v, true),
+        "console.candidates_map" => candidates(v),
         "console.signal_parse" => signal_parse(v),
         "console.signal_format" => signal_format(v),
         "console.control_encode" => control(v, true),

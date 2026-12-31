@@ -322,19 +322,6 @@ pub fn dispatch(method: &str, v: Value) -> Result<Value> {
     match method {
         "discovery.packet_encode" => packet_encode(v),
         "discovery.packet_decode" => packet_decode(v),
-        "discovery.body_encode" => Ok(encoded(&body_write(&v)?)),
-        "discovery.body_decode" => {
-            let b = bytes(&v, "data", MAX)?;
-            body_read(id(&v)?, &mut Reader::new(&b))
-        }
-        "discovery.header_encode" => Ok(encoded(&header_write(&v)?)),
-        "discovery.header_decode" => {
-            let b = bytes(&v, "data", 18)?;
-            let mut r = Reader::new(&b);
-            let h = header_read(&mut r)?;
-            r.finish()?;
-            Ok(h)
-        }
         "discovery.ad_encode" => ad_encode(v),
         "discovery.ad_decode" => ad_decode(v),
         _ => Err(error("unknown discovery operation")),

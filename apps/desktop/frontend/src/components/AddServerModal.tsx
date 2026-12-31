@@ -60,7 +60,7 @@ export function AddServerModal({ onClose }: { onClose: () => void }) {
         localPort,
         address: address.trim(),
       });
-      toast.success(`Added “${s.name}”`);
+      toast.success(s.updated ? `“${s.name}” was saved already. Its address is now up to date.` : `Added “${s.name}”`);
       onClose();
     } catch (e) {
       setError(sentence(errorMessage(e)));

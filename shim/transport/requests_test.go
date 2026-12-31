@@ -1,10 +1,13 @@
 package transport
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/tailscale/tailcat"
 	"golang.org/x/time/rate"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
 
@@ -46,20 +49,58 @@ func TestJoinRequestBatchesDeduplicateRateLimitAndCap(t *testing.T) {
 	}
 }
 
-func TestRefusalAdapterRequiresExactTailcatDecisionAndValidKey(t *testing.T) {
-	g := &GameServer{logf: func(kind, message string) {}}
+func TestAllowClientAdmitsOnlyApprovedKeysAndRecordsRefusals(t *testing.T) {
+	approved, stranger := key.NewNode().Public(), key.NewNode().Public()
+	g := &GameServer{
+		allowed: map[netip.Addr]key.NodePublic{PeerAddr(approved): approved},
+		logf:    func(kind, message string) {}, stopping: make(chan struct{}),
+	}
 	g.requests.newKeys = rate.NewLimiter(4, 8)
 	g.requests.pending = make(map[key.NodePublic]JoinRequest)
-	peer := key.NewNode().Public().String()
-	const refusal = "ignoring meow from %v: not in allowedClients"
-	g.tailcatLog("%s", "ignoring meow from "+peer+": not in allowedClients")
-	g.tailcatLog(refusal, "invalid key")
-	if len(g.TakeRequests()) != 0 {
-		t.Fatal("recorded a log line unrelated to a valid Tailcat refusal")
+	if !g.allowClient(approved) || g.allowClient(stranger) || g.allowClient(key.NodePublic{}) {
+		t.Fatal("wrong admission decision")
 	}
-	g.tailcatLog(refusal, peer)
 	batch := g.TakeRequests()
-	if len(batch) != 1 || batch[0].PublicKey.String() != peer {
-		t.Fatal("did not record the refused key")
+	if len(batch) != 1 || batch[0].PublicKey != stranger || g.Stats().Denied != 1 {
+		t.Fatalf("refusals recorded: %d, denied: %d", len(batch), g.Stats().Denied)
+	}
+	// A different key at an approved device's address is still a stranger.
+	g.allowed[PeerAddr(stranger)] = approved
+	if g.allowClient(stranger) {
+		t.Fatal("admitted a key by its address alone")
+	}
+	g.TakeRequests()
+	g.opts.ExpiresAt = time.Now().Add(-time.Second)
+	if g.allowClient(approved) || g.allowClient(stranger) || len(g.TakeRequests()) != 0 {
+		t.Fatal("an expired game admitted a device or collected a request")
+	}
+	g.opts.ExpiresAt = time.Time{}
+	close(g.stopping)
+	if g.allowClient(approved) {
+		t.Fatal("a stopping game admitted a device")
 	}
 }
+
+// Tailcat treats a missing hook as "allow everyone".
+func TestTailcatServerNeverStartsWithoutAccessCheck(t *testing.T) {
+	s := &tailcat.Server{Region: &tailcfg.DERPRegion{RegionID: 1, Nodes: []*tailcfg.DERPNode{{Name: "1a", RegionID: 1, HostName: "127.0.0.1"}}}}
+	if err := startTailcat(s); err == nil {
+		s.Close()
+		t.Fatal("started a server that admits everyone")
+	}
+}
+
+func TestCloseWithinBoundsAStuckClose(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	if closeWithin(20*time.Millisecond, closeFunc(func() error { <-release; return nil })) {
+		t.Fatal("reported a stuck close as finished")
+	}
+	if !closeWithin(5*time.Second, closeFunc(func() error { return nil })) {
+		t.Fatal("reported a finished close as stuck")
+	}
+}
+
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }

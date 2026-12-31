@@ -50,25 +50,3 @@ func (g *GameServer) TakeRequests() []JoinRequest {
 	clear(g.requests.pending)
 	return out
 }
-
-// Tailcat v0.7.0 exposes the DERP-authenticated source key at its allowlist
-// rejection through this exact log call, before it configures any WireGuard
-// peer or sends a reply. Keep the allowlist in place. The subprocess test
-// exercises this adapter against real Tailcat to detect changes on upgrade.
-func (g *GameServer) tailcatLog(format string, args ...any) {
-	if format == "ignoring meow from %v: not in allowedClients" && len(args) == 1 && !g.expired() {
-		if raw, ok := args[0].(string); ok {
-			var peer key.NodePublic
-			if peer.UnmarshalText([]byte(raw)) == nil && !peer.IsZero() {
-				g.denied.Add(1)
-				if g.requests.newKeys != nil {
-					g.requests.record(peer, time.Now().UTC())
-				}
-				g.logRefusal()
-			}
-		}
-	}
-	if g.opts.Logf != nil {
-		g.opts.Logf(format, args...)
-	}
-}
